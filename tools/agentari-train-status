@@ -12,7 +12,12 @@ else
     printf '%s\n' 'process=stopped'
 fi
 if [[ -f "$AGENTARI_TRAIN_STATUS_FILE" ]]; then
-    sed '/^AGENTARI_TRAINER_STATUS_V1$/d' "$AGENTARI_TRAIN_STATUS_FILE"
+    if agentari_pid_alive "$(awk -F= '$1 == "pid" {print $2; exit}' "$AGENTARI_TRAIN_STATUS_FILE")"; then
+        sed '/^AGENTARI_TRAINER_STATUS_V1$/d' "$AGENTARI_TRAIN_STATUS_FILE"
+    else
+        sed '/^AGENTARI_TRAINER_STATUS_V1$/d; s/^state=running$/state=stale (process no longer exists)/' \
+            "$AGENTARI_TRAIN_STATUS_FILE"
+    fi
 else
     printf '%s\n' "status=not-created path=$AGENTARI_TRAIN_STATUS_FILE"
 fi

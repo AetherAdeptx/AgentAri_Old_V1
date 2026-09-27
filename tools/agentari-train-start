@@ -43,7 +43,11 @@ AGENTARI_COMMAND=(
 )
 AGENTARI_COMMAND+=("$@")
 
-nohup "${AGENTARI_COMMAND[@]}" > "$AGENTARI_TRAIN_STDOUT_FILE" 2>&1 < /dev/null &
+if command -v setsid >/dev/null 2>&1; then
+    nohup setsid "${AGENTARI_COMMAND[@]}" > "$AGENTARI_TRAIN_STDOUT_FILE" 2>&1 < /dev/null &
+else
+    nohup "${AGENTARI_COMMAND[@]}" > "$AGENTARI_TRAIN_STDOUT_FILE" 2>&1 < /dev/null &
+fi
 AGENTARI_PID=$!
 printf '%s\n' "$AGENTARI_PID" > "$AGENTARI_TRAIN_PID_FILE"
 sleep 0.2
