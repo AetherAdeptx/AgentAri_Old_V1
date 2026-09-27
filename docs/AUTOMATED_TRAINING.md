@@ -7,6 +7,11 @@ new byte window on every training cycle. The corpus root on this machine is:
 /var/mnt/Storage/AI-Data/AgentAri/TrainingData
 ```
 
+Source selection is weighted so the thousands of conversation files do not
+drown out the code shards: code receives the largest share, followed by prose,
+conversation, and a smaller share for compressed dumps because decompression is
+more expensive.
+
 It is organized without duplicating the large source files:
 
 ```text

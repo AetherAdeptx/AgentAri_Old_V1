@@ -201,6 +201,73 @@ std::vector<std::filesystem::path> discover_sources(const TrainerOptions& option
     return sources;
 }
 
+enum class SourceKind : std::size_t {
+    code = 0U,
+    prose = 1U,
+    conversation = 2U,
+    compressed = 3U,
+};
+
+SourceKind source_kind(const std::filesystem::path& path) {
+    if (is_compressed(path)) {
+        return SourceKind::compressed;
+    }
+    const std::string normalized = path.generic_string();
+    if (normalized.find("/code/") != std::string::npos ||
+        normalized.find("/the-vault/") != std::string::npos) {
+        return SourceKind::code;
+    }
+    if (lower_extension(path) == ".cha") {
+        return SourceKind::conversation;
+    }
+    static constexpr std::string_view code_extensions[] = {
+        ".c",    ".h",    ".cc",   ".hh",   ".cpp",  ".hpp",  ".cxx",  ".hxx",
+        ".py",   ".pyw",  ".rs",   ".go",   ".java", ".kt",   ".kts",  ".swift",
+        ".m",    ".mm",   ".cs",   ".php",  ".js",   ".jsx",  ".ts",   ".tsx",
+        ".sh",   ".bash", ".zsh",  ".fish", ".lua",  ".rb",   ".pl",   ".pm",
+        ".r",    ".sql",  ".asm",  ".s",    ".inc",  ".cmake", ".mk",  ".make",
+        ".gradle", ".glsl", ".vert", ".frag", ".wgsl",
+    };
+    if (std::find(std::begin(code_extensions), std::end(code_extensions),
+                  lower_extension(path)) != std::end(code_extensions)) {
+        return SourceKind::code;
+    }
+    return SourceKind::prose;
+}
+
+std::filesystem::path choose_source(const std::vector<std::filesystem::path>& sources,
+                                    std::mt19937_64& random) {
+    std::array<std::vector<std::size_t>, 4U> buckets;
+    for (std::size_t index = 0U; index < sources.size(); ++index) {
+        buckets[static_cast<std::size_t>(source_kind(sources[index]))].push_back(index);
+    }
+    // Code gets a strong share without starving prose or conversation. The
+    // compressed dump is intentionally sampled less often because each window
+    // requires a decompressor pass.
+    static constexpr std::array<std::size_t, 4U> weights{4U, 3U, 2U, 1U};
+    std::size_t total_weight = 0U;
+    for (std::size_t bucket = 0U; bucket < buckets.size(); ++bucket) {
+        if (!buckets[bucket].empty()) {
+            total_weight += weights[bucket];
+        }
+    }
+    std::uniform_int_distribution<std::size_t> bucket_distribution(0U, total_weight - 1U);
+    std::size_t selected_weight = bucket_distribution(random);
+    for (std::size_t bucket = 0U; bucket < buckets.size(); ++bucket) {
+        if (buckets[bucket].empty()) {
+            continue;
+        }
+        if (selected_weight < weights[bucket]) {
+            const auto& candidates = buckets[bucket];
+            std::uniform_int_distribution<std::size_t> source_distribution(
+                0U, candidates.size() - 1U);
+            return sources[candidates[source_distribution(random)]];
+        }
+        selected_weight -= weights[bucket];
+    }
+    throw std::runtime_error("could not choose a source from the discovered corpus");
+}
+
 std::string shell_quote(const std::filesystem::path& path) {
     std::string result{"'"};
     for (const char value : path.string()) {
@@ -532,9 +599,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("no supported text sources found under " +
                                          options.corpus_root.string());
             }
-            std::uniform_int_distribution<std::size_t> source_distribution(0U,
-                                                                             sources.size() - 1U);
-            const std::filesystem::path source = sources[source_distribution(random)];
+            const std::filesystem::path source = choose_source(sources, random);
             std::size_t source_offset = 0U;
             const std::vector<std::size_t> sample =
                 sample_source(source, options, random, source_offset);
