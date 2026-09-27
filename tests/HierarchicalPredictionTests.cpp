@@ -4,13 +4,16 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -252,6 +255,339 @@ void separate_tokenizer_pool() {
     require(network.spatial_map().size() == 100U &&
                 network.spatial_map().occupied_cell_count() == 100U,
             "separate neuron pools were not fully placed in the spatial map");
+}
+
+void character_neurons_learn_persistent_state() {
+    using namespace agentari::text::hierarchical;
+
+    HierarchicalTokenizer tokenizer;
+    PredictionNetworkConfig config;
+    config.total_neuron_count = 64U;
+    config.tokenizer_neuron_count = 64U;
+    config.neurons_per_layer = 1U;
+    config.additional_layer_count = 0U;
+    config.min_neurons_per_layer = 1U;
+    HierarchicalPredictionNetwork network(config);
+
+    std::vector<TokenizerNeuronSnapshot> before;
+    for (const SpatialNeuron& spatial_neuron : network.spatial_map().neurons()) {
+        if (spatial_neuron.layer_id !=
+            static_cast<std::uint32_t>(PredictionLayer::character)) {
+            continue;
+        }
+        const auto snapshot = network.inspect_tokenizer_neuron(spatial_neuron.id);
+        require(snapshot.has_value(), "character neuron was not inspectable before learning");
+        before.push_back(*snapshot);
+    }
+    require(!before.empty(), "network did not allocate character tokenizer neurons");
+
+    (void)network.train_step(tokenizer, "ab");
+
+    std::size_t updated_neurons = 0U;
+    bool internal_state_changed = false;
+    for (const TokenizerNeuronSnapshot& initial : before) {
+        const auto current = network.inspect_tokenizer_neuron(initial.id);
+        require(current.has_value(), "character neuron disappeared after learning");
+        require(std::isfinite(current->scalar_output) &&
+                    std::isfinite(current->scalar_state),
+                "character neuron produced a non-finite scalar state");
+        if (current->scalar_updates > initial.scalar_updates) {
+            ++updated_neurons;
+            internal_state_changed =
+                internal_state_changed ||
+                std::fabs(current->scalar_output - initial.scalar_output) > 1.0e-7F ||
+                std::fabs(current->scalar_state - initial.scalar_state) > 1.0e-7F;
+        }
+    }
+    require(updated_neurons > 0U,
+            "character learning did not route any transition into a tokenizer neuron");
+    require(internal_state_changed,
+            "character learning changed counters but not neuron runtime state");
+}
+
+void tokenizer_neurons_learn_all_layers_and_generate() {
+    using namespace agentari::text::hierarchical;
+
+    HierarchicalTokenizer tokenizer(HierarchicalTokenizerConfig{
+        .parts = SemanticPartLearnerConfig{
+            .capacity = 64U,
+            .minimum_part_length = 2U,
+            .maximum_part_length = 8U,
+            .minimum_distinct_words = 2U,
+        },
+        .vocabulary_capacity = 128U,
+        .context = ContextTokenizerConfig{.recent_word_limit = 16U},
+    });
+    PredictionNetworkConfig config;
+    config.total_neuron_count = 128U;
+    config.tokenizer_neuron_count = 128U;
+    config.neurons_per_layer = 1U;
+    config.additional_layer_count = 0U;
+    config.min_neurons_per_layer = 1U;
+    config.maximum_transition_neurons = 512U;
+    HierarchicalPredictionNetwork network(config);
+
+    std::array<std::vector<TokenizerNeuronSnapshot>, prediction_layer_count> before;
+    for (const SpatialNeuron& spatial_neuron : network.spatial_map().neurons()) {
+        if (spatial_neuron.layer_id >= prediction_layer_count) {
+            continue;
+        }
+        const auto snapshot = network.inspect_tokenizer_neuron(spatial_neuron.id);
+        require(snapshot.has_value(), "tokenizer neuron was not inspectable before learning");
+        before[spatial_neuron.layer_id].push_back(*snapshot);
+    }
+    for (const auto& layer : before) {
+        require(!layer.empty(), "one tokenizer layer received no concrete neurons");
+    }
+
+    constexpr std::string_view training_text = "unhappy unkind";
+    for (std::size_t repeat = 0U; repeat < 4U; ++repeat) {
+        (void)network.train_step(tokenizer, training_text);
+    }
+
+    for (std::size_t layer_index = 0U; layer_index < prediction_layer_count; ++layer_index) {
+        std::size_t updated = 0U;
+        for (const TokenizerNeuronSnapshot& initial : before[layer_index]) {
+            const auto current = network.inspect_tokenizer_neuron(initial.id);
+            require(current.has_value(), "tokenizer neuron disappeared after learning");
+            require(std::isfinite(current->scalar_output) &&
+                        std::isfinite(current->scalar_state),
+                    "tokenizer neuron produced non-finite runtime state");
+            updated += current->scalar_updates > initial.scalar_updates ? 1U : 0U;
+        }
+        require(updated > 0U,
+                "one tokenizer layer did not route a transition into a real neuron");
+    }
+
+    // Use an unambiguous one-path fixture for the decoder. The larger
+    // two-word fixture above intentionally contains branching n-transitions,
+    // so a one-character Markov decoder is expected to choose its deterministic
+    // tie-break rather than reconstruct the entire source line.
+    HierarchicalTokenizer generation_tokenizer;
+    HierarchicalPredictionNetwork generation_network(config);
+    constexpr std::string_view generation_text = "abc";
+    (void)generation_network.train_step(generation_tokenizer, generation_text);
+    const HierarchicalGenerationResult generated =
+        generation_network.generate_characters(sequence_begin_id, generation_text.size() + 4U);
+    require(generated.text == generation_text && generated.stopped_on_sequence_end,
+            "deterministic character generation did not follow the learned sequence: got=\"" +
+                generated.text + "\" steps=" + std::to_string(generated.steps) +
+                " stopped=" + (generated.stopped_on_sequence_end ? "true" : "false"));
+    require(generated.steps == generation_text.size() + 1U,
+            "character generation did not count the terminal step");
+}
+
+std::array<std::uint64_t, agentari::text::hierarchical::prediction_layer_count>
+tokenizer_update_totals(
+    const agentari::text::hierarchical::HierarchicalPredictionNetwork& network) {
+    using namespace agentari::text::hierarchical;
+    constexpr std::size_t layer_count = agentari::text::hierarchical::prediction_layer_count;
+    std::array<std::uint64_t, layer_count> totals{};
+    for (const SpatialNeuron& spatial_neuron : network.spatial_map().neurons()) {
+        if (spatial_neuron.layer_id >= layer_count) {
+            continue;
+        }
+        const auto snapshot = network.inspect_tokenizer_neuron(spatial_neuron.id);
+        require(snapshot.has_value(), "tokenizer update total encountered an invalid neuron");
+        const std::uint64_t current = totals[spatial_neuron.layer_id];
+        const std::uint64_t available = std::numeric_limits<std::uint64_t>::max() - current;
+        totals[spatial_neuron.layer_id] = current +
+                                           std::min(snapshot->scalar_updates, available);
+    }
+    return totals;
+}
+
+void phase1_replay_and_boundary_contract() {
+    using namespace agentari::text::hierarchical;
+
+    PredictionNetworkConfig config;
+    config.total_neuron_count = 64U;
+    config.tokenizer_neuron_count = 64U;
+    config.neurons_per_layer = 1U;
+    config.additional_layer_count = 0U;
+    config.min_neurons_per_layer = 1U;
+    config.maximum_transition_neurons = 512U;
+
+    HierarchicalTokenizer left_tokenizer;
+    HierarchicalTokenizer replay_tokenizer;
+    HierarchicalPredictionNetwork left_network(config);
+    HierarchicalPredictionNetwork replay_network(config);
+    const std::array<std::string_view, 4U> records{
+        "abc", "alpha beta", "x! y?", "abc"};
+    for (const std::string_view record : records) {
+        const HierarchicalTokenTrace left_trace =
+            left_network.train_step(left_tokenizer, record);
+        const HierarchicalTokenTrace replay_trace =
+            replay_network.train_step(replay_tokenizer, record);
+        require(left_trace.source == replay_trace.source &&
+                    left_trace.atomic_tokens.size() == replay_trace.atomic_tokens.size() &&
+                    left_trace.words.size() == replay_trace.words.size(),
+                "identical replay records produced different token traces");
+    }
+
+    const PredictionNetworkState left_state = left_network.state();
+    const PredictionNetworkState replay_state = replay_network.state();
+    require(left_state.step == replay_state.step &&
+                left_state.layers.size() == replay_state.layers.size(),
+            "identical replay records produced different network steps");
+    for (std::size_t layer = 0U; layer < left_state.layers.size(); ++layer) {
+        require(left_state.layers[layer].observations == replay_state.layers[layer].observations &&
+                    left_state.layers[layer].transition_neurons ==
+                        replay_state.layers[layer].transition_neurons,
+                "identical replay records changed lossless layer evidence");
+    }
+    require(tokenizer_update_totals(left_network) == tokenizer_update_totals(replay_network),
+            "identical replay records changed tokenizer neuron update totals");
+    for (std::size_t index = 0U; index < left_network.spatial_map().neurons().size(); ++index) {
+        const SpatialNeuronId id = left_network.spatial_map().neurons()[index].id;
+        const auto left = left_network.inspect_tokenizer_neuron(id);
+        const auto replay = replay_network.inspect_tokenizer_neuron(id);
+        require(left.has_value() && replay.has_value() &&
+                    left->scalar_updates == replay->scalar_updates &&
+                    std::fabs(left->scalar_output - replay->scalar_output) < 1.0e-6F &&
+                    std::fabs(left->scalar_state - replay->scalar_state) < 1.0e-6F,
+                "identical replay records changed tokenizer neuron state");
+    }
+
+    std::string binary_record;
+    binary_record.push_back('\0');
+    binary_record.push_back(static_cast<char>(0xFFU));
+    binary_record += "!? 42";
+    const HierarchicalTokenTrace binary_trace =
+        left_network.train_step(left_tokenizer, binary_record);
+    require(binary_trace.source == binary_record &&
+                binary_trace.atomic_tokens.size() == binary_record.size(),
+            "binary and punctuation input was not retained losslessly");
+    require(left_tokenizer.atomic().decode(
+                std::span<const AtomicToken>(binary_trace.atomic_tokens.data(),
+                                              binary_trace.atomic_tokens.size())) == binary_record,
+            "atomic tokenizer failed to round-trip binary input");
+    require(left_network.predict_next_character('a', 0U).empty(),
+            "zero-width character prediction did not return empty");
+    const HierarchicalGenerationResult empty_generation =
+        left_network.generate_characters(sequence_begin_id, 0U);
+    require(empty_generation.text.empty() && empty_generation.steps == 0U &&
+                !empty_generation.stopped_on_sequence_end,
+            "zero-length character generation changed state");
+}
+
+void batched_learning_preserves_transition_evidence() {
+    using namespace agentari::text::hierarchical;
+
+    HierarchicalTokenizer tokenizer;
+    std::array<HierarchicalTokenTrace, 3U> traces{
+        tokenizer.observe("alpha beta"),
+        tokenizer.observe("alpha gamma"),
+        tokenizer.observe("alpha beta"),
+    };
+    PredictionNetworkConfig config;
+    config.total_neuron_count = 64U;
+    config.tokenizer_neuron_count = 64U;
+    config.neurons_per_layer = 1U;
+    config.additional_layer_count = 0U;
+    config.min_neurons_per_layer = 1U;
+    config.maximum_transition_neurons = 512U;
+    HierarchicalPredictionNetwork batch_network(config);
+    HierarchicalPredictionNetwork sequential_network(config);
+    batch_network.observe_batch(std::span<const HierarchicalTokenTrace>(traces));
+    for (const HierarchicalTokenTrace& trace : traces) {
+        sequential_network.observe(trace);
+    }
+
+    const WordId alpha = tokenizer.words().lookup("alpha");
+    const WordId beta = tokenizer.words().lookup("beta");
+    const WordId gamma = tokenizer.words().lookup("gamma");
+    const std::array<std::tuple<PredictionLayer, std::uint32_t, std::uint32_t>, 5U>
+        transitions{
+            std::tuple{PredictionLayer::word, sequence_begin_id, alpha},
+            std::tuple{PredictionLayer::word, alpha, beta},
+            std::tuple{PredictionLayer::word, alpha, gamma},
+            std::tuple{PredictionLayer::context, beta, alpha},
+            std::tuple{PredictionLayer::context, gamma, alpha},
+        };
+    for (const auto& [layer, source, target] : transitions) {
+        const auto batch = batch_network.inspect_association(layer, source, target);
+        const auto sequential = sequential_network.inspect_association(layer, source, target);
+        require(batch.has_value() && sequential.has_value() &&
+                    batch->count == sequential->count,
+                "batched and sequential learning disagree on transition counts");
+    }
+    require(tokenizer_update_totals(batch_network) ==
+                tokenizer_update_totals(sequential_network),
+            "batched and sequential learning disagree on tokenizer update totals");
+}
+
+void context_conditioned_generation_contract() {
+    using namespace agentari::text::hierarchical;
+
+    HierarchicalTokenizer tokenizer(HierarchicalTokenizerConfig{
+        .parts = SemanticPartLearnerConfig{
+            .capacity = 32U,
+            .minimum_part_length = 2U,
+            .maximum_part_length = 8U,
+            .minimum_distinct_words = 2U,
+        },
+        .vocabulary_capacity = 64U,
+        .context = ContextTokenizerConfig{.recent_word_limit = 8U},
+    });
+    PredictionNetworkConfig config;
+    config.total_neuron_count = 64U;
+    config.tokenizer_neuron_count = 64U;
+    config.neurons_per_layer = 1U;
+    config.additional_layer_count = 0U;
+    config.min_neurons_per_layer = 1U;
+    config.maximum_transition_neurons = 512U;
+    config.context_history_limit = 8U;
+    config.context_decay = 0.5F;
+    HierarchicalPredictionNetwork network(config);
+    for (std::size_t repeat = 0U; repeat < 3U; ++repeat) {
+        (void)network.train_step(tokenizer, "alpha beta");
+    }
+
+    const WordId alpha = tokenizer.words().lookup("alpha");
+    const WordId beta = tokenizer.words().lookup("beta");
+    require(alpha != WordVocabulary::unknown_id && beta != WordVocabulary::unknown_id,
+            "context generation fixture did not learn its words");
+    const std::array<WordId, 2U> context_with_unknown{alpha, 999999U};
+    const auto context_predictions = network.predict_next_word_context(
+        std::span<const WordId>(context_with_unknown), 4U);
+    require(!context_predictions.empty() && context_predictions.front().id == beta,
+            "context predictor did not fall back to an older usable word");
+
+    const auto generated = network.generate_words(tokenizer, "alpha", 2U, 1U);
+    require(generated.word_ids.size() == 1U && generated.word_ids.front() == beta &&
+                generated.text == "beta" && generated.steps == 2U &&
+                generated.stopped_on_sequence_end,
+            "context-conditioned word generation did not stop at the learned end token");
+}
+
+void scalar_prediction_benchmark() {
+    using namespace agentari::text::hierarchical;
+
+    HierarchicalTokenizer tokenizer;
+    PredictionNetworkConfig config;
+    config.total_neuron_count = 64U;
+    config.tokenizer_neuron_count = 64U;
+    config.neurons_per_layer = 1U;
+    config.additional_layer_count = 0U;
+    config.min_neurons_per_layer = 1U;
+    config.maximum_transition_neurons = 512U;
+    HierarchicalPredictionNetwork network(config);
+    (void)network.train_step(tokenizer, "benchmark");
+
+    constexpr std::size_t iterations = 512U;
+    std::size_t candidate_count = 0U;
+    const auto started = std::chrono::steady_clock::now();
+    for (std::size_t iteration = 0U; iteration < iterations; ++iteration) {
+        candidate_count += network.predict_next_character('e', 8U).size();
+    }
+    const auto elapsed = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - started);
+    require(candidate_count > 0U, "scalar prediction benchmark had no learned candidates");
+    std::cout << "phase1 scalar prediction benchmark: iterations=" << iterations
+              << " total_us=" << elapsed.count()
+              << " per_prediction_us=" << elapsed.count() / static_cast<double>(iterations)
+              << '\n';
 }
 
 void typed_allocation_order_and_determinism() {
@@ -511,6 +847,12 @@ int main() {
     try {
         predictive_layers_learn();
         separate_tokenizer_pool();
+        character_neurons_learn_persistent_state();
+        tokenizer_neurons_learn_all_layers_and_generate();
+        phase1_replay_and_boundary_contract();
+        batched_learning_preserves_transition_evidence();
+        context_conditioned_generation_contract();
+        scalar_prediction_benchmark();
         typed_allocation_order_and_determinism();
         batched_observation_contract();
         worker_local_delta_contract();

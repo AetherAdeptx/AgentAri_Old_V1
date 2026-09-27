@@ -71,6 +71,8 @@ void print_usage(const char* program) {
               << "  /help                         Show this help\n"
               << "  /learn TEXT                   Learn one text record immediately\n"
               << "  /predict TEXT                 Inspect next char/part/word/context predictions\n"
+              << "  /generate TEXT                Deterministically generate a short character continuation\n"
+              << "  /generate-words TEXT          Generate a context-conditioned word continuation\n"
               << "  /inspect TEXT                 Show lossless token and learned-part decomposition\n"
               << "  /feedback QUALITY CONF TEXT   Apply bounded teacher feedback to existing state\n"
               << "  /state                        Show network, tokenizer, and layer state\n"
@@ -598,6 +600,12 @@ private:
         if (command_is(line, "/predict")) {
             return predict(command_argument(line, "/predict"));
         }
+        if (command_is(line, "/generate")) {
+            return generate(command_argument(line, "/generate"));
+        }
+        if (command_is(line, "/generate-words")) {
+            return generate_words(command_argument(line, "/generate-words"));
+        }
         if (command_is(line, "/inspect")) {
             return inspect(command_argument(line, "/inspect"));
         }
@@ -657,6 +665,34 @@ private:
                   << " atomic=" << trace.atomic_tokens.size()
                   << " words=" << trace.words.size() << '\n';
         print_predictions(trace, true);
+        return true;
+    }
+
+    bool generate(const std::string_view text) const {
+        if (text.empty()) {
+            std::cout << "Usage: /generate TEXT\n";
+            return true;
+        }
+        const HierarchicalTokenTrace trace = tokenizer_.encode(text);
+        const std::uint32_t current = trace.atomic_tokens.empty()
+                                           ? sequence_begin_id
+                                           : trace.atomic_tokens.back().id;
+        const auto generated = network_.generate_characters(current, 64U);
+        std::cout << "generated continuation steps=" << generated.steps
+                  << " stopped=" << (generated.stopped_on_sequence_end ? "yes" : "no")
+                  << " text=\"" << generated.text << "\"\n";
+        return true;
+    }
+
+    bool generate_words(const std::string_view text) const {
+        if (text.empty()) {
+            std::cout << "Usage: /generate-words TEXT\n";
+            return true;
+        }
+        const auto generated = network_.generate_words(tokenizer_, text, 16U, 1U);
+        std::cout << "generated word continuation steps=" << generated.steps
+                  << " stopped=" << (generated.stopped_on_sequence_end ? "yes" : "no")
+                  << " text=\"" << generated.text << "\"\n";
         return true;
     }
 
@@ -880,6 +916,31 @@ private:
                   << " ideal_spacing=" << metrics.ideal_isometric_spacing
                   << " average_nearest_neighbor="
                   << metrics.average_nearest_neighbor_distance << '\n';
+        const std::size_t tokenizer_layer_limit =
+            std::min<std::size_t>(state.layers.size(), 4U);
+        for (std::size_t tokenizer_layer = 0U;
+             tokenizer_layer < tokenizer_layer_limit; ++tokenizer_layer) {
+            std::size_t tokenizer_neurons = 0U;
+            std::size_t touched_tokenizer_neurons = 0U;
+            std::uint64_t tokenizer_neuron_updates = 0U;
+            for (const auto& spatial_neuron : network_.spatial_map().neurons()) {
+                if (spatial_neuron.layer_id != tokenizer_layer) {
+                    continue;
+                }
+                const auto snapshot = network_.inspect_tokenizer_neuron(spatial_neuron.id);
+                if (!snapshot.has_value()) {
+                    continue;
+                }
+                ++tokenizer_neurons;
+                tokenizer_neuron_updates += snapshot->scalar_updates;
+                touched_tokenizer_neurons += snapshot->scalar_updates > 0U ? 1U : 0U;
+            }
+            std::cout << "  " << std::setw(11) << std::left << layer_name(tokenizer_layer)
+                      << " tokenizer_neurons=" << std::setw(6) << std::right
+                      << tokenizer_neurons << " touched=" << std::setw(6)
+                      << touched_tokenizer_neurons
+                      << " scalar_updates=" << tokenizer_neuron_updates << '\n';
+        }
         for (std::size_t index = 0U; index < state.layers.size(); ++index) {
             const auto& layer = state.layers[index];
             std::cout << "  " << std::setw(11) << std::left << layer_name(index)

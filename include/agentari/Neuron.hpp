@@ -20,6 +20,31 @@ class Neuron {
 public:
     virtual ~Neuron() = default;
     virtual void reset_state() noexcept {}
+
+    // A narrow runtime contract lets heterogeneous neuron classes participate
+    // in the tokenizer without erasing their richer compile-time APIs. Custom
+    // neurons may override these methods; the default keeps older subclasses
+    // valid and acts as a transparent scalar pass-through.
+    virtual float scalar_forward(float input, float feedback = 0.0F) {
+        (void)feedback;
+        return input;
+    }
+    virtual float scalar_learn(float input,
+                               float target,
+                               float learning_rate,
+                               float feedback = 0.0F) {
+        (void)target;
+        (void)learning_rate;
+        return scalar_forward(input, feedback);
+    }
+    [[nodiscard]] virtual float scalar_evaluate(float input,
+                                                float feedback = 0.0F) const {
+        (void)input;
+        (void)feedback;
+        return scalar_output();
+    }
+    [[nodiscard]] virtual float scalar_output() const noexcept { return 0.0F; }
+    [[nodiscard]] virtual float scalar_state() const noexcept { return 0.0F; }
 };
 
 // Storage policies let a network choose between fast FP32 weights, compact
@@ -269,7 +294,10 @@ public:
             candidate[output] = result;
         }
 
-        if constexpr (Features::normalize) {
+        // Normalizing a one-value vector always produces zero. Keep scalar
+        // tokenizer neurons useful while retaining normalization for wider
+        // compile-time neuron presets.
+        if constexpr (Features::normalize && OutputWidth > 1U) {
             normalize(candidate);
         }
         output_ = candidate;
@@ -319,6 +347,35 @@ public:
         }
         return prediction;
     }
+
+    float scalar_forward(const float input, const float feedback = 0.0F) override {
+        const std::array<float, 1U> input_values{input};
+        const std::array<float, 1U> feedback_values{feedback};
+        return forward(std::span<const float>(input_values),
+                       std::span<const float>(feedback_values))[0U];
+    }
+
+    float scalar_learn(const float input,
+                       const float target,
+                       const float learning_rate,
+                       const float feedback = 0.0F) override {
+        const std::array<float, 1U> input_values{input};
+        const std::array<float, 1U> target_values{target};
+        const std::array<float, 1U> feedback_values{feedback};
+        return learn(std::span<const float>(input_values),
+                     std::span<const float>(target_values),
+                     learning_rate,
+                     std::span<const float>(feedback_values))[0U];
+    }
+
+    [[nodiscard]] float scalar_evaluate(const float input,
+                                        const float feedback = 0.0F) const override {
+        AdaptiveNeuron copy = *this;
+        return copy.scalar_forward(input, feedback);
+    }
+
+    [[nodiscard]] float scalar_output() const noexcept override { return output_[0U]; }
+    [[nodiscard]] float scalar_state() const noexcept override { return state_.get(0U); }
 
     void reset_state() noexcept override {
         for (std::size_t index = 0U; index < StateWidth; ++index) {
@@ -535,11 +592,46 @@ public:
                                     std::span<const float> message = {}) {
         const output_type prediction = forward(input, message);
         for (std::size_t active = 0U; active < TopK; ++active) {
-            experts_[active_experts_[active]].learn(input, target,
-                                                    learning_rate * routing_weights_[active],
-                                                    message);
+            (void)experts_[active_experts_[active]].learn(
+                input, target, learning_rate * routing_weights_[active], message);
         }
         return prediction;
+    }
+
+    float scalar_forward(const float input, const float feedback = 0.0F) override {
+        const std::array<float, 1U> input_values{input};
+        const std::array<float, 1U> feedback_values{feedback};
+        return forward(std::span<const float>(input_values),
+                       std::span<const float>(feedback_values))[0U];
+    }
+
+    float scalar_learn(const float input,
+                       const float target,
+                       const float learning_rate,
+                       const float feedback = 0.0F) override {
+        const std::array<float, 1U> input_values{input};
+        const std::array<float, 1U> target_values{target};
+        const std::array<float, 1U> feedback_values{feedback};
+        return learn(std::span<const float>(input_values),
+                     std::span<const float>(target_values),
+                     learning_rate,
+                     std::span<const float>(feedback_values))[0U];
+    }
+
+    [[nodiscard]] float scalar_evaluate(const float input,
+                                        const float feedback = 0.0F) const override {
+        SparseMixtureNeuron copy = *this;
+        return copy.scalar_forward(input, feedback);
+    }
+
+    [[nodiscard]] float scalar_output() const noexcept override { return output_[0U]; }
+
+    [[nodiscard]] float scalar_state() const noexcept override {
+        float total = 0.0F;
+        for (const Expert& expert : experts_) {
+            total += expert.state()[0U];
+        }
+        return total / static_cast<float>(ExpertCount);
     }
 
     void reset_state() noexcept override {

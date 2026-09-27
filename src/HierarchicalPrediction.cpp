@@ -14,6 +14,7 @@ namespace {
 
 constexpr std::uint32_t atomic_part_flag = std::uint32_t{1U} << 31U;
 constexpr std::uint32_t atomic_part_mask = ~atomic_part_flag;
+constexpr std::uint64_t maximum_scalar_neuron_updates_per_delta = 4096U;
 
 template <typename Value>
 bool write_binary(std::ostream& output, const Value& value) {
@@ -47,6 +48,10 @@ HierarchicalPredictionNetwork::HierarchicalPredictionNetwork(
         config_.learning_rate > 1.0F ||
         config_.activation_decay < 0.0F || config_.activation_decay > 1.0F) {
         throw std::invalid_argument("invalid hierarchical prediction configuration");
+    }
+    if (config_.context_history_limit == 0U || !std::isfinite(config_.context_decay) ||
+        config_.context_decay <= 0.0F || config_.context_decay > 1.0F) {
+        throw std::invalid_argument("invalid hierarchical context configuration");
     }
     if (std::any_of(config_.layer_size_weights.begin(), config_.layer_size_weights.end(),
                     [](const std::size_t weight) { return weight == 0U; })) {
@@ -149,6 +154,15 @@ HierarchicalPredictionNetwork::HierarchicalPredictionNetwork(
         if (neuron_objects_[static_cast<std::size_t>(spatial_neuron.id)] != nullptr) {
             ++instantiated_neuron_count_;
         }
+    }
+    neuron_update_counts_.assign(neuron_objects_.size(), 0U);
+    for (const SpatialNeuron& spatial_neuron : spatial_map_.neurons()) {
+        if (spatial_neuron.layer_id >= prediction_layer_count ||
+            spatial_neuron.type_number == 0U ||
+            neuron_objects_[static_cast<std::size_t>(spatial_neuron.id)] == nullptr) {
+            continue;
+        }
+        tokenizer_neuron_ids_[spatial_neuron.layer_id].push_back(spatial_neuron.id);
     }
 }
 
@@ -363,7 +377,6 @@ void HierarchicalPredictionNetwork::add_local_signals(
         for (const PartSpan& span : word.parts.spans) {
             if (span.learned) {
                 signals[index(PredictionLayer::part)] += 1.0F;
-                return;
             }
         }
     }
@@ -426,6 +439,82 @@ void HierarchicalPredictionNetwork::learn_transition_count(
     neuron.weight = clamp_unit(1.0F - (1.0F - neuron.weight) * learning_retention);
     neuron.activation = clamp_unit(1.0F - (1.0F - neuron.activation) *
                                    activation_retention);
+    if (index(layer) < prediction_layer_count) {
+        learn_tokenizer_neurons(layer, source, target, count);
+    }
+}
+
+float HierarchicalPredictionNetwork::tokenizer_scalar_signal(
+    const std::uint32_t id) noexcept {
+    if (id == sequence_begin_id) {
+        return 0.0F;
+    }
+    if (id == sequence_end_id) {
+        return 1.0F;
+    }
+    // A small deterministic integer mixer avoids making semantic IDs that
+    // differ only in their low byte look identical to a custom neuron. This
+    // is an input encoding, not a lossy replacement for the token ID: the
+    // transition table still stores the complete ID.
+    std::uint32_t mixed = id;
+    mixed ^= mixed >> 16U;
+    mixed *= 0x7FEB352DU;
+    mixed ^= mixed >> 15U;
+    mixed *= 0x846CA68BU;
+    mixed ^= mixed >> 16U;
+    return static_cast<float>(mixed & 0x00FF'FFFFU) /
+           static_cast<float>(0x00FF'FFFFU);
+}
+
+std::optional<SpatialNeuronId>
+HierarchicalPredictionNetwork::tokenizer_neuron_for_target(
+    const PredictionLayer layer, const std::uint32_t target) const noexcept {
+    const std::size_t layer_index = index(layer);
+    if (layer_index >= prediction_layer_count) {
+        return std::nullopt;
+    }
+    const auto& neurons = tokenizer_neuron_ids_[layer_index];
+    if (neurons.empty()) {
+        return std::nullopt;
+    }
+    return neurons[static_cast<std::size_t>(target) % neurons.size()];
+}
+
+void HierarchicalPredictionNetwork::learn_tokenizer_neurons(
+    const PredictionLayer layer,
+    const std::uint32_t source,
+    const std::uint32_t target,
+    const std::uint64_t count) {
+    const std::optional<SpatialNeuronId> neuron_id =
+        tokenizer_neuron_for_target(layer, target);
+    if (!neuron_id.has_value() || count == 0U) {
+        return;
+    }
+    const std::size_t object_index = static_cast<std::size_t>(*neuron_id);
+    if (object_index >= neuron_objects_.size() ||
+        object_index >= neuron_update_counts_.size() ||
+        neuron_objects_[object_index] == nullptr) {
+        return;
+    }
+
+    // Worker-local transition deltas can represent many repeated examples.
+    // Apply a bounded number of real neuron updates so a large batch remains
+    // cheap while still changing the persistent object state deterministically.
+    const std::uint64_t update_count =
+        std::min(count, maximum_scalar_neuron_updates_per_delta);
+    const float input = tokenizer_scalar_signal(source);
+    const std::size_t layer_index = index(layer);
+    if (layer_index >= state_.layers.size()) {
+        return;
+    }
+    const float feedback = state_.layers[layer_index].activation;
+    agentari::neuron::Neuron& neuron = *neuron_objects_[object_index];
+    for (std::uint64_t update = 0U; update < update_count; ++update) {
+        (void)neuron.scalar_learn(input, 1.0F, config_.learning_rate, feedback);
+    }
+    const std::uint64_t available =
+        std::numeric_limits<std::uint64_t>::max() - neuron_update_counts_[object_index];
+    neuron_update_counts_[object_index] += std::min(update_count, available);
 }
 
 void HierarchicalPredictionNetwork::learn_transitions(const HierarchicalTokenTrace& trace) {
@@ -767,6 +856,37 @@ void HierarchicalPredictionNetwork::observe(HierarchicalTokenizer& tokenizer,
     (void)train_step(tokenizer, input);
 }
 
+float HierarchicalPredictionNetwork::transition_score(
+    const PredictionLayer layer,
+    const std::uint32_t source,
+    const std::uint32_t target,
+    const AssociationNeuron& neuron) const {
+    // Counts carry the exact observed frequency signal. Weight, activation,
+    // teacher bias, and tokenizer-neuron response are bounded steering terms.
+    const std::uint64_t bounded_count =
+        std::min<std::uint64_t>(neuron.count, 1'000'000'000ULL);
+    float base_score = static_cast<float>(bounded_count) +
+                       0.01F * neuron.weight + 0.01F * neuron.activation;
+    const std::size_t layer_index = index(layer);
+    if (layer_index < prediction_layer_count) {
+        const std::optional<SpatialNeuronId> tokenizer_neuron =
+            tokenizer_neuron_for_target(layer, target);
+        if (tokenizer_neuron.has_value()) {
+            const std::size_t object_index = static_cast<std::size_t>(*tokenizer_neuron);
+            if (object_index < neuron_objects_.size() &&
+                neuron_objects_[object_index] != nullptr) {
+                const float response = neuron_objects_[object_index]->scalar_evaluate(
+                    tokenizer_scalar_signal(source), state_.layers[layer_index].activation);
+                if (std::isfinite(response)) {
+                    base_score += 0.05F *
+                                  clamp_unit(0.5F + 0.5F * std::tanh(response));
+                }
+            }
+        }
+    }
+    return base_score * std::exp(std::clamp(neuron.teacher_bias, -4.0F, 4.0F));
+}
+
 std::vector<PredictionCandidate> HierarchicalPredictionNetwork::predict(
     const PredictionLayer layer, const std::uint32_t source, const std::size_t top_k) const {
     if (top_k == 0U) {
@@ -781,15 +901,7 @@ std::vector<PredictionCandidate> HierarchicalPredictionNetwork::predict(
     result.reserve(source_entry->second.size());
     float total_score = 0.0F;
     for (const auto& [target, neuron] : source_entry->second) {
-        // Counts carry the learned frequency signal. Weight and activation
-        // remain small adaptive signals, but no longer drown out frequency
-        // when many associations have saturated their bounded weight.
-        const std::uint64_t bounded_count =
-            std::min<std::uint64_t>(neuron.count, 1'000'000'000ULL);
-        const float base_score = static_cast<float>(bounded_count) +
-                                 0.01F * neuron.weight + 0.01F * neuron.activation;
-        const float score = base_score *
-                            std::exp(std::clamp(neuron.teacher_bias, -4.0F, 4.0F));
+        const float score = transition_score(layer, source, target, neuron);
         const bool is_end = target == sequence_end_id;
         const bool is_atomic_part = layer == PredictionLayer::part &&
                                      !is_end && (target & atomic_part_flag) != 0U;
@@ -835,9 +947,187 @@ std::vector<PredictionCandidate> HierarchicalPredictionNetwork::predict_next_wor
     return predict(PredictionLayer::word, current, top_k);
 }
 
+std::vector<PredictionCandidate> HierarchicalPredictionNetwork::predict_next_word_context(
+    const std::span<const WordId> context, const std::size_t top_k) const {
+    if (top_k == 0U) {
+        return {};
+    }
+
+    std::vector<std::uint32_t> sources;
+    sources.reserve(std::min(context.size(), config_.context_history_limit) + 1U);
+    if (context.empty()) {
+        sources.push_back(sequence_begin_id);
+    } else {
+        const std::size_t first = context.size() > config_.context_history_limit
+                                      ? context.size() - config_.context_history_limit
+                                      : 0U;
+        for (std::size_t position = context.size(); position > first; --position) {
+            const WordId source = context[position - 1U];
+            if (source != WordVocabulary::unknown_id) {
+                sources.push_back(source);
+            }
+        }
+        if (sources.empty()) {
+            sources.push_back(sequence_begin_id);
+        }
+    }
+
+    std::unordered_map<std::uint32_t, float> scores;
+    std::unordered_map<std::uint32_t, std::uint64_t> counts;
+    float context_weight = 1.0F;
+    float total_score = 0.0F;
+    for (const std::uint32_t source : sources) {
+        const auto source_entry = transitions_[index(PredictionLayer::word)].find(source);
+        if (source_entry != transitions_[index(PredictionLayer::word)].end()) {
+            scores.reserve(scores.size() + source_entry->second.size());
+            counts.reserve(counts.size() + source_entry->second.size());
+            for (const auto& [target, neuron] : source_entry->second) {
+                const float score = context_weight *
+                                    transition_score(PredictionLayer::word, source, target,
+                                                     neuron);
+                if (!std::isfinite(score) || score <= 0.0F) {
+                    continue;
+                }
+                scores[target] += score;
+                total_score += score;
+                const std::uint64_t current_count = counts[target];
+                const std::uint64_t available =
+                    std::numeric_limits<std::uint64_t>::max() - current_count;
+                counts[target] = current_count + std::min(neuron.count, available);
+            }
+        }
+        context_weight *= config_.context_decay;
+    }
+
+    if (scores.empty() || total_score <= 0.0F || !std::isfinite(total_score)) {
+        return {};
+    }
+    std::vector<PredictionCandidate> result;
+    result.reserve(scores.size());
+    for (const auto& [target, score] : scores) {
+        result.push_back(PredictionCandidate{
+            .id = target,
+            .count = counts[target],
+            .probability = score,
+            .atomic_fallback = false,
+            .sequence_end = target == sequence_end_id,
+        });
+    }
+    std::sort(result.begin(), result.end(), [](const PredictionCandidate& left,
+                                               const PredictionCandidate& right) {
+        if (left.probability != right.probability) {
+            return left.probability > right.probability;
+        }
+        return left.id < right.id;
+    });
+    if (result.size() > top_k) {
+        result.resize(top_k);
+    }
+    for (PredictionCandidate& candidate : result) {
+        candidate.probability = candidate.probability / total_score;
+    }
+    return result;
+}
+
 std::vector<PredictionCandidate> HierarchicalPredictionNetwork::predict_left_context(
     const WordId current, const std::size_t top_k) const {
     return predict(PredictionLayer::context, current, top_k);
+}
+
+HierarchicalGenerationResult HierarchicalPredictionNetwork::generate_characters(
+    const std::uint32_t current, const std::size_t max_characters) const {
+    HierarchicalGenerationResult result;
+    result.text.reserve(max_characters);
+    std::uint32_t source = current;
+    for (std::size_t step = 0U; step < max_characters; ++step) {
+        const std::vector<PredictionCandidate> candidates =
+            predict_next_character(source, 1U);
+        if (candidates.empty()) {
+            break;
+        }
+        const PredictionCandidate& candidate = candidates.front();
+        ++result.steps;
+        if (candidate.sequence_end || candidate.id == sequence_end_id) {
+            result.stopped_on_sequence_end = true;
+            break;
+        }
+        // AtomicTokenizer currently exposes bytes as character IDs. Refuse
+        // any future non-byte ID instead of silently truncating it into the
+        // generated text.
+        if (candidate.id > std::numeric_limits<unsigned char>::max()) {
+            break;
+        }
+        result.text.push_back(static_cast<char>(candidate.id));
+        source = candidate.id;
+    }
+    return result;
+}
+
+HierarchicalWordGenerationResult HierarchicalPredictionNetwork::generate_words(
+    const HierarchicalTokenizer& tokenizer,
+    const std::span<const WordId> initial_context,
+    const std::size_t max_words,
+    const std::size_t top_k) const {
+    HierarchicalWordGenerationResult result;
+    result.word_ids.reserve(max_words);
+    result.text.reserve(max_words * 8U);
+
+    std::vector<WordId> context(initial_context.begin(), initial_context.end());
+    if (context.size() > config_.context_history_limit) {
+        const std::size_t first = context.size() - config_.context_history_limit;
+        context.erase(context.begin(), context.begin() + static_cast<std::ptrdiff_t>(first));
+    }
+
+    for (std::size_t step = 0U; step < max_words; ++step) {
+        const std::vector<PredictionCandidate> candidates = predict_next_word_context(
+            std::span<const WordId>(context.data(), context.size()), top_k);
+        if (candidates.empty()) {
+            break;
+        }
+        const PredictionCandidate& candidate = candidates.front();
+        ++result.steps;
+        if (candidate.sequence_end || candidate.id == sequence_end_id) {
+            result.stopped_on_sequence_end = true;
+            break;
+        }
+        if (candidate.id == WordVocabulary::unknown_id) {
+            break;
+        }
+
+        const WordId word = static_cast<WordId>(candidate.id);
+        result.word_ids.push_back(word);
+        const std::string_view text = tokenizer.words().text(word);
+        if (!text.empty()) {
+            if (!result.text.empty()) {
+                result.text.push_back(' ');
+            }
+            result.text.append(text);
+        }
+        context.push_back(word);
+        if (context.size() > config_.context_history_limit) {
+            context.erase(context.begin());
+        }
+    }
+    return result;
+}
+
+HierarchicalWordGenerationResult HierarchicalPredictionNetwork::generate_words(
+    const HierarchicalTokenizer& tokenizer,
+    const std::string_view prompt,
+    const std::size_t max_words,
+    const std::size_t top_k) const {
+    const HierarchicalTokenTrace trace = tokenizer.encode(prompt);
+    std::vector<WordId> context = trace.context.recent_words;
+    context.reserve(context.size() + trace.words.size());
+    for (const WordTrace& word : trace.words) {
+        if (word.word != WordVocabulary::unknown_id) {
+            context.push_back(word.word);
+        }
+    }
+    return generate_words(tokenizer,
+                          std::span<const WordId>(context.data(), context.size()),
+                          max_words,
+                          top_k);
 }
 
 std::optional<PredictionAssociationSnapshot>
@@ -883,6 +1173,26 @@ HierarchicalPredictionNetwork::neurons() const noexcept {
 
 std::size_t HierarchicalPredictionNetwork::instantiated_neuron_count() const noexcept {
     return instantiated_neuron_count_;
+}
+
+std::optional<TokenizerNeuronSnapshot>
+HierarchicalPredictionNetwork::inspect_tokenizer_neuron(const SpatialNeuronId id) const {
+    const std::size_t index = static_cast<std::size_t>(id);
+    if (index >= neuron_objects_.size() || neuron_objects_[index] == nullptr) {
+        return std::nullopt;
+    }
+    const SpatialNeuron* spatial_neuron = spatial_map_.find(id);
+    if (spatial_neuron == nullptr || spatial_neuron->layer_id >= prediction_layer_count) {
+        return std::nullopt;
+    }
+    return TokenizerNeuronSnapshot{
+        .id = id,
+        .layer_id = spatial_neuron->layer_id,
+        .type_number = spatial_neuron->type_number,
+        .scalar_updates = neuron_update_counts_[index],
+        .scalar_output = neuron_objects_[index]->scalar_output(),
+        .scalar_state = neuron_objects_[index]->scalar_state(),
+    };
 }
 
 PredictionNetworkState HierarchicalPredictionNetwork::state() const {

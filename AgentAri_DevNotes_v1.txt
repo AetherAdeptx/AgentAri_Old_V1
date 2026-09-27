@@ -390,5 +390,70 @@ the exact configured log path is removed and recreated at startup.
 
 The `/predict` command requests up to 64 learned next-word candidates. In a
 real TTY it opens a raw-mode alternate-screen picker: Up/Down and `w`/`s` move,
-Tab advances, Enter selects, and Esc or `q` cancels. Piped and `--no-prompt`
-runs print the list without raw-terminal input, so automation cannot hang.
+Tab advances, Enter selects, and Esc or `q` cancels. `/generate` performs a
+bounded deterministic character continuation. Piped and `--no-prompt` runs
+print the list without raw-terminal input, so automation cannot hang.
+
+Phase 1 tokenizer-neuron path
+-----------------------------
+
+Phase 1 extends the real polymorphic neuron path from character transitions to
+all four hierarchical prediction layers: characters, semantic parts, whole
+words, and reverse-directed left context. Each transition maps its target
+deterministically to a concrete tokenizer-layer neuron slot. The source ID is
+fed through a deterministic scalar encoding, the target value is learned by
+the selected neuron, and the layer activation is supplied as feedback. Large
+coalesced counts are capped to a bounded number of concrete scalar updates so
+batch learning remains predictable.
+
+The complete transition tables remain the authoritative, lossless record of
+what was observed. Neuron outputs are only a small bounded steering term during
+ranking; they do not replace IDs, counts, raw bytes, or learned associations.
+`generate_characters()` is the first deterministic decoder loop. It follows
+the character transition table from a boundary or character, stops on the
+explicit sequence-end token, and refuses to truncate future non-byte IDs.
+The console exposes this as `/generate TEXT`, and `/state` reports touched
+neuron counts for all four tokenizer layers.
+
+Phase 1 verification adds a regression test that confirms all four tokenizer
+layers update real neuron state and that a learned multi-word byte sequence can
+be decoded back to its exact text. This remains an early research prototype;
+it is not yet a contextual Transformer language model.
+
+Phase 1 hardening and Phase 2 context steering
+-----------------------------------------------
+
+The Phase 1 exit checks now include deterministic replay of identical records,
+lossless binary and punctuation round-tripping through the atomic tokenizer,
+zero-width prediction/generation behavior, and a comparison showing that batch
+and sequential learning preserve the same transition counts and tokenizer
+update totals. The batch route is intentionally allowed to produce a different
+dense activation snapshot because it performs one routing pass for the whole
+batch. A focused scalar prediction benchmark is printed by the hierarchical
+prediction test; on the current build it measured approximately 0.88 microseconds
+per eight-candidate character prediction over 512 iterations.
+
+Phase 2 adds `predict_next_word_context()`. It gathers exact word-transition
+evidence from the newest known word backward through up to
+`context_history_limit` positions, multiplying each older position by
+`context_decay`. This is a transparent backoff/context-steering layer, not a
+new lossy token representation and not attention. `generate_words()` repeatedly
+uses that context predictor, appends each selected WordId to the bounded
+history, and stops on the explicit word sequence-end association. Its decoded
+display text is a convenience view; the returned WordIds and transition tables
+remain authoritative.
+
+The SSH console exposes the experiment as `/generate-words TEXT`. The current
+character generator remains available as `/generate TEXT`. Phase 2 deliberately
+does not enable checkpointing, GPU training, or Transformer coupling while the
+primitive tokenizer and context behavior are still being measured.
+
+Latest-build launcher
+---------------------
+
+`/var/home/Ari/.local/bin/agentari` is a Bash launcher available as the
+`agentari` command. It scans the project's `build*` directories and executes
+the newest executable `agentari-console`, forwarding all command-line options.
+The Bash environment also exports lowercase `$agentari` with the launcher's
+path for scripts. It launches the AgentAri line console; it does not start the
+separate Hermes model/service.

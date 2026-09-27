@@ -22,6 +22,14 @@ The current word predictor is intentionally simple. It learns from observed
 text and transition evidence, but it does not yet have the contextual depth or
 general language ability of modern open-source language models.
 
+The first tokenizer-neuron path now covers all four levels: character, semantic
+part, word, and reverse-context transitions route to deterministic neuron
+slots, update persistent scalar state through the polymorphic interface, and
+contribute only bounded steering during prediction. The transition tables stay
+lossless and authoritative. A deterministic character decoder is available for
+small end-to-end experiments, and Phase 2 adds a decayed multi-word context
+decoder. Neither is yet a modern language-model decoder.
+
 ## Quick start
 
 From the project directory:
@@ -40,6 +48,17 @@ Useful options:
 ./tools/install_and_run.sh --app          # build and launch the SDL app
 ./tools/install_and_run.sh --console --workers 0
 ```
+
+After a build, the latest local console can also be opened from any Bash
+terminal with:
+
+```bash
+agentari
+```
+
+The launcher selects the newest executable `agentari-console` under the
+project's `build*` directories. The `$agentari` environment variable points to
+that launcher for scripts.
 
 Manual CMake builds are also supported:
 
@@ -67,6 +86,8 @@ Then enter:
 ```text
 /learn The system learns one text record.
 /predict The system
+/generate The system
+/generate-words The system
 /inspect semantic parts and atomic tokens
 /state
 /context
@@ -74,7 +95,10 @@ Then enter:
 ```
 
 Plain text is treated as `/learn`. `/predict` displays up to 64 candidate
-words; use Up/Down and Enter to select one in a real terminal.
+words; use Up/Down and Enter to select one in a real terminal. `/generate`
+follows the learned character transitions for a bounded deterministic
+continuation. `/generate-words` uses the newest known words first and backs off
+through the configured context history.
 
 Learned records can persist between runs in a state journal:
 

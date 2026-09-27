@@ -72,6 +72,10 @@ struct PredictionNetworkConfig {
     float learning_rate{0.08F};
     float activation_decay{0.90F};
     std::size_t maximum_transition_neurons{262144U};
+    // Phase 2 context steering considers the newest history first, then
+    // progressively discounts older word positions.
+    std::size_t context_history_limit{256U};
+    float context_decay{0.75F};
 };
 
 struct PredictionCandidate {
@@ -84,6 +88,19 @@ struct PredictionCandidate {
     // An end boundary is returned after the final learned token when the
     // observed sequence ended there. This lets generation stop cleanly.
     bool sequence_end{false};
+};
+
+struct HierarchicalGenerationResult {
+    std::string text{};
+    std::size_t steps{0U};
+    bool stopped_on_sequence_end{false};
+};
+
+struct HierarchicalWordGenerationResult {
+    std::vector<WordId> word_ids{};
+    std::string text{};
+    std::size_t steps{0U};
+    bool stopped_on_sequence_end{false};
 };
 
 struct PredictionLayerState {
@@ -126,6 +143,15 @@ struct PredictionLearningDelta {
     void clear() noexcept { transitions.clear(); }
 };
 
+struct TokenizerNeuronSnapshot {
+    SpatialNeuronId id{0U};
+    std::uint32_t layer_id{0U};
+    std::uint32_t type_number{0U};
+    std::uint64_t scalar_updates{0U};
+    float scalar_output{0.0F};
+    float scalar_state{0.0F};
+};
+
 class HierarchicalPredictionNetwork {
 public:
     explicit HierarchicalPredictionNetwork(PredictionNetworkConfig config = {});
@@ -158,8 +184,30 @@ public:
         PartId current, std::size_t top_k = 5U) const;
     [[nodiscard]] std::vector<PredictionCandidate> predict_next_word(
         WordId current, std::size_t top_k = 5U) const;
+    [[nodiscard]] std::vector<PredictionCandidate> predict_next_word_context(
+        std::span<const WordId> context, std::size_t top_k = 5U) const;
     [[nodiscard]] std::vector<PredictionCandidate> predict_left_context(
         WordId current, std::size_t top_k = 5U) const;
+
+    // Deterministic Phase 1 decoder. It follows the learned character
+    // associations from a boundary or a supplied character and stops at the
+    // explicit sequence-end token. Counts remain authoritative; tokenizer
+    // neurons only provide the bounded steering signal inside predict().
+    [[nodiscard]] HierarchicalGenerationResult generate_characters(
+        std::uint32_t current, std::size_t max_characters = 64U) const;
+    // Phase 2 word decoder. It combines exact word-transition evidence from
+    // the newest context position backward with a configurable decay. The
+    // tokenizer is used only to decode known WordIds for display.
+    [[nodiscard]] HierarchicalWordGenerationResult generate_words(
+        const HierarchicalTokenizer& tokenizer,
+        std::span<const WordId> initial_context,
+        std::size_t max_words = 16U,
+        std::size_t top_k = 1U) const;
+    [[nodiscard]] HierarchicalWordGenerationResult generate_words(
+        const HierarchicalTokenizer& tokenizer,
+        std::string_view prompt,
+        std::size_t max_words = 16U,
+        std::size_t top_k = 1U) const;
 
     // Read-only diagnostics for one learned association neuron. A missing
     // value means that transition has not been allocated yet.
@@ -177,6 +225,10 @@ public:
     [[nodiscard]] const std::vector<std::unique_ptr<agentari::neuron::Neuron>>&
     neurons() const noexcept;
     [[nodiscard]] std::size_t instantiated_neuron_count() const noexcept;
+    // Inspects a concrete polymorphic neuron after its tokenizer updates.
+    // Unassigned spatial cells and invalid IDs return no snapshot.
+    [[nodiscard]] std::optional<TokenizerNeuronSnapshot>
+    inspect_tokenizer_neuron(SpatialNeuronId id) const;
     [[nodiscard]] PredictionNetworkState state() const;
     [[nodiscard]] const SpatialNeuronMap& spatial_map() const noexcept;
     [[nodiscard]] std::size_t layer_count() const noexcept;
@@ -210,6 +262,9 @@ private:
     SpatialNeuronMap spatial_map_;
     std::vector<std::unique_ptr<agentari::neuron::Neuron>> neuron_objects_;
     std::size_t instantiated_neuron_count_{0U};
+    std::array<std::vector<SpatialNeuronId>, prediction_layer_count>
+        tokenizer_neuron_ids_{};
+    std::vector<std::uint64_t> neuron_update_counts_{};
     // Every neuron in one routing group receives the same scalar input. Keep
     // one representative activation per group instead of touching tens of
     // thousands of identical floats on every training record.
@@ -251,6 +306,18 @@ private:
                                 std::uint32_t source,
                                 std::uint32_t target,
                                 std::uint64_t count);
+    void learn_tokenizer_neurons(PredictionLayer layer,
+                                 std::uint32_t source,
+                                 std::uint32_t target,
+                                 std::uint64_t count);
+    [[nodiscard]] static float tokenizer_scalar_signal(std::uint32_t id) noexcept;
+    [[nodiscard]] std::optional<SpatialNeuronId>
+    tokenizer_neuron_for_target(PredictionLayer layer,
+                                std::uint32_t target) const noexcept;
+    [[nodiscard]] float transition_score(PredictionLayer layer,
+                                          std::uint32_t source,
+                                          std::uint32_t target,
+                                          const AssociationNeuron& neuron) const;
     [[nodiscard]] std::vector<PredictionCandidate> predict(PredictionLayer layer,
                                                              std::uint32_t source,
                                                              std::size_t top_k) const;
