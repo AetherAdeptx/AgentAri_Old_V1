@@ -77,6 +77,15 @@ ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
     if (config.checkpoint_path.empty()) {
         throw std::invalid_argument("byte training requires a checkpoint path");
     }
+    const auto started = std::chrono::steady_clock::now();
+    const auto time_limit_reached = [&config, started]() {
+        if (config.maximum_duration_seconds == 0U) {
+            return false;
+        }
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::steady_clock::now() - started)
+                   .count() >= static_cast<std::int64_t>(config.maximum_duration_seconds);
+    };
 
     TokenDataset dataset;
     ByteTrainingReport report;
@@ -113,6 +122,11 @@ ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
                 report.stopped = true;
                 break;
             }
+            if (time_limit_reached()) {
+                report.stopped = true;
+                report.timed_out = true;
+                break;
+            }
             const std::size_t end = std::min(examples.size(),
                                              begin + trainer_.config().batch_size);
             const TrainingMetrics metrics = trainer_.train_batch(
@@ -132,6 +146,11 @@ ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
             }
             if (stop_requested.load(std::memory_order_acquire)) {
                 report.stopped = true;
+                break;
+            }
+            if (time_limit_reached()) {
+                report.stopped = true;
+                report.timed_out = true;
                 break;
             }
         }

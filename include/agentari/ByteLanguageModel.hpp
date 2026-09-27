@@ -3,6 +3,7 @@
 #include "agentari/TransformerTraining.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -22,6 +23,7 @@ struct ByteTrainingConfig {
     std::size_t maximum_updates{100U};
     std::size_t epochs{1U};
     std::size_t checkpoint_every_updates{10U};
+    std::size_t maximum_duration_seconds{0U}; // zero means no wall-clock limit.
     std::string checkpoint_path{};
 };
 
@@ -33,6 +35,7 @@ struct ByteTrainingReport {
     float mean_loss{0.0F};
     float last_learning_rate{0.0F};
     bool stopped{false};
+    bool timed_out{false};
 };
 
 class ByteLanguageModel {

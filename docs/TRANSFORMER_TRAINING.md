@@ -91,6 +91,23 @@ continue with:
 /train-resume 100 65536
 ```
 
+For a bounded wall-clock pass, use the timer command:
+
+```text
+/train-timed 600 65536
+```
+
+This keeps training inside the console, checkpoints periodically, and finishes
+at the next safe update boundary after the requested number of seconds. Ctrl-X
+stops the current task without leaving the console. Ctrl-C cancels any active
+task at a safe boundary, flushes the state journal, and closes AgentAri back to
+the shell.
+
+The normal screen is intentionally compact. Hardware paths, worker counts,
+benchmarks, and other diagnostics appear only at logging or reasoning level 2
+or higher (or with verbose thinking enabled). `/state` and `/train-status`
+remain available for explicit detail.
+
 The checkpoint resumes optimizer/model state; the source windows are rebuilt
 deterministically from the configured files. This is intentionally a safe
 restart boundary before we add a full dataset cursor and sharded loader.

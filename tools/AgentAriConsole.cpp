@@ -100,11 +100,13 @@ struct ConsoleOptions {
 };
 
 volatile std::sig_atomic_t console_save_requested = 0;
+volatile std::sig_atomic_t console_exit_requested = 0;
 
 void handle_console_sigint(const int) noexcept {
     // The signal handler only records intent. Stream flushing and logging are
     // performed by the normal console thread, where those operations are safe.
     console_save_requested = 1;
+    console_exit_requested = 1;
 }
 
 class ConsoleSignalGuard final {
@@ -278,6 +280,7 @@ void print_usage(const char* program) {
               << "  /inspect TEXT                 Show lossless token and learned-part decomposition\n"
               << "  /feedback QUALITY CONF TEXT   Apply bounded teacher feedback to existing state\n"
               << "  /train [UPDATES] [BYTES]      Train the small byte Transformer; Ctrl-X checkpoints/stops\n"
+              << "  /train-timed SECONDS [BYTES] Train until a graceful wall-clock limit\n"
               << "  /train-resume [UPDATES] [BYTES] Load its checkpoint, then continue training\n"
               << "  /train-status                 Show byte-model/checkpoint status\n"
               << "  /chat TEXT                    Chat using the trained byte-model continuation\n"
@@ -287,8 +290,8 @@ void print_usage(const char* program) {
               << "  /quit                         End the session\n\n"
               << "Plain text is treated as /learn TEXT. QUALITY and CONF are clamped by the learner.\n"
               << "In a terminal, a/z or Up/Down scroll output, Ctrl-P cycles palettes, Ctrl-R cycles\n"
-              << "reasoning levels, and /search TEXT filters it. Ctrl-X requests cooperative cancellation;\n"
-              << "Ctrl-C flushes the state journal.\n";
+              << "reasoning levels, and /search TEXT filters it. Ctrl-X cancels a task;\n"
+              << "Ctrl-C saves, closes the application, and returns to the shell.\n";
 }
 
 bool parse_size(const std::string_view value, std::size_t& result) {
@@ -958,22 +961,25 @@ public:
 
     bool start() noexcept {
 #if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
-        if (::isatty(STDIN_FILENO) == 0 || ::tcgetattr(STDIN_FILENO, &original_) != 0) {
-            return false;
-        }
-        termios raw = original_;
-        raw.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO));
-        raw.c_iflag &= static_cast<tcflag_t>(~(IXON | ICRNL));
-        raw.c_cc[VMIN] = 0U;
-        raw.c_cc[VTIME] = 0U;
-        if (::tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) {
-            return false;
+        input_watch_enabled_ = false;
+        if (::isatty(STDIN_FILENO) != 0 && ::tcgetattr(STDIN_FILENO, &original_) == 0) {
+            termios raw = original_;
+            raw.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO));
+            raw.c_iflag &= static_cast<tcflag_t>(~(IXON | ICRNL));
+            raw.c_cc[VMIN] = 0U;
+            raw.c_cc[VTIME] = 0U;
+            if (::tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) {
+                return false;
+            }
+            input_watch_enabled_ = true;
         }
         stopping_.store(false, std::memory_order_release);
         try {
             watcher_ = std::thread(&TaskControlMonitor::watch, this);
         } catch (...) {
-            (void)::tcsetattr(STDIN_FILENO, TCSANOW, &original_);
+            if (input_watch_enabled_) {
+                (void)::tcsetattr(STDIN_FILENO, TCSANOW, &original_);
+            }
             return false;
         }
         active_ = true;
@@ -992,7 +998,9 @@ public:
         if (watcher_.joinable()) {
             watcher_.join();
         }
-        (void)::tcsetattr(STDIN_FILENO, TCSANOW, &original_);
+        if (input_watch_enabled_) {
+            (void)::tcsetattr(STDIN_FILENO, TCSANOW, &original_);
+        }
         active_ = false;
 #endif
     }
@@ -1001,6 +1009,13 @@ private:
 #if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
     void watch() noexcept {
         while (!stopping_.load(std::memory_order_acquire)) {
+            if (console_exit_requested != 0) {
+                cancellation_.store(true, std::memory_order_release);
+            }
+            if (!input_watch_enabled_) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
             pollfd descriptor{};
             descriptor.fd = STDIN_FILENO;
             descriptor.events = POLLIN;
@@ -1023,6 +1038,7 @@ private:
     termios original_{};
     std::thread watcher_{};
     std::atomic_bool stopping_{false};
+    bool input_watch_enabled_{false};
 #endif
     std::atomic_bool& cancellation_;
     bool active_{false};
@@ -1280,9 +1296,9 @@ private:
                 return InputReadResult::end_of_input;
             }
             if (count < 0) {
-                if (errno == EINTR && console_save_requested != 0) {
+                if (errno == EINTR && console_exit_requested != 0) {
                     terminal.restore();
-                    return InputReadResult::redraw;
+                    return InputReadResult::end_of_input;
                 }
                 if (errno == EINTR) {
                     continue;
@@ -1498,18 +1514,31 @@ private:
 
     void print_status() const {
         const auto state = network_.state();
+        std::cout << "  " << theme_.paint("[READY]", ConsoleColor::green)
+                  << " workspace=" << options_.workspace << " chat=" << chat_name_
+                  << " | step=" << state.step
+                  << " | byte_updates=" << byte_model_.optimizer_update_count()
+                  << " | output=" << output_history_.size()
+                  << " | Ctrl-X stop, Ctrl-C exit";
+        if (!search_query_.empty()) {
+            std::cout << " | search=\"" << search_query_ << '"';
+        }
+        std::cout << '\n';
+
+        const bool diagnostics = options_.logging_level >= 2U ||
+                                 options_.reasoning_level >= 2U ||
+                                 options_.verbose_thinking;
+        if (!diagnostics) {
+            return;
+        }
         const auto& cpu = agentari::system::cpu_capabilities();
         const auto& gpu = agentari::system::gpu_capabilities();
         const std::vector<std::size_t> matches = matching_output_lines();
-        std::cout << "  " << theme_.paint("[READY]", ConsoleColor::green)
-                  << " workspace=" << options_.workspace << " chat=" << chat_name_
-                  << " persistence=" << (options_.persistence ? "on" : "off")
-                  << " isolation=" << (options_.isolation ? "on" : "off") << '\n'
-                  << "  " << theme_.paint("network", ConsoleColor::cyan)
-                  << " step=" << state.step << " neurons=" << state.total_neuron_count
+        std::cout << "  " << theme_.paint("network", ConsoleColor::cyan)
+                  << " neurons=" << state.total_neuron_count
                   << " vocabulary=" << tokenizer_.words().size()
-                  << " context=" << tokenizer_.context().snapshot().recent_words.size() << '\n'
-                  << "  " << theme_.paint("modes", ConsoleColor::cyan)
+                  << " context=" << tokenizer_.context().snapshot().recent_words.size()
+                  << " | " << theme_.paint("modes", ConsoleColor::cyan)
                   << " reasoning=" << options_.reasoning_level
                   << " verbose=" << (options_.verbose_thinking ? "on" : "off")
                   << " learning=" << options_.learning_level
@@ -1518,11 +1547,8 @@ private:
                   << " colors=" << theme_.scheme() << '\n'
                   << "  " << theme_.paint("terminal", ConsoleColor::cyan)
                   << " " << terminal_size_.width << 'x' << terminal_size_.height
-                  << " output=" << output_history_.size() << " matches=" << matches.size();
-        if (!search_query_.empty()) {
-            std::cout << " search=\"" << search_query_ << '"';
-        }
-        std::cout << " scroll=" << output_scroll_offset_ << '\n'
+                  << " matches=" << matches.size()
+                  << " scroll=" << output_scroll_offset_ << '\n'
                   << "  " << theme_.paint("hardware", ConsoleColor::cyan)
                   << " logical/usable=" << cpu.topology.logical_processors << '/'
                   << cpu.topology.usable_processors << " workers="
@@ -1610,7 +1636,7 @@ private:
         }
         std::cout << theme_.paint("  controls", ConsoleColor::cyan)
                   << " a/Up older, z/Down newer | Ctrl-P palette | Ctrl-R reasoning\n"
-                  << "  /help /save /search TEXT /quit | Ctrl-C=save\n"
+                  << "  /help /save /search TEXT /quit | Ctrl-C=save + exit\n"
                   << theme_.paint("agentari> ", ConsoleColor::magenta) << std::flush;
     }
 
@@ -1643,7 +1669,8 @@ private:
         const bool direct_picker = interactive_ && command_is(input, "/predict") &&
                                    picker_available();
         if (direct_picker) {
-            return handle_line(input);
+            const bool keep_running = handle_line(input);
+            return console_exit_requested == 0 ? keep_running : false;
         }
         bool keep_running = true;
         std::string output;
@@ -1651,6 +1678,9 @@ private:
             CoutCapture capture;
             keep_running = handle_line(input);
             output = capture.take();
+        }
+        if (console_exit_requested != 0) {
+            keep_running = false;
         }
         if (!output.empty()) {
             if (!interactive_) {
@@ -1919,10 +1949,13 @@ private:
             return feedback(command_argument(line, "/feedback"));
         }
         if (command_is(line, "/train")) {
-            return train_byte_model(false, command_argument(line, "/train"));
+            return train_byte_model(false, command_argument(line, "/train"), false);
+        }
+        if (command_is(line, "/train-timed")) {
+            return train_byte_model(false, command_argument(line, "/train-timed"), true);
         }
         if (command_is(line, "/train-resume")) {
-            return train_byte_model(true, command_argument(line, "/train-resume"));
+            return train_byte_model(true, command_argument(line, "/train-resume"), false);
         }
         if (line == "/train-status") {
             print_byte_model_status();
@@ -2212,7 +2245,9 @@ private:
                   << " default_updates=" << options_.transformer_updates << '\n';
     }
 
-    bool train_byte_model(const bool resume, const std::string_view arguments) {
+    bool train_byte_model(const bool resume,
+                          const std::string_view arguments,
+                          const bool timed) {
         if (options_.learning_level == 0U) {
             std::cout << "  learning is disabled (learning_level=0); byte training was not started.\n";
             return true;
@@ -2220,17 +2255,31 @@ private:
         std::istringstream input{std::string(arguments)};
         std::size_t maximum_updates = options_.transformer_updates;
         std::size_t maximum_bytes = options_.transformer_bytes_per_file;
-        if (input >> maximum_updates && maximum_updates == 0U) {
-            std::cout << "Usage: /train [UPDATES] [BYTES_PER_FILE]\n";
-            return true;
-        }
-        if (input >> maximum_bytes && maximum_bytes < 2U) {
-            std::cout << "BYTES_PER_FILE must be at least 2.\n";
-            return true;
+        std::size_t maximum_duration_seconds = 0U;
+        if (timed) {
+            if (!(input >> maximum_duration_seconds) || maximum_duration_seconds == 0U) {
+                std::cout << "Usage: /train-timed SECONDS [BYTES_PER_FILE]\n";
+                return true;
+            }
+            maximum_updates = 1000000U;
+            if (input >> maximum_bytes && maximum_bytes < 2U) {
+                std::cout << "BYTES_PER_FILE must be at least 2.\n";
+                return true;
+            }
+        } else {
+            if (input >> maximum_updates && maximum_updates == 0U) {
+                std::cout << "Usage: /train [UPDATES] [BYTES_PER_FILE]\n";
+                return true;
+            }
+            if (input >> maximum_bytes && maximum_bytes < 2U) {
+                std::cout << "BYTES_PER_FILE must be at least 2.\n";
+                return true;
+            }
         }
         std::string extra;
         if (input >> extra) {
-            std::cout << "Usage: /train [UPDATES] [BYTES_PER_FILE]\n";
+            std::cout << (timed ? "Usage: /train-timed SECONDS [BYTES_PER_FILE]\n"
+                                : "Usage: /train [UPDATES] [BYTES_PER_FILE]\n");
             return true;
         }
 
@@ -2265,12 +2314,17 @@ private:
         training.maximum_windows_per_file = options_.transformer_windows_per_file;
         training.maximum_updates = maximum_updates;
         training.epochs = maximum_updates + 1U;
-        training.checkpoint_every_updates = 10U;
+        training.checkpoint_every_updates = timed ? 50U : 10U;
+        training.maximum_duration_seconds = maximum_duration_seconds;
         training.checkpoint_path = options_.transformer_checkpoint_path.string();
 
-        std::cout << theme_.paint(resume ? "resuming byte training" : "starting byte training",
+        std::cout << theme_.paint(resume ? "resuming byte training"
+                                         : (timed ? "starting timed byte training"
+                                                  : "starting byte training"),
                                   ConsoleColor::green)
-                  << " files=" << sources.size() << " updates=" << maximum_updates
+                  << " files=" << sources.size()
+                  << (timed ? " seconds=" + std::to_string(maximum_duration_seconds)
+                            : " updates=" + std::to_string(maximum_updates))
                   << " bytes_per_file=" << maximum_bytes
                   << " (Ctrl-X stops after the current update and saves)\n";
         const auto started = std::chrono::steady_clock::now();
@@ -2293,8 +2347,10 @@ private:
         const auto elapsed = std::chrono::duration<double>(
                                   std::chrono::steady_clock::now() - started)
                                   .count();
-        std::cout << theme_.paint(report.stopped || cancelled ? "byte training stopped"
-                                                               : "byte training finished",
+        std::cout << theme_.paint(report.timed_out ? "byte training timer finished"
+                                                   : (report.stopped || cancelled
+                                                          ? "byte training stopped"
+                                                          : "byte training finished"),
                                   report.stopped || cancelled ? ConsoleColor::yellow
                                                                : ConsoleColor::green)
                   << " updates=" << report.optimizer_updates
@@ -2796,6 +2852,7 @@ int main(int argc, char* argv[]) {
     agentari::parallel::set_max_cpu_usage_percent(options.max_cpu_usage_percent);
     agentari::parallel::set_default_worker_count(options.workers);
     console_save_requested = 0;
+    console_exit_requested = 0;
     ConsoleSignalGuard signal_guard;
     try {
         return ConsoleSession(options).run();
