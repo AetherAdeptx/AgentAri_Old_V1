@@ -22,6 +22,14 @@ The current word predictor is intentionally simple. It learns from observed
 text and transition evidence, but it does not yet have the contextual depth or
 general language ability of modern open-source language models.
 
+The byte-level Transformer training path now avoids two common small-corpus
+failure modes: large files are sampled from seeded random offsets instead of
+only their prefixes, and training windows are shuffled between epochs. Chat
+decoding uses top-k plus nucleus sampling and a repetition penalty, while the
+console can feed a bounded eight-turn persisted conversation back into the
+model. These improve use of the available data and reduce decoding loops; they
+do not turn the 141k-parameter prototype into a modern general-purpose LLM.
+
 The first tokenizer-neuron path now covers all four levels: character, semantic
 part, word, and reverse-context transitions route to deterministic neuron
 slots, update persistent scalar state through the polymorphic interface, and
@@ -45,9 +53,15 @@ Useful options:
 
 ```bash
 ./tools/install_and_run.sh --no-run       # install, build, and test only
+./tools/install_and_run.sh --offline --no-run  # build and test without network/package access
 ./tools/install_and_run.sh --app          # build and launch the SDL app
 ./tools/install_and_run.sh --console --workers 0
 ```
+
+Before disconnecting, run `./tools/agentari-doctor`. It checks the local
+compiler, build artifacts, and corpus without contacting a network. If the
+mechanical-drive corpus is unavailable, the runtime falls back to the
+checked-in `examples/` files for a small offline smoke run.
 
 After a build, the latest local console can also be opened from any Bash
 terminal with:
@@ -141,7 +155,9 @@ For an offline start/stop/chat workflow, see
 [`docs/OFFLINE_RUNBOOK.md`](docs/OFFLINE_RUNBOOK.md).
 
 Plain text is treated as `/chat` and uses the newest discovered byte-model
-checkpoint. Use `/learn TEXT` for explicit hierarchical-tokenizer learning.
+checkpoint. Training creates the default model when no checkpoint exists and
+automatically reloads the existing checkpoint for `/train` and `/train-timed`.
+Use `/learn TEXT` for explicit hierarchical-tokenizer learning.
 `/predict` displays up to 64 candidate words; use Up/Down and Enter to select
 one in a real terminal. `/generate`
 follows the learned character transitions for a bounded deterministic

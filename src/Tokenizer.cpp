@@ -18,6 +18,15 @@ namespace {
 constexpr std::size_t minimum_ascii_capacity = 256U;
 constexpr std::array<char, 8U> predictor_checkpoint_magic{{'F', 'A', 'C', 'K', 'P', 'T', '0', '2'}};
 
+std::size_t checked_size_sum(const std::size_t left,
+                             const std::size_t right,
+                             const char* message) {
+    if (left > std::numeric_limits<std::size_t>::max() - right) {
+        throw std::overflow_error(message);
+    }
+    return left + right;
+}
+
 template <typename Value>
 bool write_binary(std::ostream& output, const Value& value) {
     output.write(reinterpret_cast<const char*>(&value), static_cast<std::streamsize>(sizeof(Value)));
@@ -75,6 +84,15 @@ bool read_float_vectors(std::istream& input, std::vector<std::vector<float>>& ve
     }
     return true;
 }
+
+struct TemporaryPredictorCheckpointCleanup {
+    std::filesystem::path path;
+
+    ~TemporaryPredictorCheckpointCleanup() noexcept {
+        std::error_code error;
+        std::filesystem::remove(path, error);
+    }
+};
 
 std::uint64_t predictor_configuration_fingerprint(const LayeredTokenizer& tokenizer,
                                                    const PredictorConfig& config,
@@ -170,11 +188,24 @@ LayeredTokenizer::LayeredTokenizer(TokenizerConfig config)
         throw std::invalid_argument("the ASCII base layer must contain exactly 256 tokens");
     }
 
-    const std::size_t ascii_capacity =
-        config_.ascii_base_capacity + config_.ascii_expansion_capacity;
-    const std::size_t total_primitive_capacity = this->primitive_capacity();
-    records_.reserve(ascii_capacity + total_primitive_capacity +
-                     config_.vocabulary_capacity);
+    const std::size_t ascii_capacity = checked_size_sum(
+        config_.ascii_base_capacity, config_.ascii_expansion_capacity,
+        "tokenizer ASCII capacity overflows the host size type");
+    const std::size_t total_primitive_capacity = checked_size_sum(
+        config_.primitive_rule_capacity, config_.primitive_expansion_capacity,
+        "tokenizer primitive capacity overflows the host size type");
+    const std::size_t initial_record_count = checked_size_sum(
+        checked_size_sum(ascii_capacity, total_primitive_capacity,
+                         "tokenizer record capacity overflows the host size type"),
+        1U, "tokenizer record capacity overflows the host size type");
+    const std::size_t maximum_token_id =
+        static_cast<std::size_t>(std::numeric_limits<TokenId>::max());
+    if (initial_record_count == 0U || initial_record_count - 1U > maximum_token_id ||
+        config_.vocabulary_capacity > maximum_token_id - (initial_record_count - 1U)) {
+        throw std::length_error("tokenizer capacities exceed the TokenId address space");
+    }
+    records_.reserve(checked_size_sum(initial_record_count, config_.vocabulary_capacity,
+                                      "tokenizer reserve size overflows the host size type"));
     for (std::size_t index = 0U; index < ascii_capacity; ++index) {
         records_.push_back(TokenRecord{
             .id = static_cast<TokenId>(index),
@@ -223,7 +254,10 @@ std::size_t LayeredTokenizer::primitive_count() const noexcept {
 }
 
 std::size_t LayeredTokenizer::primitive_capacity() const noexcept {
-    return config_.primitive_rule_capacity + config_.primitive_expansion_capacity;
+    return config_.primitive_rule_capacity >
+                   std::numeric_limits<std::size_t>::max() - config_.primitive_expansion_capacity
+               ? std::numeric_limits<std::size_t>::max()
+               : config_.primitive_rule_capacity + config_.primitive_expansion_capacity;
 }
 
 std::size_t LayeredTokenizer::vocabulary_size() const noexcept {
@@ -322,6 +356,9 @@ TokenId LayeredTokenizer::add_word(std::string word, std::size_t rank) {
     }
     if (word_ids_.size() >= config_.vocabulary_capacity) {
         throw std::length_error("word vocabulary capacity exhausted");
+    }
+    if (records_.size() > static_cast<std::size_t>(std::numeric_limits<TokenId>::max())) {
+        throw std::length_error("tokenizer TokenId address space exhausted");
     }
 
     const TokenId id = static_cast<TokenId>(records_.size());
@@ -686,8 +723,11 @@ float LayeredTokenizer::mobility_for_depth(std::uint8_t depth) noexcept {
 }
 
 std::vector<TokenId> ContextWindow::flatten(std::size_t maximum_words) const {
-    const std::size_t total = goal_words.size() + frame_words.size() +
-                              sampled_history_words.size() + recent_words.size();
+    const std::size_t total = checked_size_sum(
+        checked_size_sum(checked_size_sum(goal_words.size(), frame_words.size(),
+                                          "context window size overflows"),
+                         sampled_history_words.size(), "context window size overflows"),
+        recent_words.size(), "context window size overflows");
     std::vector<TokenId> result;
     if (maximum_words == 0U || total <= maximum_words) {
         result.reserve(total);
@@ -779,8 +819,12 @@ std::vector<TokenId> ContextSteering::sample_history(const std::vector<TokenId>&
         const std::size_t first = slot > config_.neighborhood_radius
                                        ? slot - config_.neighborhood_radius
                                        : 0U;
-        const std::size_t last = std::min(history.size() - 1U,
-                                           slot + config_.neighborhood_radius);
+        const std::size_t maximum_slot = history.size() - 1U;
+        const std::size_t last = config_.neighborhood_radius >
+                                         std::numeric_limits<std::size_t>::max() - slot
+                                     ? maximum_slot
+                                     : std::min(maximum_slot,
+                                                slot + config_.neighborhood_radius);
 
         std::size_t best = slot;
         std::size_t best_rank = 0U;
@@ -806,9 +850,9 @@ void ContextSteering::rebuild_frames() {
     frames_.clear();
     for (const auto& [log_number, words] : logs_) {
         std::size_t frame_index = 0U;
-        for (std::size_t offset = 0U; offset < words.size();
-             offset += config_.frame_word_count, ++frame_index) {
-            const std::size_t end = std::min(words.size(), offset + config_.frame_word_count);
+        for (std::size_t offset = 0U; offset < words.size(); ++frame_index) {
+            const std::size_t remaining = words.size() - offset;
+            const std::size_t end = offset + std::min(remaining, config_.frame_word_count);
             std::unordered_map<TokenId, std::size_t> counts;
             for (std::size_t index = offset; index < end; ++index) {
                 if (is_known_word(*tokenizer_, words[index])) {
@@ -840,6 +884,13 @@ void ContextSteering::rebuild_frames() {
                 .frame_index = frame_index,
                 .salient_words = std::move(candidates),
             });
+            if (end == words.size()) {
+                break;
+            }
+            if (config_.frame_word_count > std::numeric_limits<std::size_t>::max() - offset) {
+                throw std::overflow_error("context frame offset overflow");
+            }
+            offset += config_.frame_word_count;
         }
     }
     while (frames_.size() > config_.retained_frame_count) {
@@ -1099,7 +1150,8 @@ void WordPredictor::train_model_tokens(const std::vector<TokenId>& tokens) {
     std::vector<std::size_t> starts;
     starts.reserve(config_.maximum_training_windows_per_observation);
     for (std::size_t start = 0U;
-         start < final_start && starts.size() + 1U < config_.maximum_training_windows_per_observation;) {
+         start < final_start &&
+         starts.size() < config_.maximum_training_windows_per_observation - 1U;) {
         starts.push_back(start);
         if (stride > final_start - start) {
             break;
@@ -1113,14 +1165,16 @@ void WordPredictor::train_model_tokens(const std::vector<TokenId>& tokens) {
     float loss_sum = 0.0F;
     for (std::size_t repeat = 0U; repeat < config_.training_repeats_per_observation; ++repeat) {
         for (std::size_t group_start = 0U; group_start < starts.size();
-             group_start += config_.gradient_accumulation_steps) {
-            const std::size_t group_end = std::min(
-                starts.size(), group_start + config_.gradient_accumulation_steps);
+             group_start += std::min(config_.gradient_accumulation_steps,
+                                    starts.size() - group_start)) {
+            const std::size_t group_end = group_start + std::min(
+                config_.gradient_accumulation_steps, starts.size() - group_start);
             const std::size_t group_size = group_end - group_start;
             loss_sum = 0.0F;
             for (std::size_t group_index = group_start; group_index < group_end; ++group_index) {
                 const std::size_t start = starts[group_index];
-                const std::size_t end = std::min(model_tokens.size(), start + sequence_limit);
+                const std::size_t end = start +
+                                         std::min(model_tokens.size() - start, sequence_limit);
                 std::vector<std::size_t> sequence(model_tokens.begin() +
                                                        static_cast<std::ptrdiff_t>(start),
                                                    model_tokens.begin() +
@@ -1132,7 +1186,13 @@ void WordPredictor::train_model_tokens(const std::vector<TokenId>& tokens) {
                 const std::vector<std::size_t> targets(sequence.begin() + 1, sequence.end());
                 const nn::Tensor raw_loss = model_.loss(input, targets);
                 const float raw_value = raw_loss.values().front();
+                if (!std::isfinite(raw_value)) {
+                    throw std::runtime_error("token predictor loss became non-finite");
+                }
                 loss_sum += raw_value;
+                if (!std::isfinite(loss_sum)) {
+                    throw std::runtime_error("token predictor accumulated loss became non-finite");
+                }
                 const nn::Tensor training_loss = group_size == 1U
                                                      ? raw_loss
                                                      : raw_loss / static_cast<float>(group_size);
@@ -1173,7 +1233,15 @@ bool WordPredictor::observe_file(const std::string& path,
     const std::size_t batch_limit = std::max<std::size_t>(2U, batch_product);
     std::size_t bytes_read = 0U;
     while (std::getline(input, line)) {
+        if (line.size() == std::numeric_limits<std::size_t>::max()) {
+            error = "training text line is too large: " + path;
+            return false;
+        }
         const std::size_t line_bytes = line.size() + 1U;
+        if (bytes_read > std::numeric_limits<std::size_t>::max() - line_bytes) {
+            error = "training text byte counter overflow: " + path;
+            return false;
+        }
         const bool exceeds_limit = maximum_bytes != 0U &&
                                     (bytes_read > maximum_bytes ||
                                      line_bytes > maximum_bytes - bytes_read);
@@ -1239,7 +1307,16 @@ std::vector<Prediction> WordPredictor::predict(const std::vector<TokenId>& conte
     nn::NoGradGuard no_grad;
     const nn::Tensor logits = model_.forward(model_context);
     const std::size_t vocabulary = model_.config().vocabulary_size - 1U;
+    if (vocabulary == 0U || logits.ndim() != 2U || logits.shape()[0] == 0U ||
+        logits.shape()[1] < vocabulary ||
+        logits.shape()[0] > std::numeric_limits<std::size_t>::max() / logits.shape()[1]) {
+        throw std::runtime_error("token predictor returned invalid logits dimensions");
+    }
     const std::size_t row = (logits.shape()[0] - 1U) * logits.shape()[1];
+    if (std::any_of(logits.values().begin(), logits.values().end(),
+                    [](const float value) { return !std::isfinite(value); })) {
+        throw std::runtime_error("token predictor returned non-finite logits");
+    }
     std::vector<std::size_t> indices(vocabulary, 0U);
     for (std::size_t index = 0U; index < vocabulary; ++index) {
         indices[index] = index;
@@ -1257,6 +1334,9 @@ std::vector<Prediction> WordPredictor::predict(const std::vector<TokenId>& conte
     double denominator = 0.0;
     for (std::size_t index = 0U; index < result_count; ++index) {
         denominator += std::exp(static_cast<double>(logits.values()[row + indices[index]] - maximum));
+    }
+    if (!(denominator > 0.0) || !std::isfinite(denominator)) {
+        throw std::runtime_error("token predictor probability normalization failed");
     }
     std::vector<Prediction> result;
     result.reserve(result_count);
@@ -1341,13 +1421,22 @@ void WordPredictor::apply_prediction_error(float normalized_error) {
 }
 
 bool WordPredictor::save_checkpoint(const std::string& path, std::string& error) {
-    const std::filesystem::path target(path);
-    const std::filesystem::path temporary = target.string() + ".tmp";
-    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-    if (!output) {
-        error = "could not open predictor checkpoint for writing: " + path;
-        return false;
-    }
+    try {
+        if (path.empty()) {
+            error = "predictor checkpoint path must not be empty";
+            return false;
+        }
+        const std::filesystem::path target(path);
+        if (target.has_parent_path()) {
+            std::filesystem::create_directories(target.parent_path());
+        }
+        const std::filesystem::path temporary = target.string() + ".tmp";
+        const TemporaryPredictorCheckpointCleanup cleanup{temporary};
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            error = "could not open predictor checkpoint for writing: " + path;
+            return false;
+        }
     output.write(predictor_checkpoint_magic.data(),
                  static_cast<std::streamsize>(predictor_checkpoint_magic.size()));
     const std::uint64_t active_vocabulary = active_vocabulary_size();
@@ -1362,6 +1451,10 @@ bool WordPredictor::save_checkpoint(const std::string& path, std::string& error)
         return false;
     }
     for (nn::Tensor* parameter : model_.parameters()) {
+        if (parameter == nullptr) {
+            error = "predictor model exposed a null parameter";
+            return false;
+        }
         const std::uint64_t value_count = parameter->numel();
         if (!write_binary(output, value_count)) {
             error = "could not write predictor parameter size";
@@ -1402,15 +1495,24 @@ bool WordPredictor::save_checkpoint(const std::string& path, std::string& error)
         error = "could not atomically install predictor checkpoint: " + rename_error.message();
         return false;
     }
-    return true;
+        return true;
+    } catch (const std::exception& exception) {
+        error = "predictor checkpoint save failed: " + std::string(exception.what());
+        return false;
+    }
 }
 
 bool WordPredictor::load_checkpoint(const std::string& path, std::string& error) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        error = "could not open predictor checkpoint: " + path;
-        return false;
-    }
+    try {
+        if (path.empty()) {
+            error = "predictor checkpoint path must not be empty";
+            return false;
+        }
+        std::ifstream input(path, std::ios::binary);
+        if (!input) {
+            error = "could not open predictor checkpoint: " + path;
+            return false;
+        }
     std::array<char, predictor_checkpoint_magic.size()> magic{};
     input.read(magic.data(), static_cast<std::streamsize>(magic.size()));
     std::uint64_t active_vocabulary = 0U;
@@ -1431,6 +1533,10 @@ bool WordPredictor::load_checkpoint(const std::string& path, std::string& error)
     std::vector<std::vector<float>> parameter_values;
     parameter_values.reserve(parameters.size());
     for (const nn::Tensor* parameter : parameters) {
+        if (parameter == nullptr) {
+            error = "predictor model exposed a null parameter";
+            return false;
+        }
         std::uint64_t value_count = 0U;
         if (!read_binary(input, value_count) || value_count != parameter->numel()) {
             error = "predictor checkpoint parameter shape mismatch";
@@ -1439,7 +1545,8 @@ bool WordPredictor::load_checkpoint(const std::string& path, std::string& error)
         std::vector<float> values(parameter->numel(), 0.0F);
         input.read(reinterpret_cast<char*>(values.data()),
                    static_cast<std::streamsize>(values.size() * sizeof(float)));
-        if (!input) {
+        if (!input || std::any_of(values.begin(), values.end(),
+                                  [](const float value) { return !std::isfinite(value); })) {
             error = "could not read predictor parameters";
             return false;
         }
@@ -1462,13 +1569,17 @@ bool WordPredictor::load_checkpoint(const std::string& path, std::string& error)
         return false;
     }
     optimizer_state.update_count = static_cast<std::size_t>(optimizer_updates);
+    if (!std::isfinite(loss)) {
+        error = "predictor checkpoint loss is non-finite";
+        return false;
+    }
+    if (!tokenizer_neural_.load(input, error)) {
+        return false;
+    }
     try {
         optimizer_.load_state(std::move(optimizer_state));
     } catch (const std::exception& exception) {
         error = "predictor checkpoint optimizer mismatch: " + std::string(exception.what());
-        return false;
-    }
-    if (!tokenizer_neural_.load(input, error)) {
         return false;
     }
     for (std::size_t index = 0U; index < parameters.size(); ++index) {
@@ -1478,6 +1589,10 @@ bool WordPredictor::load_checkpoint(const std::string& path, std::string& error)
     training_steps_ = static_cast<std::size_t>(training_steps);
     last_loss_ = loss;
     return true;
+    } catch (const std::exception& exception) {
+        error = "predictor checkpoint load failed: " + std::string(exception.what());
+        return false;
+    }
 }
 
 std::size_t WordPredictor::maximum_context_words() const noexcept {

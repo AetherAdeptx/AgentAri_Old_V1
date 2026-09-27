@@ -223,7 +223,8 @@ void predictive_layers_learn() {
         .maximum_transition_neurons = 4096U,
     });
     std::size_t scaled_total = 0U;
-    for (const PredictionLayerState& layer : scaled_network.state().layers) {
+    const PredictionNetworkState scaled_state = scaled_network.state();
+    for (const PredictionLayerState& layer : scaled_state.layers) {
         scaled_total += layer.neuron_count;
         require(layer.neuron_count >= 16U,
                 "global minimum was not preserved during rescaling");
@@ -841,6 +842,28 @@ void teacher_feedback_contract() {
             "teacher feedback accounting is inconsistent");
 }
 
+void spatial_allocator_rejects_impossible_populations() {
+    using namespace agentari::text::hierarchical;
+    SpatialNeuronMap spatial;
+
+    const std::vector<std::size_t> empty_layers{0U, 0U};
+    spatial.allocate(empty_layers);
+    require(spatial.size() == 0U && spatial.occupied_cell_count() == 0U,
+            "empty spatial layers did not produce an empty map");
+
+    bool rejected_overfull_grid = false;
+    try {
+        const std::vector<std::size_t> overfull_layers{spatial_grid_cell_count + 1U};
+        spatial.allocate(overfull_layers);
+    } catch (const std::length_error&) {
+        rejected_overfull_grid = true;
+    }
+    require(rejected_overfull_grid, "spatial allocator accepted more neurons than grid cells");
+
+    require(spatial.find(SpatialCoordinate{spatial_grid_width, 0U, 0U}) == nullptr,
+            "spatial lookup indexed outside the grid");
+}
+
 }  // namespace
 
 int main() {
@@ -857,6 +880,7 @@ int main() {
         batched_observation_contract();
         worker_local_delta_contract();
         teacher_feedback_contract();
+        spatial_allocator_rejects_impossible_populations();
         std::cout << "hierarchical prediction tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& exception) {

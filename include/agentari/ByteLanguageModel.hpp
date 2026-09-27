@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,6 +26,13 @@ struct ByteTrainingConfig {
     std::size_t checkpoint_every_updates{10U};
     std::size_t maximum_duration_seconds{0U}; // zero means no wall-clock limit.
     std::string checkpoint_path{};
+    // Randomized byte windows expose the trainer to the middle and end of
+    // large files instead of repeatedly learning only their prefixes.
+    bool randomize_source_offsets{true};
+    // Shuffle windows before each epoch so batches do not always contain the
+    // same neighboring records. A fixed random_seed keeps this reproducible.
+    bool shuffle_training_windows{true};
+    std::uint64_t random_seed{0U}; // zero derives a fresh seed for each call.
 };
 
 struct ByteTrainingReport {
@@ -57,7 +65,9 @@ public:
                                    std::size_t maximum_new_tokens = 96U,
                                    float temperature = 0.8F,
                                    std::size_t top_k = 40U,
-                                   std::uint64_t seed = 0xC0FFEEULL) const;
+                                   std::uint64_t seed = 0xC0FFEEULL,
+                                   float top_p = 0.92F,
+                                   float repetition_penalty = 1.08F) const;
 
     [[nodiscard]] std::size_t optimizer_update_count() const noexcept;
     [[nodiscard]] std::size_t parameter_count() const noexcept;
@@ -71,7 +81,8 @@ private:
     [[nodiscard]] static std::vector<std::size_t> read_bytes(
         const std::filesystem::path& path,
         std::size_t maximum_bytes,
-        std::size_t& bytes_read);
+        std::size_t& bytes_read,
+        std::mt19937_64* random);
 };
 
 }  // namespace agentari::nn

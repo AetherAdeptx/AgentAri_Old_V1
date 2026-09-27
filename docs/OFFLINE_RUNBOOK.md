@@ -3,10 +3,23 @@
 The shortest local workflow is:
 
 ```bash
+./tools/agentari-doctor
 agentari-train-start --updates-per-cycle 25 --workers 0 --max-cpu-usage 85
 agentari-train-status
 agentari
 ```
+
+`agentari-doctor` is read-only and does not use a package manager or network.
+For a fresh disconnected checkout, build the console and tests with:
+
+```bash
+./tools/install_and_run.sh --offline --no-run
+```
+
+If the mechanical-drive corpus is not mounted, the trainer and console use
+`data/training` when present, then the checked-in `examples/` corpus. Set
+`AGENTARI_TRAIN_CORPUS_ROOT` and `AGENTARI_TRAIN_RUN_ROOT` to relocate those
+paths without editing the source.
 
 `agentari-train-start` runs in the background, samples random files and byte
 windows from the mechanical-drive corpus, resumes the newest checkpoint, and

@@ -346,6 +346,7 @@ void print_usage(const char* program) {
               << "  /save                         Flush the readable state journal\n"
               << "  /quit                         End the session\n\n"
               << "Plain text is treated as /chat TEXT. Use /learn TEXT for explicit tokenizer learning.\n"
+              << "Training creates a model when no checkpoint exists and resumes one when available.\n"
               << "In a terminal, a/z or Up/Down scroll output, Ctrl-P cycles palettes, Ctrl-R cycles\n"
               << "reasoning levels, and /search TEXT filters it. Ctrl-X cancels a task;\n"
               << "Ctrl-C saves, closes the application, and returns to the shell.\n";
@@ -676,6 +677,14 @@ void finalize_options(ConsoleOptions& options) {
             options.transformer_data_directory = stored_training_data;
         } else if (std::filesystem::is_directory(stored_book_sources, source_error)) {
             options.transformer_data_directory = stored_book_sources;
+        } else if (std::filesystem::is_directory(options.program_directory / "data" / "training",
+                                                 source_error)) {
+            options.transformer_data_directory = options.program_directory / "data" / "training";
+        } else if (std::filesystem::is_directory(options.program_directory / "examples",
+                                                 source_error)) {
+            // A fresh disconnected checkout still has a small, usable corpus
+            // for smoke training and console validation.
+            options.transformer_data_directory = options.program_directory / "examples";
         } else {
             options.transformer_data_directory = options.data_directory / "training";
         }
@@ -1136,6 +1145,7 @@ TerminalSize detect_terminal_size() noexcept {
 std::string strip_ansi(std::string_view value) {
     std::string result;
     result.reserve(value.size());
+    static constexpr char hex_digits[] = "0123456789abcdef";
     bool escape = false;
     bool csi = false;
     for (const char character : value) {
@@ -1155,8 +1165,21 @@ std::string strip_ansi(std::string_view value) {
             }
             continue;
         }
-        if (character != '\r') {
+        const auto byte = static_cast<unsigned char>(character);
+        if (byte == static_cast<unsigned char>('\r')) {
+            continue;
+        }
+        if (byte == static_cast<unsigned char>('\n') ||
+            byte == static_cast<unsigned char>('\t') || (byte >= 32U && byte <= 126U)) {
             result.push_back(character);
+        } else {
+            // Model output is byte-oriented and can contain arbitrary control
+            // bytes before it has learned a useful text distribution. Keep
+            // the raw response in the journal, but never send those bytes to
+            // an interactive terminal or a human-readable output dump.
+            result.append("\\x");
+            result.push_back(hex_digits[(byte >> 4U) & 0x0FU]);
+            result.push_back(hex_digits[byte & 0x0FU]);
         }
     }
     return result;
@@ -1319,8 +1342,11 @@ private:
     std::size_t output_scroll_offset_{0U};
     std::string search_query_{};
     std::string chat_name_{};
+    std::deque<std::pair<std::string, std::string>> chat_history_{};
     std::size_t command_count_{0U};
     bool byte_checkpoint_loaded_{false};
+
+    static constexpr std::size_t maximum_chat_history_turns = 8U;
 
     static constexpr std::string_view state_header = "AGENTARI_CONSOLE_STATE_V1";
 
@@ -1752,10 +1778,11 @@ private:
             keep_running = false;
         }
         if (!output.empty()) {
+            const std::string safe_output = strip_ansi(output);
             if (!interactive_) {
-                std::cout << output;
+                std::cout << safe_output;
             }
-            append_output(output);
+            append_output(safe_output);
         }
         ++command_count_;
         return keep_running;
@@ -1885,6 +1912,13 @@ private:
                 const HierarchicalTokenTrace trace = tokenizer_.encode(text);
                 tokenizer_.apply_teacher_feedback(trace, quality);
                 network_.apply_teacher_feedback(trace, quality, confidence);
+            } else if (kind == 'C') {
+                std::string user_text;
+                std::string response;
+                if (!(event >> std::quoted(user_text) >> std::quoted(response))) {
+                    throw std::runtime_error("invalid chat record in state file");
+                }
+                remember_chat_turn(user_text, response);
             } else {
                 throw std::runtime_error("unknown record in state file");
             }
@@ -1944,6 +1978,42 @@ private:
         state_stream_.flush();
         state_healthy_ = state_stream_.good();
         return state_healthy_;
+    }
+
+    bool append_chat_event(const std::string_view user_text,
+                           const std::string_view response) {
+        if (!state_healthy_) {
+            return false;
+        }
+        state_stream_ << "C " << std::quoted(std::string(user_text)) << ' '
+                      << std::quoted(std::string(response)) << '\n';
+        state_stream_.flush();
+        state_healthy_ = state_stream_.good();
+        return state_healthy_;
+    }
+
+    void remember_chat_turn(const std::string_view user_text,
+                            const std::string_view response) {
+        chat_history_.emplace_back(user_text, response);
+        while (chat_history_.size() > maximum_chat_history_turns) {
+            chat_history_.pop_front();
+        }
+    }
+
+    [[nodiscard]] std::string chat_prompt_with_history(
+        const std::string_view current_prompt) const {
+        std::string prompt;
+        for (const auto& [user_text, response] : chat_history_) {
+            prompt.append("User: ");
+            prompt.append(user_text);
+            prompt.append("\nAssistant: ");
+            prompt.append(response);
+            prompt.push_back('\n');
+        }
+        prompt.append("User: ");
+        prompt.append(current_prompt);
+        prompt.append("\nAssistant: ");
+        return prompt;
     }
 
     void report_state_write_failure() const {
@@ -2352,21 +2422,27 @@ private:
                       << options_.transformer_data_directory << '\n';
             return true;
         }
-        if (resume) {
+        bool loaded_existing_checkpoint = false;
+        if (resume || (!byte_checkpoint_loaded_ && byte_model_.optimizer_update_count() == 0U)) {
             std::error_code filesystem_error;
-            if (!std::filesystem::is_regular_file(options_.transformer_checkpoint_path,
-                                                  filesystem_error)) {
+            const bool checkpoint_available = std::filesystem::is_regular_file(
+                options_.transformer_checkpoint_path, filesystem_error);
+            if (!checkpoint_available && resume) {
                 std::cout << theme_.paint("resume unavailable:", ConsoleColor::red)
                           << " no checkpoint at " << options_.transformer_checkpoint_path << '\n';
                 return true;
             }
-            try {
-                byte_model_.load_checkpoint(options_.transformer_checkpoint_path.string());
-                byte_checkpoint_loaded_ = true;
-            } catch (const std::exception& exception) {
-                std::cout << theme_.paint("resume failed:", ConsoleColor::red)
-                          << ' ' << exception.what() << '\n';
-                return true;
+            if (checkpoint_available) {
+                try {
+                    byte_model_.load_checkpoint(options_.transformer_checkpoint_path.string());
+                    byte_checkpoint_loaded_ = true;
+                    loaded_existing_checkpoint = true;
+                } catch (const std::exception& exception) {
+                    std::cout << theme_.paint(resume ? "resume failed:" : "checkpoint load failed:",
+                                              ConsoleColor::red)
+                              << ' ' << exception.what() << '\n';
+                    return true;
+                }
             }
         }
 
@@ -2380,7 +2456,7 @@ private:
         training.maximum_duration_seconds = maximum_duration_seconds;
         training.checkpoint_path = options_.transformer_checkpoint_path.string();
 
-        std::cout << theme_.paint(resume ? "resuming byte training"
+        std::cout << theme_.paint(resume || loaded_existing_checkpoint ? "resuming byte training"
                                          : (timed ? "starting timed byte training"
                                                   : "starting byte training"),
                                   ConsoleColor::green)
@@ -2457,8 +2533,13 @@ private:
             return true;
         }
         try {
-            const std::string response = byte_model_.chat(prompt, 96U, 0.8F, 40U,
+            const std::string response = byte_model_.chat(
+                chat_prompt_with_history(prompt), 96U, 0.75F, 50U,
                                                            command_count_ + 1U);
+            remember_chat_turn(prompt, response);
+            if (!append_chat_event(prompt, response)) {
+                report_state_write_failure();
+            }
             std::cout << theme_.paint("agentari model:", ConsoleColor::magenta)
                       << ' ' << response << '\n';
         } catch (const std::exception& exception) {

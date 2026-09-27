@@ -5,6 +5,16 @@ SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=agentari-train-common
 source "$SCRIPT_DIRECTORY/agentari-train-common"
 
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    cat <<'EOF'
+Usage: agentari-train-status
+
+Prints the background trainer process state and the latest structured status
+file. It does not contact a network or modify training data.
+EOF
+    exit 0
+fi
+
 AGENTARI_PID="$(agentari_read_pid)"
 if agentari_pid_alive "$AGENTARI_PID"; then
     printf '%s\n' 'process=running'

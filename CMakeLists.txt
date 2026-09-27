@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(AGENTARI_BUILD_APP "Build the SDL realtime application" ON)
+option(AGENTARI_BUILD_APP "Build the SDL realtime application" OFF)
 option(AGENTARI_ENABLE_VULKAN "Build the Vulkan compute backend when the SDK is available" ON)
 
 set(AGENTARI_VULKAN_SDK_ROOT "${CMAKE_SOURCE_DIR}/third_party/vulkan-sdk/usr")
@@ -17,9 +17,31 @@ find_library(AGENTARI_VULKAN_LIBRARY NAMES vulkan libvulkan.so.1
 find_program(AGENTARI_GLSLC_EXECUTABLE NAMES glslc
     PATHS "${AGENTARI_VULKAN_SDK_ROOT}/bin")
 
+# CMake caches find_* results. If a package was removed or a system linker
+# alias disappeared, invalidate only that stale cache entry so an offline
+# rebuild can fall back to the versioned loader or the CPU backend.
+if(AGENTARI_VULKAN_LIBRARY AND NOT EXISTS "${AGENTARI_VULKAN_LIBRARY}")
+    unset(AGENTARI_VULKAN_LIBRARY CACHE)
+    find_library(AGENTARI_VULKAN_LIBRARY NAMES vulkan libvulkan.so.1
+        PATHS "${AGENTARI_VULKAN_SDK_ROOT}/lib64" /usr/lib64 /usr/lib)
+endif()
+if(AGENTARI_VULKAN_INCLUDE_DIR AND NOT EXISTS
+   "${AGENTARI_VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
+    unset(AGENTARI_VULKAN_INCLUDE_DIR CACHE)
+    find_path(AGENTARI_VULKAN_INCLUDE_DIR NAMES vulkan/vulkan.h
+        PATHS "${AGENTARI_VULKAN_SDK_ROOT}/include" /usr/include)
+endif()
+if(AGENTARI_GLSLC_EXECUTABLE AND NOT EXISTS "${AGENTARI_GLSLC_EXECUTABLE}")
+    unset(AGENTARI_GLSLC_EXECUTABLE CACHE)
+    find_program(AGENTARI_GLSLC_EXECUTABLE NAMES glslc
+        PATHS "${AGENTARI_VULKAN_SDK_ROOT}/bin")
+endif()
+
 set(AGENTARI_VULKAN_READY OFF)
 if(AGENTARI_ENABLE_VULKAN AND AGENTARI_VULKAN_INCLUDE_DIR AND
-   AGENTARI_VULKAN_LIBRARY AND AGENTARI_GLSLC_EXECUTABLE)
+   EXISTS "${AGENTARI_VULKAN_INCLUDE_DIR}/vulkan/vulkan.h" AND
+   AGENTARI_VULKAN_LIBRARY AND EXISTS "${AGENTARI_VULKAN_LIBRARY}" AND
+   AGENTARI_GLSLC_EXECUTABLE AND EXISTS "${AGENTARI_GLSLC_EXECUTABLE}")
     set(AGENTARI_VULKAN_READY ON)
     set(AGENTARI_VULKAN_SHADER "${CMAKE_CURRENT_BINARY_DIR}/agentari-matmul.comp.spv")
     set(AGENTARI_VULKAN_ELEMENTWISE_SHADER
@@ -175,6 +197,9 @@ add_test(NAME agentari-byte-language-model-tests
 add_executable(agentari-tokenizer-tests
     tests/TokenizerTests.cpp
 )
+target_compile_definitions(agentari-tokenizer-tests PRIVATE
+    AGENTARI_PROJECT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
 target_link_libraries(agentari-tokenizer-tests PRIVATE agentari-nn)
 target_compile_options(agentari-tokenizer-tests PRIVATE
     -Wall
@@ -285,6 +310,9 @@ target_compile_options(agentari-console PRIVATE
 
 add_executable(agentari-trainer
     tools/AgentAriCorpusTrainer.cpp
+)
+target_compile_definitions(agentari-trainer PRIVATE
+    AGENTARI_PROJECT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )
 target_link_libraries(agentari-trainer PRIVATE agentari-nn)
 target_compile_options(agentari-trainer PRIVATE

@@ -5,6 +5,16 @@ SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=agentari-train-common
 source "$SCRIPT_DIRECTORY/agentari-train-common"
 
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    cat <<'EOF'
+Usage: agentari-train-stop
+
+Requests a graceful stop from the background AgentAri trainer. The trainer
+writes a resumable checkpoint before it exits.
+EOF
+    exit 0
+fi
+
 AGENTARI_PID="$(agentari_read_pid)"
 if ! agentari_pid_alive "$AGENTARI_PID"; then
     printf '%s\n' 'AgentAri training is not running.'

@@ -104,6 +104,7 @@ public:
     [[nodiscard]] std::vector<Tensor*> parameters() noexcept;
 
 private:
+    std::size_t maximum_sequence_length_;
     std::size_t model_dimension_;
     std::size_t query_head_count_;
     std::size_t key_value_head_count_;
@@ -137,6 +138,12 @@ struct GenerationConfig {
     std::size_t maximum_new_tokens{32U};
     float temperature{0.8F};
     std::size_t top_k{40U};
+    // Nucleus sampling retains the smallest probability mass whose cumulative
+    // probability reaches this value. 1.0 disables the cutoff.
+    float top_p{1.0F};
+    // Penalizes tokens already present in the prompt/continuation. 1.0 is
+    // neutral; values above 1.0 reduce short repetitive loops.
+    float repetition_penalty{1.0F};
     std::uint64_t seed{0xC0FFEEULL};
 };
 

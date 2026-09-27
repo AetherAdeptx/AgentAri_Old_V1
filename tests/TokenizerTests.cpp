@@ -29,7 +29,14 @@ void layered_map_and_predictor() {
     require(LayeredTokenizer::encode_ascii("A!") == std::vector<TokenId>{65U, 33U},
             "ASCII layer did not preserve bytes");
     std::string depth_error;
-    require(tokenizer.load_depth_map_file("../data/token-depth-regions.tsv", depth_error),
+    const std::filesystem::path source_root =
+#ifdef AGENTARI_PROJECT_SOURCE_DIR
+        std::filesystem::path(AGENTARI_PROJECT_SOURCE_DIR);
+#else
+        std::filesystem::current_path();
+#endif
+    require(tokenizer.load_depth_map_file(
+                (source_root / "data" / "token-depth-regions.tsv").string(), depth_error),
             "token depth map did not load: " + depth_error);
     require(tokenizer.record(65U).depth == 224U &&
                 std::fabs(tokenizer.token_mobility(65U) - 0.12F) < 1.0e-6F,

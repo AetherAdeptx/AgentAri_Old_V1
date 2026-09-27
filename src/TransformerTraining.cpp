@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string_view>
@@ -122,12 +123,16 @@ void write_float_vector(std::ostream& output, const std::vector<float>& values) 
     }
 }
 
-std::vector<float> read_float_vector(std::istream& input) {
+std::vector<float> read_float_vector(std::istream& input,
+                                     const std::optional<std::size_t> expected_size = {}) {
     const std::uint64_t encoded_size = read_u64(input);
     if (encoded_size > maximum_checkpoint_elements) {
         throw std::runtime_error("checkpoint vector is unreasonably large");
     }
     const std::size_t size = from_u64(encoded_size, "checkpoint vector size");
+    if (expected_size.has_value() && size != *expected_size) {
+        throw std::runtime_error("checkpoint vector shape does not match model");
+    }
     std::vector<float> values(size, 0.0F);
     for (float& value : values) {
         value = read_float(input);
@@ -156,6 +161,15 @@ void validate_optimizer_hyperparameters(const TrainerConfig& config) {
     require_finite(config.optimizer_epsilon, "AdamW epsilon");
     require_finite(config.weight_decay, "AdamW weight decay");
 }
+
+struct TemporaryCheckpointCleanup {
+    std::filesystem::path path;
+
+    ~TemporaryCheckpointCleanup() noexcept {
+        std::error_code error;
+        std::filesystem::remove(path, error);
+    }
+};
 
 }  // namespace
 
@@ -215,8 +229,9 @@ std::vector<TrainingExample> TokenDataset::make_windows(
         while (start + 1U < record.size() &&
                (maximum_windows_per_record == 0U ||
                 windows_for_record < maximum_windows_per_record)) {
-            const std::size_t end = std::min(record.size(),
-                                              start + maximum_sequence_length + 1U);
+            const std::size_t available = record.size() - start;
+            const std::size_t window_width = maximum_sequence_length + 1U;
+            const std::size_t end = start + std::min(available, window_width);
             if (end <= start + 1U) {
                 break;
             }
@@ -231,6 +246,9 @@ std::vector<TrainingExample> TokenDataset::make_windows(
             last_end = end;
             if (end == record.size()) {
                 break;
+            }
+            if (effective_stride > std::numeric_limits<std::size_t>::max() - start) {
+                throw std::overflow_error("training window stride overflow");
             }
             const std::size_t next_start = start + effective_stride;
             if (next_start <= start) {
@@ -485,6 +503,7 @@ void TransformerTrainer::save_checkpoint(const std::string& path) const {
         std::filesystem::create_directories(destination.parent_path());
     }
     const std::filesystem::path temporary = destination.string() + ".tmp";
+    const TemporaryCheckpointCleanup cleanup{temporary};
     std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
     if (!output) {
         throw std::runtime_error("could not open temporary trainer checkpoint");
@@ -514,6 +533,9 @@ void TransformerTrainer::save_checkpoint(const std::string& path) const {
         throw std::runtime_error("failed to flush trainer checkpoint");
     }
     output.close();
+    if (!output) {
+        throw std::runtime_error("failed to close trainer checkpoint");
+    }
     std::error_code error;
     std::filesystem::rename(temporary, destination, error);
     if (error) {
@@ -556,11 +578,10 @@ void TransformerTrainer::load_checkpoint(const std::string& path) {
     std::vector<std::vector<float>> parameter_values;
     parameter_values.reserve(parameter_count);
     for (const Tensor* parameter : parameters) {
-        const std::vector<float> values = read_float_vector(input);
-        if (parameter == nullptr || values.size() != parameter->numel()) {
-            throw std::runtime_error("trainer checkpoint tensor shape does not match model");
+        if (parameter == nullptr) {
+            throw std::runtime_error("model exposed a null parameter");
         }
-        parameter_values.push_back(values);
+        parameter_values.push_back(read_float_vector(input, parameter->numel()));
     }
 
     AdamW::State state;
@@ -571,11 +592,10 @@ void TransformerTrainer::load_checkpoint(const std::string& path) {
     }
     state.first_moment.reserve(first_count);
     for (const Tensor* parameter : parameters) {
-        std::vector<float> values = read_float_vector(input);
-        if (parameter == nullptr || values.size() != parameter->numel()) {
-            throw std::runtime_error("trainer checkpoint first moment shape does not match model");
+        if (parameter == nullptr) {
+            throw std::runtime_error("model exposed a null parameter");
         }
-        state.first_moment.push_back(std::move(values));
+        state.first_moment.push_back(read_float_vector(input, parameter->numel()));
     }
     const std::size_t second_count = from_u64(read_u64(input), "second moment count");
     if (second_count != parameters.size()) {
@@ -583,11 +603,10 @@ void TransformerTrainer::load_checkpoint(const std::string& path) {
     }
     state.second_moment.reserve(second_count);
     for (const Tensor* parameter : parameters) {
-        std::vector<float> values = read_float_vector(input);
-        if (parameter == nullptr || values.size() != parameter->numel()) {
-            throw std::runtime_error("trainer checkpoint second moment shape does not match model");
+        if (parameter == nullptr) {
+            throw std::runtime_error("model exposed a null parameter");
         }
-        state.second_moment.push_back(std::move(values));
+        state.second_moment.push_back(read_float_vector(input, parameter->numel()));
     }
 
     optimizer_.load_state(std::move(state));

@@ -5,6 +5,23 @@ SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=agentari-train-common
 source "$SCRIPT_DIRECTORY/agentari-train-common"
 
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    cat <<'EOF'
+Usage: agentari-train-start [trainer options]
+
+Starts the resumable trainer in the background. The arguments are passed to
+agentari-trainer; common options include --updates-per-cycle, --workers,
+--max-cpu-usage, --cycle-delay-ms, and --no-compressed.
+
+Environment overrides:
+  AGENTARI_PROJECT_ROOT       Project containing the built trainer
+  AGENTARI_TRAIN_CORPUS_ROOT  Recursive training corpus
+  AGENTARI_TRAIN_RUN_ROOT     Checkpoint, status, and log directory
+  AGENTARI_TRAIN_CHECKPOINT   Explicit checkpoint to resume/write
+EOF
+    exit 0
+fi
+
 if [[ ! -d "$AGENTARI_TRAIN_CORPUS_ROOT" ]]; then
     printf '%s\n' "Training corpus not found: $AGENTARI_TRAIN_CORPUS_ROOT" >&2
     exit 1

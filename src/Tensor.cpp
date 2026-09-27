@@ -72,7 +72,11 @@ std::size_t element_count(const Shape& shape) {
 
     std::size_t count = 1U;
     for (const std::size_t dimension : shape) {
-        if (dimension != 0U && count > std::numeric_limits<std::size_t>::max() / dimension) {
+        if (dimension == 0U) {
+            count = 0U;
+            continue;
+        }
+        if (count != 0U && count > std::numeric_limits<std::size_t>::max() / dimension) {
             throw std::overflow_error("tensor shape is too large");
         }
         count *= dimension;
@@ -91,7 +95,11 @@ std::vector<std::size_t> strides_for(const Shape& shape) {
     std::size_t stride = 1U;
     for (std::size_t index = shape.size(); index > 0U; --index) {
         strides[index - 1U] = stride;
-        stride *= shape[index - 1U];
+        const std::size_t dimension = shape[index - 1U];
+        if (dimension != 0U && stride > std::numeric_limits<std::size_t>::max() / dimension) {
+            throw std::overflow_error("tensor strides are too large");
+        }
+        stride *= dimension;
     }
     return strides;
 }
@@ -108,7 +116,15 @@ std::size_t offset_for(const Shape& shape, std::initializer_list<std::size_t> in
         if (index >= shape[dimension_index]) {
             throw std::out_of_range("tensor index is outside its shape");
         }
-        offset += index * strides[dimension_index];
+        if (index != 0U && strides[dimension_index] >
+                                std::numeric_limits<std::size_t>::max() / index) {
+            throw std::overflow_error("tensor index offset is too large");
+        }
+        const std::size_t contribution = index * strides[dimension_index];
+        if (offset > std::numeric_limits<std::size_t>::max() - contribution) {
+            throw std::overflow_error("tensor index offset is too large");
+        }
+        offset += contribution;
         ++dimension_index;
     }
     return offset;
@@ -356,8 +372,10 @@ Tensor Tensor::random_normal(Shape shape,
                              float standard_deviation,
                              std::uint64_t seed,
                              bool requires_grad) {
-    if (!(standard_deviation >= 0.0F)) {
-        throw std::invalid_argument("normal distribution standard deviation must be non-negative");
+    if (!std::isfinite(mean_value) || !(standard_deviation >= 0.0F) ||
+        !std::isfinite(standard_deviation)) {
+        throw std::invalid_argument(
+            "normal distribution mean and standard deviation must be finite, with non-negative deviation");
     }
     std::mt19937_64 generator(seed);
     std::normal_distribution<float> distribution(mean_value, standard_deviation);
@@ -460,6 +478,10 @@ void Tensor::backward(const Tensor& gradient) const {
     }
     if (shape() != gradient.shape()) {
         throw std::invalid_argument("backward gradient shape does not match output shape");
+    }
+    if (std::any_of(gradient.values().begin(), gradient.values().end(),
+                    [](const float value) { return !std::isfinite(value); })) {
+        throw std::invalid_argument("backward gradient must contain only finite values");
     }
 
     parallel::Config parallel_config;
@@ -620,8 +642,8 @@ Tensor operator*(float scalar, const Tensor& value) {
 }
 
 Tensor operator/(const Tensor& value, float scalar) {
-    if (scalar == 0.0F) {
-        throw std::invalid_argument("tensor division by zero");
+    if (scalar == 0.0F || !std::isfinite(scalar)) {
+        throw std::invalid_argument("tensor division requires a finite non-zero scalar");
     }
     return value * (1.0F / scalar);
 }
@@ -629,7 +651,9 @@ Tensor operator/(const Tensor& value, float scalar) {
 Tensor matmul(const Tensor& left, const Tensor& right) {
     require_defined(left, "matmul");
     require_defined(right, "matmul");
-    if (left.ndim() != 2U || right.ndim() != 2U || left.shape()[1] != right.shape()[0]) {
+    if (left.ndim() != 2U || right.ndim() != 2U || left.shape()[0] == 0U ||
+        left.shape()[1] == 0U || right.shape()[1] == 0U ||
+        left.shape()[1] != right.shape()[0]) {
         throw std::invalid_argument("matmul requires rank-2 tensors with compatible inner dimensions");
     }
 
@@ -809,11 +833,18 @@ Tensor sum(const Tensor& value) {
 
 Tensor mean(const Tensor& value) {
     require_defined(value, "mean");
+    if (value.numel() == 0U) {
+        throw std::invalid_argument("mean cannot operate on an empty tensor");
+    }
     return sum(value) / static_cast<float>(value.numel());
 }
 
 Tensor softmax(const Tensor& value) {
     require_defined(value, "softmax");
+    if (std::any_of(value.values().begin(), value.values().end(),
+                    [](const float element) { return !std::isfinite(element); })) {
+        throw std::invalid_argument("softmax input must contain only finite values");
+    }
     if (value.ndim() == 0U) {
         return Tensor::ones(Shape{}, should_track(value));
     }
@@ -871,12 +902,22 @@ Tensor softmax(const Tensor& value) {
 
 Tensor cross_entropy(const Tensor& logits, const std::vector<std::size_t>& targets) {
     require_defined(logits, "cross_entropy");
-    if (logits.ndim() != 2U || logits.shape()[0] != targets.size() || logits.shape()[1] == 0U) {
+    if (logits.ndim() != 2U || logits.shape()[0] == 0U ||
+        logits.shape()[0] != targets.size() || logits.shape()[1] == 0U) {
         throw std::invalid_argument("cross_entropy requires [batch, classes] logits and one target per row");
     }
 
     const std::size_t batch = logits.shape()[0];
     const std::size_t classes = logits.shape()[1];
+    if (std::any_of(logits.values().begin(), logits.values().end(),
+                    [](const float value) { return !std::isfinite(value); })) {
+        throw std::invalid_argument("cross_entropy logits must be finite");
+    }
+    for (const std::size_t target : targets) {
+        if (target >= classes) {
+            throw std::out_of_range("cross_entropy target is outside the class dimension");
+        }
+    }
     std::vector<float> probabilities(logits.numel(), 0.0F);
     std::vector<float> row_losses(batch, 0.0F);
     parallel::Config parallel_config;
@@ -893,6 +934,9 @@ Tensor cross_entropy(const Tensor& logits, const std::vector<std::size_t>& targe
             const float exponent = std::exp(logits.values()[row * classes + column] - maximum);
             probabilities[row * classes + column] = exponent;
             denominator += exponent;
+        }
+        if (!(denominator > 0.0F) || !std::isfinite(denominator)) {
+            throw std::runtime_error("cross_entropy softmax denominator is invalid");
         }
         row_losses[row] = std::log(denominator) + maximum -
                           logits.values()[row * classes + targets[row]];
@@ -930,7 +974,8 @@ Tensor cross_entropy(const Tensor& logits, const std::vector<std::size_t>& targe
 
 Tensor embedding(const Tensor& weights, const std::vector<std::size_t>& token_ids) {
     require_defined(weights, "embedding");
-    if (weights.ndim() != 2U) {
+    if (weights.ndim() != 2U || weights.shape()[0] == 0U || weights.shape()[1] == 0U ||
+        token_ids.empty()) {
         throw std::invalid_argument("embedding weights must have shape [vocabulary, features]");
     }
     const std::size_t vocabulary = weights.shape()[0];
@@ -939,6 +984,9 @@ Tensor embedding(const Tensor& weights, const std::vector<std::size_t>& token_id
         if (token >= vocabulary) {
             throw std::out_of_range("embedding token is outside the vocabulary");
         }
+    }
+    if (token_ids.size() > std::numeric_limits<std::size_t>::max() / features) {
+        throw std::overflow_error("embedding output is too large");
     }
     std::vector<float> output_data(token_ids.size() * features, 0.0F);
     parallel::Config parallel_config;
@@ -972,10 +1020,11 @@ Tensor embedding(const Tensor& weights, const std::vector<std::size_t>& token_id
 Tensor rms_norm(const Tensor& value, const Tensor& weight, float epsilon) {
     require_defined(value, "rms_norm");
     require_defined(weight, "rms_norm");
-    if (value.ndim() != 2U || weight.ndim() != 1U || value.shape()[1] != weight.shape()[0]) {
+    if (value.ndim() != 2U || value.shape()[1] == 0U || weight.ndim() != 1U ||
+        weight.shape()[0] == 0U || value.shape()[1] != weight.shape()[0]) {
         throw std::invalid_argument("rms_norm requires [rows, features] input and [features] weight");
     }
-    if (!(epsilon > 0.0F)) {
+    if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) {
         throw std::invalid_argument("rms_norm epsilon must be positive");
     }
 
@@ -1048,7 +1097,9 @@ Tensor apply_rope(const Tensor& value,
                   float theta,
                   std::size_t position_offset) {
     require_defined(value, "apply_rope");
-    if (value.ndim() != 4U || rotary_dimension == 0U || rotary_dimension > value.shape()[3] ||
+    if (value.ndim() != 4U || value.shape()[0] == 0U || value.shape()[1] == 0U ||
+        value.shape()[2] == 0U || value.shape()[3] == 0U || rotary_dimension == 0U ||
+        rotary_dimension > value.shape()[3] ||
         rotary_dimension % 2U != 0U || !(theta > 1.0F)) {
         throw std::invalid_argument("apply_rope requires rank-4 input, an even rotary dimension, and theta > 1");
     }
@@ -1057,6 +1108,10 @@ Tensor apply_rope(const Tensor& value,
     const std::size_t heads = value.shape()[1];
     const std::size_t sequence = value.shape()[2];
     const std::size_t features = value.shape()[3];
+    if (!std::isfinite(theta) || position_offset >
+                                      std::numeric_limits<std::size_t>::max() - (sequence - 1U)) {
+        throw std::invalid_argument("rotary position or theta is invalid");
+    }
     std::vector<float> output_data = value.values();
     parallel::Config parallel_config;
     parallel_config.minimum_parallel_work = 32U;
@@ -1134,7 +1189,9 @@ Tensor scaled_dot_product_attention(const Tensor& query,
     require_defined(value, "scaled_dot_product_attention");
     if (query.ndim() != 4U || key.ndim() != 4U || value.ndim() != 4U ||
         query.shape()[0] != key.shape()[0] || key.shape()[0] != value.shape()[0] ||
-        query.shape()[1] == 0U || key.shape()[1] == 0U ||
+        query.shape()[0] == 0U || query.shape()[1] == 0U || key.shape()[1] == 0U ||
+        query.shape()[2] == 0U || key.shape()[2] == 0U || query.shape()[3] == 0U ||
+        value.shape()[3] == 0U ||
         query.shape()[1] % key.shape()[1] != 0U || query.shape()[3] != key.shape()[3] ||
         key.shape()[2] != value.shape()[2]) {
         throw std::invalid_argument("attention received incompatible [batch, heads, sequence, features] tensors");
@@ -1148,9 +1205,30 @@ Tensor scaled_dot_product_attention(const Tensor& query,
     const std::size_t head_dimension = query.shape()[3];
     const std::size_t value_dimension = value.shape()[3];
     const float scale = 1.0F / std::sqrt(static_cast<float>(head_dimension));
-    const std::size_t probability_count = batch * query_heads * query_length * key_length;
+    if (!std::isfinite(scale) || query_position_offset >
+                                      std::numeric_limits<std::size_t>::max() - (query_length - 1U)) {
+        throw std::invalid_argument("attention dimensions or query position are invalid");
+    }
+    const auto checked_product = [](const std::size_t left,
+                                    const std::size_t right,
+                                    const char* message) {
+        if (left != 0U && right > std::numeric_limits<std::size_t>::max() / left) {
+            throw std::overflow_error(message);
+        }
+        return left * right;
+    };
+    const std::size_t probability_count = checked_product(
+        checked_product(checked_product(batch, query_heads,
+                                        "attention probability shape is too large"),
+                        query_length, "attention probability shape is too large"),
+        key_length, "attention probability shape is too large");
+    const std::size_t output_count = checked_product(
+        checked_product(checked_product(batch, query_heads,
+                                        "attention output shape is too large"),
+                        query_length, "attention output shape is too large"),
+        value_dimension, "attention output shape is too large");
     std::vector<float> probabilities(probability_count, 0.0F);
-    std::vector<float> output_data(batch * query_heads * query_length * value_dimension, 0.0F);
+    std::vector<float> output_data(output_count, 0.0F);
 
     const auto probability_index = [query_heads, query_length, key_length](std::size_t batch_index,
                                                                              std::size_t head,
@@ -1194,6 +1272,9 @@ Tensor scaled_dot_product_attention(const Tensor& query,
                         probability_index(batch_index, head, query_index, key_index);
                     probabilities[probability_offset] = std::exp(probabilities[probability_offset] - maximum);
                     denominator += probabilities[probability_offset];
+                }
+                if (!(denominator > 0.0F) || !std::isfinite(denominator)) {
+                    throw std::runtime_error("attention softmax denominator is invalid");
                 }
                 for (std::size_t key_index = 0U; key_index < last_key; ++key_index) {
                     const std::size_t probability_offset =
@@ -1322,34 +1403,50 @@ Tensor concatenate_sequence(const Tensor& prefix, const Tensor& suffix) {
     const std::size_t prefix_length = prefix.shape()[2];
     const std::size_t suffix_length = suffix.shape()[2];
     const std::size_t features = prefix.shape()[3];
-    std::vector<float> output_data((prefix_length + suffix_length) * batch * heads * features, 0.0F);
+    if (batch == 0U || heads == 0U || features == 0U ||
+        (prefix_length == 0U && suffix_length == 0U) ||
+        prefix_length > std::numeric_limits<std::size_t>::max() - suffix_length) {
+        throw std::invalid_argument("sequence concatenation dimensions are invalid");
+    }
+    const std::size_t sequence = prefix_length + suffix_length;
+    const auto checked_product = [](const std::size_t left, const std::size_t right) {
+        if (left != 0U && right > std::numeric_limits<std::size_t>::max() / left) {
+            throw std::overflow_error("sequence concatenation is too large");
+        }
+        return left * right;
+    };
+    const std::size_t output_count = checked_product(
+        checked_product(checked_product(batch, heads), sequence), features);
+    const std::size_t work_items = checked_product(checked_product(batch, heads), sequence);
+    std::vector<float> output_data(output_count, 0.0F);
     parallel::Config parallel_config;
     parallel_config.minimum_parallel_work = 32U;
-    parallel::parallel_for(0U, batch * heads * (prefix_length + suffix_length),
+    parallel::parallel_for(0U, work_items,
                            [&](std::size_t flat_index) {
-                const std::size_t position = flat_index % (prefix_length + suffix_length);
-                const std::size_t head = (flat_index / (prefix_length + suffix_length)) % heads;
+                const std::size_t position = flat_index % sequence;
+                const std::size_t head = (flat_index / sequence) % heads;
                 const std::size_t batch_index = flat_index /
-                                                 (heads * (prefix_length + suffix_length));
+                                                 (heads * sequence);
                 const bool from_prefix = position < prefix_length;
                 const std::size_t source_position = from_prefix ? position : position - prefix_length;
                 const std::size_t source_length = from_prefix ? prefix_length : suffix_length;
                 const std::size_t source_offset =
                     ((batch_index * heads + head) * source_length + source_position) * features;
                 const std::size_t output_offset =
-                    ((batch_index * heads + head) * (prefix_length + suffix_length) + position) * features;
+                    ((batch_index * heads + head) * sequence + position) * features;
                 for (std::size_t feature = 0U; feature < features; ++feature) {
                     output_data[output_offset + feature] =
                         (from_prefix ? prefix.values() : suffix.values())[source_offset + feature];
                 }
                            }, parallel_config);
-    return Tensor(Shape{batch, heads, prefix_length + suffix_length, features},
+    return Tensor(Shape{batch, heads, sequence, features},
                   std::move(output_data), false);
 }
 
 Tensor split_attention_heads(const Tensor& value, std::size_t head_count) {
     require_defined(value, "split_attention_heads");
-    if (value.ndim() != 2U || head_count == 0U || value.shape()[1] % head_count != 0U) {
+    if (value.ndim() != 2U || value.shape()[0] == 0U || value.shape()[1] == 0U ||
+        head_count == 0U || value.shape()[1] % head_count != 0U) {
         throw std::invalid_argument(
             "split_attention_heads requires [sequence, heads * features] input");
     }
@@ -1392,7 +1489,8 @@ Tensor split_attention_heads(const Tensor& value, std::size_t head_count) {
 
 Tensor merge_attention_heads(const Tensor& value) {
     require_defined(value, "merge_attention_heads");
-    if (value.ndim() != 4U || value.shape()[0] != 1U) {
+    if (value.ndim() != 4U || value.shape()[0] != 1U || value.shape()[1] == 0U ||
+        value.shape()[2] == 0U || value.shape()[3] == 0U) {
         throw std::invalid_argument(
             "merge_attention_heads requires [1, heads, sequence, features] input");
     }
@@ -1434,7 +1532,7 @@ Tensor merge_attention_heads(const Tensor& value) {
 
 std::size_t argmax_last_row(const Tensor& value) {
     require_defined(value, "argmax_last_row");
-    if (value.ndim() != 2U || value.shape()[1] == 0U) {
+    if (value.ndim() != 2U || value.shape()[0] == 0U || value.shape()[1] == 0U) {
         throw std::invalid_argument("argmax_last_row requires a rank-2 tensor with a non-empty final dimension");
     }
     const std::size_t width = value.shape()[1];
@@ -1463,10 +1561,13 @@ float l2_norm(const std::vector<Tensor*>& parameters) {
 }
 
 void clip_grad_norm(const std::vector<Tensor*>& parameters, float maximum_norm) {
-    if (!(maximum_norm > 0.0F)) {
+    if (!(maximum_norm > 0.0F) || !std::isfinite(maximum_norm)) {
         throw std::invalid_argument("maximum gradient norm must be positive");
     }
     const float norm = l2_norm(parameters);
+    if (!std::isfinite(norm)) {
+        throw std::runtime_error("gradient norm is not finite");
+    }
     if (norm <= maximum_norm || norm == 0.0F) {
         return;
     }

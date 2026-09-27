@@ -1,8 +1,25 @@
 #!/usr/bin/env bash
 
-AGENTARI_PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-/var/home/Ari/Codex/AI/Projects/AgentAri}"
-AGENTARI_STORAGE_ROOT="${AGENTARI_STORAGE_ROOT:-/var/mnt/Storage/AI-Data/AgentAri}"
-AGENTARI_TRAIN_CORPUS_ROOT="${AGENTARI_TRAIN_CORPUS_ROOT:-$AGENTARI_STORAGE_ROOT/TrainingData}"
+AGENTARI_SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+AGENTARI_PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$AGENTARI_SCRIPT_DIRECTORY/.." && pwd)}"
+if [[ -n "${AGENTARI_STORAGE_ROOT:-}" ]]; then
+    :
+elif [[ -d /var/mnt/Storage/AI-Data/AgentAri ]]; then
+    AGENTARI_STORAGE_ROOT=/var/mnt/Storage/AI-Data/AgentAri
+else
+    AGENTARI_STORAGE_ROOT="$AGENTARI_PROJECT_ROOT/data/offline-storage"
+fi
+if [[ -n "${AGENTARI_TRAIN_CORPUS_ROOT:-}" ]]; then
+    :
+elif [[ -d "$AGENTARI_STORAGE_ROOT/TrainingData" ]]; then
+    AGENTARI_TRAIN_CORPUS_ROOT="$AGENTARI_STORAGE_ROOT/TrainingData"
+elif [[ -d "$AGENTARI_PROJECT_ROOT/data/training" ]]; then
+    AGENTARI_TRAIN_CORPUS_ROOT="$AGENTARI_PROJECT_ROOT/data/training"
+else
+    # The checked-in examples make the trainer usable on a fresh, disconnected
+    # checkout until a larger corpus is attached.
+    AGENTARI_TRAIN_CORPUS_ROOT="$AGENTARI_PROJECT_ROOT/examples"
+fi
 AGENTARI_TRAIN_RUN_ROOT="${AGENTARI_TRAIN_RUN_ROOT:-$AGENTARI_STORAGE_ROOT/TrainingRuns/automated}"
 AGENTARI_TRAIN_PID_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.pid"
 AGENTARI_TRAIN_STATUS_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.status"
@@ -10,13 +27,15 @@ AGENTARI_TRAIN_LOG_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.log"
 AGENTARI_TRAIN_STDOUT_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.stdout.log"
 
 agentari_latest_trainer() {
+    [[ -d "$AGENTARI_PROJECT_ROOT" ]] || return 0
     find "$AGENTARI_PROJECT_ROOT" -type f -name agentari-trainer -perm -111 \
-        -printf '%T@ %p\n' 2>/dev/null | sort -nr | sed -n '1s/^[^ ]* //p'
+        -printf '%T@ %p\n' 2>/dev/null | sort -nr | sed -n '1s/^[^ ]* //p' || true
 }
 
 agentari_latest_checkpoint() {
+    [[ -d "$AGENTARI_STORAGE_ROOT/TrainingRuns" ]] || return 0
     find "$AGENTARI_STORAGE_ROOT/TrainingRuns" -type f -name '*.checkpoint' \
-        -printf '%T@ %p\n' 2>/dev/null | sort -nr | sed -n '1s/^[^ ]* //p'
+        -printf '%T@ %p\n' 2>/dev/null | sort -nr | sed -n '1s/^[^ ]* //p' || true
 }
 
 agentari_read_pid() {
@@ -26,6 +45,14 @@ agentari_read_pid() {
 }
 
 agentari_pid_alive() {
-    local process_id="$1"
-    [[ "$process_id" =~ ^[0-9]+$ ]] && kill -0 "$process_id" 2>/dev/null
+    local process_id="${1:-}"
+    local command_line=''
+    [[ "$process_id" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$process_id" 2>/dev/null || return 1
+    if [[ -r "/proc/$process_id/cmdline" ]]; then
+        command_line="$(tr '\0' ' ' < "/proc/$process_id/cmdline")"
+    else
+        command_line="$(ps -p "$process_id" -o command= 2>/dev/null || true)"
+    fi
+    [[ "$command_line" == *agentari-trainer* ]]
 }

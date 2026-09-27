@@ -4,6 +4,7 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -146,13 +147,31 @@ TrainerConfig ByteLanguageModel::default_trainer_config() {
 std::vector<std::size_t> ByteLanguageModel::read_bytes(
     const std::filesystem::path& path,
     const std::size_t maximum_bytes,
-    std::size_t& bytes_read) {
+    std::size_t& bytes_read,
+    std::mt19937_64* random) {
     if (maximum_bytes < 2U) {
         throw std::invalid_argument("maximum training bytes per file must be at least two");
     }
     std::ifstream input(path, std::ios::binary);
     if (!input) {
         throw std::runtime_error("could not open training source: " + path.string());
+    }
+    input.seekg(0, std::ios::end);
+    const std::streamoff file_size = input.tellg();
+    if (file_size < 0) {
+        throw std::runtime_error("could not determine training source size: " + path.string());
+    }
+    std::streamoff offset = 0;
+    const auto maximum_bytes_offset = static_cast<std::uintmax_t>(maximum_bytes);
+    const auto source_size = static_cast<std::uintmax_t>(file_size);
+    if (random != nullptr && source_size > maximum_bytes_offset) {
+        std::uniform_int_distribution<std::uintmax_t> distribution(
+            0U, source_size - maximum_bytes_offset);
+        offset = static_cast<std::streamoff>(distribution(*random));
+    }
+    input.seekg(offset, std::ios::beg);
+    if (!input) {
+        throw std::runtime_error("could not seek training source: " + path.string());
     }
     std::vector<std::size_t> tokens;
     tokens.reserve(maximum_bytes);
@@ -188,10 +207,23 @@ ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
 
     TokenDataset dataset;
     ByteTrainingReport report;
+    const std::uint64_t seed = config.random_seed == 0U
+                                   ? static_cast<std::uint64_t>(
+                                         std::chrono::steady_clock::now()
+                                             .time_since_epoch()
+                                             .count()) ^
+                                         static_cast<std::uint64_t>(
+                                             trainer_.optimizer_update_count() + 1U)
+                                   : config.random_seed;
+    std::mt19937_64 random(seed);
+    std::mt19937_64* random_source = config.randomize_source_offsets ? &random : nullptr;
     for (const std::filesystem::path& path : config.source_files) {
         std::size_t bytes_read = 0U;
         std::vector<std::size_t> tokens = read_bytes(
-            path, config.maximum_bytes_per_file, bytes_read);
+            path, config.maximum_bytes_per_file, bytes_read, random_source);
+        if (report.source_bytes > std::numeric_limits<std::size_t>::max() - bytes_read) {
+            throw std::overflow_error("byte training source byte count overflow");
+        }
         report.source_bytes += bytes_read;
         if (tokens.size() >= 2U) {
             dataset.add_record(std::move(tokens));
@@ -201,7 +233,7 @@ ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
         throw std::runtime_error("training sources did not contain enough bytes");
     }
 
-    const std::vector<TrainingExample> examples = dataset.make_windows(
+    std::vector<TrainingExample> examples = dataset.make_windows(
         trainer_.config().maximum_sequence_length,
         trainer_.config().window_stride,
         config.maximum_windows_per_file);
@@ -214,9 +246,11 @@ ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
     for (std::size_t epoch = 0U; epoch < config.epochs &&
                                   report.optimizer_updates < config.maximum_updates;
          ++epoch) {
+        if (config.shuffle_training_windows) {
+            std::shuffle(examples.begin(), examples.end(), random);
+        }
         for (std::size_t begin = 0U;
-             begin < examples.size() && report.optimizer_updates < config.maximum_updates;
-             begin += trainer_.config().batch_size) {
+             begin < examples.size() && report.optimizer_updates < config.maximum_updates;) {
             if (stop_requested.load(std::memory_order_acquire)) {
                 report.stopped = true;
                 break;
@@ -226,17 +260,27 @@ ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
                 report.timed_out = true;
                 break;
             }
-            const std::size_t end = std::min(examples.size(),
-                                             begin + trainer_.config().batch_size);
+            const std::size_t batch_count = std::min(
+                examples.size() - begin, trainer_.config().batch_size);
+            const std::size_t end = begin + batch_count;
             const TrainingMetrics metrics = trainer_.train_batch(
                 std::span<const TrainingExample>(
                     examples.data() + static_cast<std::ptrdiff_t>(begin), end - begin));
             ++report.optimizer_updates;
+            if (report.example_count > std::numeric_limits<std::size_t>::max() -
+                                           metrics.example_count ||
+                report.token_count > std::numeric_limits<std::size_t>::max() -
+                                          metrics.token_count) {
+                throw std::overflow_error("byte training metric count overflow");
+            }
             report.example_count += metrics.example_count;
             report.token_count += metrics.token_count;
             report.last_learning_rate = metrics.learning_rate;
             loss_total += static_cast<double>(metrics.mean_loss) *
                           static_cast<double>(metrics.example_count);
+            if (!std::isfinite(loss_total)) {
+                throw std::runtime_error("byte training loss became non-finite");
+            }
 
             if (!config.checkpoint_path.empty() &&
                 (config.checkpoint_every_updates > 0U &&
@@ -252,6 +296,7 @@ ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
                 report.timed_out = true;
                 break;
             }
+            begin = end;
         }
         if (report.stopped) {
             break;
@@ -285,7 +330,9 @@ std::string ByteLanguageModel::chat(const std::string_view prompt,
                                     const std::size_t maximum_new_tokens,
                                     const float temperature,
                                     const std::size_t top_k,
-                                    const std::uint64_t seed) const {
+                                    const std::uint64_t seed,
+                                    const float top_p,
+                                    const float repetition_penalty) const {
     if (prompt.empty()) {
         throw std::invalid_argument("byte chat prompt must not be empty");
     }
@@ -305,6 +352,8 @@ std::string ByteLanguageModel::chat(const std::string_view prompt,
                                        maximum_context - prompt_tokens.size()),
         .temperature = temperature,
         .top_k = top_k,
+        .top_p = top_p,
+        .repetition_penalty = repetition_penalty,
         .seed = seed,
     };
     const std::vector<std::size_t> result = model_.generate(prompt_tokens, generation);

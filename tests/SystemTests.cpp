@@ -167,6 +167,37 @@ void configurable_neurons() {
             "sparse mixture neuron routing was invalid");
 }
 
+void storage_bounds_are_checked() {
+    using namespace agentari::neuron;
+    DenseStorage<2U> dense;
+    QuantizedInt8Storage<2U> quantized;
+    BinaryStorage<2U> binary;
+
+    bool dense_rejected = false;
+    try {
+        (void)dense.get(2U);
+    } catch (const std::out_of_range&) {
+        dense_rejected = true;
+    }
+    require(dense_rejected, "dense neuron storage allowed an out-of-range read");
+
+    bool quantized_rejected = false;
+    try {
+        quantized.set(2U, 1.0F);
+    } catch (const std::out_of_range&) {
+        quantized_rejected = true;
+    }
+    require(quantized_rejected, "quantized neuron storage allowed an out-of-range write");
+
+    bool binary_rejected = false;
+    try {
+        binary.set(2U, 1.0F);
+    } catch (const std::out_of_range&) {
+        binary_rejected = true;
+    }
+    require(binary_rejected, "binary neuron storage allowed an out-of-range write");
+}
+
 void configurable_neuron_mix() {
     using agentari::neuron::NeuronMixConfig;
     using agentari::neuron::NeuronType;
@@ -278,6 +309,7 @@ int main() {
         scalable_cpu_matrix();
         transient_run_log();
         configurable_neurons();
+        storage_bounds_are_checked();
         configurable_neuron_mix();
         std::cout << "agentari system tests passed\n";
         return EXIT_SUCCESS;

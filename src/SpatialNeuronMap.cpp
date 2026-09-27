@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace agentari::text::hierarchical {
@@ -347,10 +348,19 @@ void SpatialNeuronMap::allocate(
         }
         total += count;
     }
+    if (layer_neuron_counts.size() >
+        static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
+        throw std::length_error("spatial layer count exceeds the layer ID range");
+    }
+    if (total > spatial_grid_cell_count) {
+        throw std::length_error("spatial neuron count exceeds the 128 cubed grid");
+    }
 
     clear();
-    ideal_isometric_spacing_ = std::cbrt(
-        static_cast<double>(spatial_grid_cell_count) / static_cast<double>(total));
+    ideal_isometric_spacing_ = total == 0U
+                                   ? 0.0
+                                   : std::cbrt(static_cast<double>(spatial_grid_cell_count) /
+                                               static_cast<double>(total));
 
     std::vector<std::size_t> assigned_by_layer(layer_neuron_counts.size(), 0U);
     if (assignments.size() > total) {
@@ -437,10 +447,16 @@ const SpatialNeuron* SpatialNeuronMap::find(const SpatialNeuronId id) const noex
 }
 
 const SpatialNeuron* SpatialNeuronMap::find(const SpatialCoordinate coordinate) const noexcept {
+    if (coordinate.x >= spatial_grid_width || coordinate.y >= spatial_grid_width ||
+        coordinate.z >= spatial_grid_width) {
+        return nullptr;
+    }
     const GridCell& cell = cells_[linear_index(coordinate)];
-    return cell.first_neuron == invalid_spatial_neuron_id
-               ? nullptr
-               : &neurons_[static_cast<std::size_t>(cell.first_neuron)];
+    if (cell.first_neuron == invalid_spatial_neuron_id ||
+        cell.first_neuron >= neurons_.size()) {
+        return nullptr;
+    }
+    return &neurons_[static_cast<std::size_t>(cell.first_neuron)];
 }
 
 std::size_t SpatialNeuronMap::visit_query(const SpatialSearchQuery& query,

@@ -1,21 +1,27 @@
-CXX ?= g++
-CXXFLAGS ?= -std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Wshadow
-SDL_CFLAGS ?= $(shell pkg-config --cflags sdl3 2>/dev/null)
-SDL_LIBS ?= $(shell pkg-config --libs sdl3 2>/dev/null)
+CMAKE ?= cmake
+BUILD_DIR ?= build-agentari
+BUILD_TYPE ?= Release
+BUILD_JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || printf '2')
 
-TARGET := build/agent-ari
-SOURCES := $(wildcard src/*.cpp)
+.PHONY: all console app test clean run
 
-.PHONY: all clean run
+# The default target is the SDL-free, SSH-friendly build so `make` works on a
+# disconnected machine with only a C++20 compiler and CMake installed.
+all: console
 
-all: $(TARGET)
+console:
+	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" -DAGENTARI_BUILD_APP=OFF
+	$(CMAKE) --build "$(BUILD_DIR)" --parallel "$(BUILD_JOBS)"
 
-$(TARGET): $(SOURCES)
-	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(SDL_CFLAGS) -Iinclude $(SOURCES) $(SDL_LIBS) -o $@
+app:
+	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" -DAGENTARI_BUILD_APP=ON
+	$(CMAKE) --build "$(BUILD_DIR)" --target agent-ari --parallel "$(BUILD_JOBS)"
 
-run: $(TARGET)
-	./$(TARGET)
+test: console
+	ctest --test-dir "$(BUILD_DIR)" --output-on-failure
+
+run: console
+	./"$(BUILD_DIR)"/agentari-console
 
 clean:
-	rm -rf build
+	$(CMAKE) --build "$(BUILD_DIR)" --target clean

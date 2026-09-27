@@ -6,8 +6,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -67,6 +69,8 @@ void byte_model_trains_stops_and_resumes() {
     training.epochs = 1U;
     training.checkpoint_every_updates = 1U;
     training.checkpoint_path = checkpoint.string();
+    training.randomize_source_offsets = false;
+    training.shuffle_training_windows = false;
     std::atomic_bool stop_requested{false};
     const ByteTrainingReport report = model.train(training, stop_requested);
     require(!report.stopped, "bounded byte-model training stopped unexpectedly");
@@ -80,11 +84,66 @@ void byte_model_trains_stops_and_resumes() {
     restored.load_checkpoint(checkpoint.string());
     require(restored.optimizer_update_count() == report.optimizer_updates,
             "byte-model checkpoint did not resume optimizer state");
-    require(!restored.chat("hello", 8U, 0.0F, 0U).empty(),
-            "byte-model chat returned no continuation");
+    const std::string response = restored.chat("hello", 8U, 0.0F, 0U);
+    require(!response.empty(), "byte-model chat returned no continuation");
+    for (const unsigned char byte : response) {
+        require(byte == '\n' || byte == '\r' || byte == '\t' || byte >= 32U,
+                "byte-model chat returned a raw terminal control byte");
+    }
 
     std::filesystem::remove(source, error);
     std::filesystem::remove(checkpoint, error);
+}
+
+void randomized_source_windows_are_seeded() {
+    using namespace agentari::nn;
+    const std::filesystem::path source =
+        std::filesystem::temp_directory_path() / "agentari-byte-random-source.txt";
+    const std::filesystem::path first_checkpoint =
+        std::filesystem::temp_directory_path() / "agentari-byte-random-first.bin";
+    const std::filesystem::path second_checkpoint =
+        std::filesystem::temp_directory_path() / "agentari-byte-random-second.bin";
+    {
+        std::ofstream output(source, std::ios::binary | std::ios::trunc);
+        require(output.good(), "could not create randomized-source test file");
+        for (std::size_t repeat = 0U; repeat < 128U; ++repeat) {
+            output << "prefix-" << repeat << "-alpha beta gamma delta epsilon\n";
+        }
+    }
+    std::error_code error;
+    std::filesystem::remove(first_checkpoint, error);
+    std::filesystem::remove(second_checkpoint, error);
+
+    ByteTrainingConfig training;
+    training.source_files = {source};
+    training.maximum_bytes_per_file = 128U;
+    training.maximum_windows_per_file = 2U;
+    training.maximum_updates = 1U;
+    training.epochs = 1U;
+    training.checkpoint_every_updates = 1U;
+    training.randomize_source_offsets = true;
+    training.random_seed = 0x12345678U;
+
+    ByteLanguageModel first(tiny_model_config(), tiny_trainer_config());
+    training.checkpoint_path = first_checkpoint.string();
+    std::atomic_bool stop_requested{false};
+    (void)first.train(training, stop_requested);
+
+    ByteLanguageModel second(tiny_model_config(), tiny_trainer_config());
+    training.checkpoint_path = second_checkpoint.string();
+    stop_requested.store(false);
+    (void)second.train(training, stop_requested);
+
+    std::ifstream first_input(first_checkpoint, std::ios::binary);
+    std::ifstream second_input(second_checkpoint, std::ios::binary);
+    const std::vector<char> first_bytes((std::istreambuf_iterator<char>(first_input)), {});
+    const std::vector<char> second_bytes((std::istreambuf_iterator<char>(second_input)), {});
+    require(!first_bytes.empty() && first_bytes == second_bytes,
+            "randomized source windows were not reproducible with a fixed seed");
+
+    std::filesystem::remove(source, error);
+    std::filesystem::remove(first_checkpoint, error);
+    std::filesystem::remove(second_checkpoint, error);
 }
 
 void byte_model_honors_pre_requested_stop() {
@@ -118,6 +177,7 @@ void byte_model_honors_pre_requested_stop() {
 int main() {
     try {
         byte_model_trains_stops_and_resumes();
+        randomized_source_windows_are_seeded();
         byte_model_honors_pre_requested_stop();
         std::cout << "agentari byte language model tests passed\n";
         return EXIT_SUCCESS;

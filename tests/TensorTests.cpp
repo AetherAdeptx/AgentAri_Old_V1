@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -141,6 +142,98 @@ void transformer_forward_backward_and_generation() {
     require(model.parameter_count() == 2736U, "parameter count mismatch");
 }
 
+void rejects_non_finite_cross_entropy_input() {
+    using namespace agentari::nn;
+    Tensor logits({1U, 2U}, std::vector<float>{
+                                        std::numeric_limits<float>::infinity(), 0.0F},
+                  false);
+    bool rejected = false;
+    try {
+        (void)cross_entropy(logits, {0U});
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "cross_entropy accepted non-finite logits");
+}
+
+void rejects_invalid_generation_sampling_settings() {
+    using namespace agentari::nn;
+    TransformerConfig config;
+    config.vocabulary_size = 8U;
+    config.maximum_sequence_length = 8U;
+    config.model_dimension = 8U;
+    config.layer_count = 1U;
+    config.attention_head_count = 2U;
+    config.key_value_head_count = 1U;
+    config.feed_forward_dimension = 16U;
+    TransformerModel model(config);
+
+    GenerationConfig invalid_top_p;
+    invalid_top_p.maximum_new_tokens = 1U;
+    invalid_top_p.top_p = 0.0F;
+    bool rejected_top_p = false;
+    try {
+        (void)model.generate({1U, 2U}, invalid_top_p);
+    } catch (const std::invalid_argument&) {
+        rejected_top_p = true;
+    }
+    require(rejected_top_p, "generation accepted an invalid top-p value");
+
+    GenerationConfig invalid_penalty;
+    invalid_penalty.maximum_new_tokens = 1U;
+    invalid_penalty.repetition_penalty = 0.5F;
+    bool rejected_penalty = false;
+    try {
+        (void)model.generate({1U, 2U}, invalid_penalty);
+    } catch (const std::invalid_argument&) {
+        rejected_penalty = true;
+    }
+    require(rejected_penalty, "generation accepted a sub-neutral repetition penalty");
+}
+
+void rejects_invalid_tensor_and_optimizer_edges() {
+    using namespace agentari::nn;
+
+    bool rejected_empty_mean = false;
+    try {
+        (void)mean(Tensor({0U, 2U}, 0.0F));
+    } catch (const std::invalid_argument&) {
+        rejected_empty_mean = true;
+    }
+    require(rejected_empty_mean, "mean accepted an empty tensor");
+
+    bool rejected_non_finite_softmax = false;
+    try {
+        (void)softmax(Tensor({1U}, std::vector<float>{std::numeric_limits<float>::infinity()}));
+    } catch (const std::invalid_argument&) {
+        rejected_non_finite_softmax = true;
+    }
+    require(rejected_non_finite_softmax, "softmax accepted a non-finite scalar");
+
+    bool rejected_non_finite_gradient = false;
+    try {
+        Tensor value({1U}, std::vector<float>{1.0F}, true);
+        value.backward(Tensor({1U},
+                              std::vector<float>{std::numeric_limits<float>::quiet_NaN()}));
+    } catch (const std::invalid_argument&) {
+        rejected_non_finite_gradient = true;
+    }
+    require(rejected_non_finite_gradient, "autograd accepted a non-finite gradient");
+
+    bool rejected_non_finite_optimizer_state = false;
+    try {
+        Tensor parameter({1U}, std::vector<float>{1.0F}, true);
+        AdamW optimizer({&parameter});
+        AdamW::State state = optimizer.state();
+        state.first_moment[0U][0U] = std::numeric_limits<float>::quiet_NaN();
+        optimizer.load_state(std::move(state));
+    } catch (const std::invalid_argument&) {
+        rejected_non_finite_optimizer_state = true;
+    }
+    require(rejected_non_finite_optimizer_state,
+            "AdamW accepted a non-finite optimizer state");
+}
+
 void optional_vulkan_tensor_backend() {
     using namespace agentari::nn;
     agentari::gpu::VulkanComputeBackend gpu_backend;
@@ -179,6 +272,9 @@ int main() {
         policy_matrix_components();
         normalization_and_attention();
         transformer_forward_backward_and_generation();
+        rejects_non_finite_cross_entropy_input();
+        rejects_invalid_generation_sampling_settings();
+        rejects_invalid_tensor_and_optimizer_edges();
         optional_vulkan_tensor_backend();
         std::cout << "agentari tensor tests passed\n";
         return EXIT_SUCCESS;

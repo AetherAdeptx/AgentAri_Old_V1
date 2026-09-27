@@ -22,6 +22,11 @@ namespace {
 
 using FeatureVector = std::array<float, tokenizer_feature_count>;
 
+bool finite_features(const FeatureVector& values) noexcept {
+    return std::all_of(values.begin(), values.end(),
+                       [](const float value) { return std::isfinite(value); });
+}
+
 constexpr std::uint64_t primitive_bit(PrimitiveFlag flag) {
     return std::uint64_t{1U} << static_cast<std::uint8_t>(flag);
 }
@@ -298,15 +303,22 @@ public:
                 !read_value(input, node.confidence)) {
                 return false;
             }
+            if (!finite_features(node.slow_prototype) || !finite_features(node.fast_prototype) ||
+                !std::isfinite(node.activation) || !std::isfinite(node.trace) ||
+                !std::isfinite(node.confidence)) {
+                return false;
+            }
         }
         for (FeatureVector& prototype : expert_prototypes_) {
-            if (!read_features(input, prototype)) {
+            if (!read_features(input, prototype) || !finite_features(prototype)) {
                 return false;
             }
         }
         input.read(reinterpret_cast<char*>(expert_activity_.data()),
                    static_cast<std::streamsize>(expert_activity_.size() * sizeof(float)));
-        return static_cast<bool>(input);
+        return static_cast<bool>(input) && std::all_of(
+            expert_activity_.begin(), expert_activity_.end(),
+            [](const float value) { return std::isfinite(value); });
     }
 
 private:
@@ -661,6 +673,15 @@ bool TokenizerNeuralStack::load(std::istream& input, std::string& error) {
     }
     input.read(reinterpret_cast<char*>(implementation.state.primitives.values.data()),
                static_cast<std::streamsize>(implementation.state.primitives.values.size() * sizeof(float)));
+    if (!input || !std::all_of(implementation.state.primitives.values.begin(),
+                               implementation.state.primitives.values.end(),
+                               [](const float value) { return std::isfinite(value); }) ||
+        !finite_features(implementation.state.recurrent_feedback) ||
+        !finite_features(implementation.state.message_feedback) ||
+        !finite_features(implementation.prediction_error)) {
+        error = "tokenizer checkpoint contains non-finite primitive state";
+        return false;
+    }
     std::uint64_t packed_bit_count = 0U;
     std::uint64_t packed_byte_count = 0U;
     constexpr std::size_t expected_bits = tokenizer_region_count * 2U;

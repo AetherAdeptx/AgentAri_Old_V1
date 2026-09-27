@@ -12,6 +12,14 @@
 
 namespace agentari::neuron {
 
+template <std::size_t Count>
+[[nodiscard]] std::size_t checked_storage_index(const std::size_t index) {
+    if (index >= Count) {
+        throw std::out_of_range("neuron storage index is outside its compile-time extent");
+    }
+    return index;
+}
+
 // Minimal polymorphic hook for experiments with user-defined neuron classes.
 // Concrete neurons may add any forward/learning API they need; the network's
 // allocation layer only requires a stable lifetime and reset hook. The
@@ -19,7 +27,7 @@ namespace agentari::neuron {
 class Neuron {
 public:
     virtual ~Neuron() = default;
-    virtual void reset_state() noexcept {}
+    virtual void reset_state() {}
 
     // A narrow runtime contract lets heterogeneous neuron classes participate
     // in the tokenizer without erasing their richer compile-time APIs. Custom
@@ -44,7 +52,7 @@ public:
         return scalar_output();
     }
     [[nodiscard]] virtual float scalar_output() const noexcept { return 0.0F; }
-    [[nodiscard]] virtual float scalar_state() const noexcept { return 0.0F; }
+    [[nodiscard]] virtual float scalar_state() const { return 0.0F; }
 };
 
 // Storage policies let a network choose between fast FP32 weights, compact
@@ -58,9 +66,20 @@ struct alignas(64U) DenseStorage {
     static constexpr std::size_t element_count = Count;
     static constexpr std::size_t storage_bytes = sizeof(DenseStorage);
 
-    [[nodiscard]] float get(std::size_t index) const noexcept { return values[index]; }
-    void set(std::size_t index, float value) noexcept { values[index] = value; }
-    void add(std::size_t index, float value) noexcept { values[index] += value; }
+    [[nodiscard]] float get(const std::size_t index) const {
+        return values[checked_storage_index<Count>(index)];
+    }
+    void set(const std::size_t index, const float value) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("dense neuron value must be finite");
+        }
+        values[checked_storage_index<Count>(index)] = value;
+    }
+    void add(const std::size_t index, const float value) {
+        const std::size_t checked_index = checked_storage_index<Count>(index);
+        const float next = values[checked_index] + value;
+        set(checked_index, next);
+    }
 };
 
 template <std::size_t Count>
@@ -71,17 +90,28 @@ struct alignas(16U) QuantizedInt8Storage {
     static constexpr std::size_t element_count = Count;
     static constexpr std::size_t storage_bytes = sizeof(QuantizedInt8Storage);
 
-    [[nodiscard]] float get(std::size_t index) const noexcept {
-        return static_cast<float>(values[index]) * scale;
+    [[nodiscard]] float get(const std::size_t index) const {
+        const std::size_t checked_index = checked_storage_index<Count>(index);
+        if (!(scale > 0.0F) || !std::isfinite(scale)) {
+            throw std::runtime_error("quantized neuron scale is invalid");
+        }
+        return static_cast<float>(values[checked_index]) * scale;
     }
 
-    void set(std::size_t index, float value) noexcept {
+    void set(const std::size_t index, const float value) {
+        (void)checked_storage_index<Count>(index);
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("quantized neuron value must be finite");
+        }
+        if (!(scale > 0.0F) || !std::isfinite(scale)) {
+            throw std::invalid_argument("quantized neuron scale must be finite and positive");
+        }
         const float normalized = scale > 0.0F ? value / scale : 0.0F;
         const float clamped = std::clamp(normalized, -127.0F, 127.0F);
         values[index] = static_cast<std::int8_t>(std::lround(clamped));
     }
 
-    void add(std::size_t index, float value) noexcept {
+    void add(const std::size_t index, const float value) {
         set(index, get(index) + value);
     }
 
@@ -102,7 +132,7 @@ struct alignas(16U) QuantizedInt8Storage {
 
 template <std::size_t Count>
 struct alignas(8U) BinaryStorage {
-    static constexpr std::size_t word_count = (Count + 63U) / 64U;
+    static constexpr std::size_t word_count = (Count / 64U) + (Count % 64U == 0U ? 0U : 1U);
     std::array<std::uint64_t, word_count> bits{};
 
     static constexpr std::size_t element_count = Count;
@@ -110,21 +140,27 @@ struct alignas(8U) BinaryStorage {
 
     // Binary weights are represented as -1/+1 so they remain useful in a
     // dot product while consuming one bit each.
-    [[nodiscard]] float get(std::size_t index) const noexcept {
-        const bool enabled = (bits[index / 64U] & (std::uint64_t{1U} << (index % 64U))) != 0U;
+    [[nodiscard]] float get(const std::size_t index) const {
+        const std::size_t checked_index = checked_storage_index<Count>(index);
+        const bool enabled = (bits[checked_index / 64U] &
+                              (std::uint64_t{1U} << (checked_index % 64U))) != 0U;
         return enabled ? 1.0F : -1.0F;
     }
 
-    void set(std::size_t index, float value) noexcept {
-        const std::uint64_t mask = std::uint64_t{1U} << (index % 64U);
+    void set(const std::size_t index, const float value) {
+        const std::size_t checked_index = checked_storage_index<Count>(index);
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("binary neuron value must be finite");
+        }
+        const std::uint64_t mask = std::uint64_t{1U} << (checked_index % 64U);
         if (value >= 0.0F) {
-            bits[index / 64U] |= mask;
+            bits[checked_index / 64U] |= mask;
         } else {
-            bits[index / 64U] &= ~mask;
+            bits[checked_index / 64U] &= ~mask;
         }
     }
 
-    void add(std::size_t index, float value) noexcept {
+    void add(const std::size_t index, const float value) {
         set(index, get(index) + value);
     }
 };
@@ -274,6 +310,9 @@ public:
                 }
             }
             const float activated = Activation::apply(pre_activation);
+            if (!std::isfinite(pre_activation) || !std::isfinite(activated)) {
+                throw std::runtime_error("neuron activation became non-finite");
+            }
             float result = activated;
             if constexpr (Features::gated) {
                 float gate_pre_activation = gate_bias_.values.get(output);
@@ -291,6 +330,9 @@ public:
             } else if constexpr (Features::residual) {
                 result += 0.10F * output_[output];
             }
+            if (!std::isfinite(result)) {
+                throw std::runtime_error("neuron output became non-finite");
+            }
             candidate[output] = result;
         }
 
@@ -300,11 +342,20 @@ public:
         if constexpr (Features::normalize && OutputWidth > 1U) {
             normalize(candidate);
         }
+        for (const float value : candidate) {
+            if (!std::isfinite(value)) {
+                throw std::runtime_error("neuron normalization became non-finite");
+            }
+        }
         output_ = candidate;
         for (std::size_t state = 0U; state < StateWidth; ++state) {
             const float next = output_[state % OutputWidth];
             const float old = state_.get(state);
-            state_.set(state, 0.90F * old + 0.10F * next);
+            const float next_state = 0.90F * old + 0.10F * next;
+            if (!std::isfinite(next_state)) {
+                throw std::runtime_error("neuron state became non-finite");
+            }
+            state_.set(state, next_state);
             if constexpr (Features::eligibility_trace) {
                 trace_.values.add(state, 0.95F * trace_.values.get(state) + 0.05F * next);
             }
@@ -318,6 +369,11 @@ public:
                                     std::span<const float> message = {}) {
         if (target.size() != OutputWidth) {
             throw std::invalid_argument("neuron target width does not match output width");
+        }
+        for (const float value : target) {
+            if (!std::isfinite(value)) {
+                throw std::invalid_argument("neuron target must contain only finite values");
+            }
         }
         if (!(learning_rate >= 0.0F) || !std::isfinite(learning_rate)) {
             throw std::invalid_argument("neuron learning rate must be finite and non-negative");
@@ -375,9 +431,9 @@ public:
     }
 
     [[nodiscard]] float scalar_output() const noexcept override { return output_[0U]; }
-    [[nodiscard]] float scalar_state() const noexcept override { return state_.get(0U); }
+    [[nodiscard]] float scalar_state() const override { return state_.get(0U); }
 
-    void reset_state() noexcept override {
+    void reset_state() override {
         for (std::size_t index = 0U; index < StateWidth; ++index) {
             state_.set(index, 0.0F);
             if constexpr (Features::eligibility_trace) {
@@ -389,7 +445,7 @@ public:
 
     [[nodiscard]] const output_type& output() const noexcept { return output_; }
 
-    [[nodiscard]] state_type state() const noexcept {
+    [[nodiscard]] state_type state() const {
         state_type result{};
         for (std::size_t index = 0U; index < StateWidth; ++index) {
             result[index] = state_.get(index);
@@ -397,7 +453,7 @@ public:
         return result;
     }
 
-    [[nodiscard]] state_type eligibility_trace() const noexcept {
+    [[nodiscard]] state_type eligibility_trace() const {
         state_type result{};
         if constexpr (Features::eligibility_trace) {
             for (std::size_t index = 0U; index < StateWidth; ++index) {
@@ -421,7 +477,7 @@ private:
 
     template <typename Storage>
     static void initialize_storage(Storage& storage, std::uint64_t seed,
-                                   float scale = 0.05F) noexcept {
+                                   float scale = 0.05F) {
         for (std::size_t index = 0U; index < Storage::element_count; ++index) {
             const std::uint64_t bits = mix(seed + index * 0x9E37ULL);
             const float unit = static_cast<float>(bits & 0xFFFFU) / 65535.0F;
@@ -429,7 +485,7 @@ private:
         }
     }
 
-    void initialize(std::uint64_t seed) noexcept {
+    void initialize(std::uint64_t seed) {
         initialize_storage(input_weights_, seed + 1U);
         initialize_storage(bias_, seed + 2U, 0.01F);
         if constexpr (Features::recurrent) {
@@ -451,9 +507,20 @@ private:
         if (input.size() != InputWidth) {
             throw std::invalid_argument("neuron input width does not match input width");
         }
+        for (const float value : input) {
+            if (!std::isfinite(value)) {
+                throw std::invalid_argument("neuron input must contain only finite values");
+            }
+        }
         if constexpr (Features::message_feedback) {
             if (!message.empty() && message.size() != StateWidth) {
                 throw std::invalid_argument("neuron feedback width does not match state width");
+            }
+            for (const float value : message) {
+                if (!std::isfinite(value)) {
+                    throw std::invalid_argument(
+                        "neuron feedback must contain only finite values");
+                }
             }
         }
     }
@@ -552,6 +619,11 @@ public:
         if (input.size() != InputWidth) {
             throw std::invalid_argument("mixture neuron input width does not match input width");
         }
+        for (const float value : input) {
+            if (!std::isfinite(value)) {
+                throw std::invalid_argument("mixture neuron input must contain only finite values");
+            }
+        }
         std::array<float, ExpertCount> scores{};
         std::array<std::size_t, ExpertCount> order{};
         for (std::size_t expert = 0U; expert < ExpertCount; ++expert) {
@@ -560,6 +632,9 @@ public:
             for (std::size_t feature = 0U; feature < InputWidth; ++feature) {
                 scores[expert] += router_weights_.get(expert * InputWidth + feature) *
                                   input[feature];
+            }
+            if (!std::isfinite(scores[expert])) {
+                throw std::runtime_error("mixture router score became non-finite");
             }
         }
         std::partial_sort(order.begin(), order.begin() + TopK, order.end(),
@@ -572,14 +647,25 @@ public:
             routing_weights_[active] = std::exp(scores[order[active]] - maximum);
             denominator += routing_weights_[active];
         }
+        if (!(denominator > 0.0F) || !std::isfinite(denominator)) {
+            throw std::runtime_error("mixture router normalization became non-finite");
+        }
 
         output_type result{};
         for (std::size_t active = 0U; active < TopK; ++active) {
             routing_weights_[active] /= denominator;
+            if (!std::isfinite(routing_weights_[active])) {
+                throw std::runtime_error("mixture routing weight became non-finite");
+            }
             active_experts_[active] = order[active];
             const output_type expert_output = experts_[order[active]].forward(input, message);
             for (std::size_t output = 0U; output < OutputWidth; ++output) {
                 result[output] += routing_weights_[active] * expert_output[output];
+            }
+        }
+        for (const float value : result) {
+            if (!std::isfinite(value)) {
+                throw std::runtime_error("mixture output became non-finite");
             }
         }
         output_ = result;
@@ -626,7 +712,7 @@ public:
 
     [[nodiscard]] float scalar_output() const noexcept override { return output_[0U]; }
 
-    [[nodiscard]] float scalar_state() const noexcept override {
+    [[nodiscard]] float scalar_state() const override {
         float total = 0.0F;
         for (const Expert& expert : experts_) {
             total += expert.state()[0U];
@@ -634,7 +720,7 @@ public:
         return total / static_cast<float>(ExpertCount);
     }
 
-    void reset_state() noexcept override {
+    void reset_state() override {
         for (Expert& expert : experts_) {
             expert.reset_state();
         }
@@ -662,7 +748,7 @@ private:
         return value ^ (value >> 31U);
     }
 
-    void initialize_router(std::uint64_t seed) noexcept {
+    void initialize_router(std::uint64_t seed) {
         for (std::size_t index = 0U; index < ExpertCount * InputWidth; ++index) {
             const float unit = static_cast<float>(mix(seed + index) & 0xFFFFU) / 65535.0F;
             router_weights_.set(index, (unit * 2.0F - 1.0F) * 0.05F);

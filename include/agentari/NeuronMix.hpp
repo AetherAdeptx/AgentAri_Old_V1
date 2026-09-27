@@ -213,22 +213,29 @@ struct NeuronMixConfig {
         });
     }
 
-    [[nodiscard]] float total_fill_percent() const noexcept {
+    [[nodiscard]] float total_fill_percent() const {
         float total = 0.0F;
         const std::size_t count = std::min(entry_count, entries.size());
         for (std::size_t index = 0U; index < count; ++index) {
             if (entries[index].mode == NeuronAllocationMode::percentage) {
                 total += entries[index].fill_percent;
+                if (!std::isfinite(total)) {
+                    throw std::overflow_error("neuron mix percentage total is non-finite");
+                }
             }
         }
         return total;
     }
 
-    [[nodiscard]] std::size_t total_fixed_count() const noexcept {
+    [[nodiscard]] std::size_t total_fixed_count() const {
         std::size_t total = 0U;
         const std::size_t count = std::min(entry_count, entries.size());
         for (std::size_t index = 0U; index < count; ++index) {
             if (entries[index].mode == NeuronAllocationMode::fixed_count) {
+                if (total > std::numeric_limits<std::size_t>::max() -
+                               entries[index].fixed_count) {
+                    throw std::overflow_error("neuron mix fixed count total overflows");
+                }
                 total += entries[index].fixed_count;
             }
         }

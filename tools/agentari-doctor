@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Offline-only readiness check. This script deliberately does not invoke a
+# package manager, curl, git, or any other network-capable command.
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
+
+failures=0
+report() {
+    printf '%-24s %s\n' "$1" "$2"
+}
+require_command() {
+    local command_name="$1"
+    if command -v "$command_name" >/dev/null 2>&1; then
+        report "$command_name" "ok ($(command -v "$command_name"))"
+    else
+        report "$command_name" 'missing'
+        failures=$((failures + 1))
+    fi
+}
+
+find_latest() {
+    local root="$1"
+    local name="$2"
+    find "$root" -type f -name "$name" -perm -111 -printf '%T@ %p\n' 2>/dev/null |
+        sort -nr | sed -n '1s/^[^ ]* //p'
+}
+
+find_latest_checkpoint() {
+    local root="$1"
+    find "$root" -type f -name '*.checkpoint' -printf '%T@ %p\n' 2>/dev/null |
+        sort -nr | sed -n '1s/^[^ ]* //p'
+}
+
+printf 'AgentAri offline doctor\n'
+printf 'project_root=%s\n\n' "$PROJECT_ROOT"
+
+require_command c++
+require_command cmake
+require_command python3
+if command -v ninja >/dev/null 2>&1; then
+    report ninja "optional ok ($(command -v ninja))"
+else
+    report ninja 'optional missing (CMake fallback is available)'
+fi
+
+CONSOLE="$(find_latest "$PROJECT_ROOT" agentari-console)"
+TRAINER="$(find_latest "$PROJECT_ROOT" agentari-trainer)"
+if [[ -n "$CONSOLE" ]]; then
+    report console "ok ($CONSOLE)"
+else
+    report console 'missing: run tools/install_and_run.sh --offline --no-run'
+    failures=$((failures + 1))
+fi
+if [[ -n "$TRAINER" ]]; then
+    report trainer "ok ($TRAINER)"
+else
+    report trainer 'missing: run tools/install_and_run.sh --offline --no-run'
+    failures=$((failures + 1))
+fi
+
+if [[ -n "${AGENTARI_TRAIN_CORPUS_ROOT:-}" ]]; then
+    CORPUS_ROOT="$AGENTARI_TRAIN_CORPUS_ROOT"
+elif [[ -d /var/mnt/Storage/AI-Data/AgentAri/TrainingData ]]; then
+    CORPUS_ROOT=/var/mnt/Storage/AI-Data/AgentAri/TrainingData
+elif [[ -d "$PROJECT_ROOT/data/training" ]]; then
+    CORPUS_ROOT="$PROJECT_ROOT/data/training"
+else
+    CORPUS_ROOT="$PROJECT_ROOT/examples"
+fi
+if [[ -d "$CORPUS_ROOT" ]]; then
+    SOURCE_COUNT="$(find "$CORPUS_ROOT" -type f \( \
+        -name '*.txt' -o -name '*.md' -o -name '*.c' -o -name '*.h' -o \
+        -name '*.cpp' -o -name '*.hpp' -o -name '*.py' -o -name '*.js' -o \
+        -name '*.rs' -o -name '*.go' -o -name '*.java' -o -name '*.json' \
+    \) -print 2>/dev/null | wc -l)"
+    if [[ "$SOURCE_COUNT" -gt 0 ]]; then
+        report corpus "ok ($SOURCE_COUNT supported files under $CORPUS_ROOT)"
+    else
+        report corpus "empty ($CORPUS_ROOT)"
+        failures=$((failures + 1))
+    fi
+else
+    report corpus "missing ($CORPUS_ROOT)"
+    failures=$((failures + 1))
+fi
+
+if [[ -n "${AGENTARI_TRAINING_ROOT:-}" ]]; then
+    TRAINING_ROOT="$AGENTARI_TRAINING_ROOT"
+elif [[ -d /var/mnt/Storage/AI-Data/AgentAri/TrainingRuns ]]; then
+    TRAINING_ROOT=/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns
+else
+    TRAINING_ROOT="$PROJECT_ROOT/data/offline-storage/TrainingRuns"
+fi
+CHECKPOINT="$(find_latest_checkpoint "$TRAINING_ROOT")"
+if [[ -n "$CHECKPOINT" ]]; then
+    report checkpoint "available ($CHECKPOINT)"
+else
+    report checkpoint 'not yet created (offline training can create it)'
+fi
+
+if [[ "$failures" -eq 0 ]]; then
+    printf '\noffline_ready=yes\n'
+else
+    printf '\noffline_ready=no failures=%s\n' "$failures"
+fi
+exit "$failures"

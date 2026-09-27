@@ -2,6 +2,8 @@
 /build-*/
 /data/*.tmp
 /data/workspaces/
+/data/offline-storage/
+/data/training-runs/
 /data/agentari-hierarchical-network-8k.bin
 /third_party/
 *.log

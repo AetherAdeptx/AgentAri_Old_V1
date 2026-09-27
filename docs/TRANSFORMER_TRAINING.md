@@ -46,6 +46,19 @@ and KV-cache generation. The CPU FP32 implementation is the correctness
 reference. Vulkan and later ARM/NEON/CUDA backends should be added as tested
 kernel replacements, not as required dependencies.
 
+The byte-model chat path uses temperature, top-k, nucleus (top-p) sampling,
+and a repetition penalty. These improve decoding behavior without changing the
+checkpoint tensor layout. Training also samples a seeded byte offset from large
+files by default, so repeated passes do not learn only each file's prefix. Set
+`ByteTrainingConfig::randomize_source_offsets = false` for a deterministic
+prefix-oriented test, or set `random_seed` for reproducible randomized windows.
+
+The console and background trainer both construct a fresh default model when
+their checkpoint path does not exist. When a valid checkpoint is present, the
+normal `/train`, `/train-timed`, and background `agentari-train-start` paths
+load its weights and AdamW state before continuing. `/train-resume` remains an
+explicit command that reports an error when its checkpoint is missing.
+
 Custom neuron classes can be listed through `NeuronMixConfig` and enabled with
 `TrainerConfig::neuron_guidance`. Their output is a small detached residual
 after each Transformer block, preserving exact dense backpropagation. The
@@ -111,3 +124,15 @@ remain available for explicit detail.
 The checkpoint resumes optimizer/model state; the source windows are rebuilt
 deterministically from the configured files. This is intentionally a safe
 restart boundary before we add a full dataset cursor and sharded loader.
+
+Within each byte-training call, windows are shuffled before every epoch by
+default so batches do not repeatedly see the corpus in file order. Set
+`shuffle_training_windows = false` for a strict ordered experiment; pairing it
+with `randomize_source_offsets = false` and an explicit `random_seed` gives a
+repeatable prefix-oriented baseline.
+
+The console persists up to eight recent user/assistant turns in the workspace
+chat journal when persistence is enabled. On the next start those turns are
+prepended to `/chat` as context, while the raw model checkpoint remains the
+authoritative learned state. This is bounded working memory, not long-term
+knowledge acquisition.

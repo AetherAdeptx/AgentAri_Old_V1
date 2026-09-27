@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -36,11 +37,62 @@ void handle_stop_signal(const int) noexcept {
     stop_signal = 1;
 }
 
+std::filesystem::path project_root() {
+#ifdef AGENTARI_PROJECT_SOURCE_DIR
+    return std::filesystem::path(AGENTARI_PROJECT_SOURCE_DIR);
+#else
+    std::error_code error;
+    return std::filesystem::current_path(error);
+#endif
+}
+
+std::filesystem::path environment_path(const char* name) {
+    const char* value = std::getenv(name);
+    return value == nullptr || *value == '\0' ? std::filesystem::path{} :
+                                                std::filesystem::path(value);
+}
+
+std::filesystem::path default_storage_root() {
+    if (const std::filesystem::path configured = environment_path("AGENTARI_STORAGE_ROOT");
+        !configured.empty()) {
+        return configured;
+    }
+    const std::filesystem::path external{ "/var/mnt/Storage/AI-Data/AgentAri" };
+    std::error_code error;
+    if (std::filesystem::is_directory(external, error)) {
+        return external;
+    }
+    return project_root() / "data" / "offline-storage";
+}
+
+std::filesystem::path default_corpus_root() {
+    if (const std::filesystem::path configured = environment_path("AGENTARI_TRAIN_CORPUS_ROOT");
+        !configured.empty()) {
+        return configured;
+    }
+    const std::filesystem::path storage = default_storage_root();
+    std::error_code error;
+    if (std::filesystem::is_directory(storage / "TrainingData", error)) {
+        return storage / "TrainingData";
+    }
+    const std::filesystem::path local_training = project_root() / "data" / "training";
+    if (std::filesystem::is_directory(local_training, error)) {
+        return local_training;
+    }
+    return project_root() / "examples";
+}
+
+std::filesystem::path default_run_root() {
+    if (const std::filesystem::path configured = environment_path("AGENTARI_TRAIN_RUN_ROOT");
+        !configured.empty()) {
+        return configured;
+    }
+    return default_storage_root() / "TrainingRuns" / "automated";
+}
+
 struct TrainerOptions final {
-    std::filesystem::path corpus_root{
-        "/var/mnt/Storage/AI-Data/AgentAri/TrainingData"};
-    std::filesystem::path run_directory{
-        "/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/automated"};
+    std::filesystem::path corpus_root{default_corpus_root()};
+    std::filesystem::path run_directory{default_run_root()};
     std::filesystem::path checkpoint_path{};
     std::filesystem::path status_path{};
     std::filesystem::path log_path{};
@@ -552,8 +604,13 @@ private:
 
 int main(int argc, char** argv) {
     TrainerOptions options;
-    if (!parse_arguments(argc, argv, options)) {
-        return argc > 1 && std::string_view(argv[1]) == "--help" ? EXIT_SUCCESS : EXIT_FAILURE;
+    try {
+        if (!parse_arguments(argc, argv, options)) {
+            return argc > 1 && std::string_view(argv[1]) == "--help" ? EXIT_SUCCESS : EXIT_FAILURE;
+        }
+    } catch (const std::exception& exception) {
+        std::cerr << "trainer startup error: " << exception.what() << '\n';
+        return EXIT_FAILURE;
     }
 
     std::error_code error;

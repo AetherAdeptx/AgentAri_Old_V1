@@ -1,24 +1,41 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-/var/home/Ari/Codex/AI/Projects/AgentAri}"
-TRAINING_ROOT="${AGENTARI_TRAINING_ROOT:-/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns}"
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
+if [[ -n "${AGENTARI_TRAINING_ROOT:-}" ]]; then
+    TRAINING_ROOT="$AGENTARI_TRAINING_ROOT"
+elif [[ -d /var/mnt/Storage/AI-Data/AgentAri/TrainingRuns ]]; then
+    TRAINING_ROOT=/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns
+else
+    TRAINING_ROOT="$PROJECT_ROOT/data/offline-storage/TrainingRuns"
+fi
 
 latest_file() {
     local search_root="$1"
     local filename="$2"
+    [[ -d "$search_root" ]] || return 0
     find "$search_root" -type f -name "$filename" -perm -111 -printf '%T@ %p\n' 2>/dev/null |
-        sort -nr | sed -n '1s/^[^ ]* //p'
+        sort -nr | sed -n '1s/^[^ ]* //p' || true
 }
 
 latest_checkpoint() {
+    [[ -d "$TRAINING_ROOT" ]] || return 0
     find "$TRAINING_ROOT" -type f -name '*.checkpoint' -printf '%T@ %p\n' 2>/dev/null |
-        sort -nr | sed -n '1s/^[^ ]* //p'
+        sort -nr | sed -n '1s/^[^ ]* //p' || true
 }
 
 latest_source_directory() {
-    find "$TRAINING_ROOT" -type d -name sources -printf '%T@ %p\n' 2>/dev/null |
-        sort -nr | sed -n '1s/^[^ ]* //p'
+    local storage_root
+    storage_root="$(dirname -- "$TRAINING_ROOT")"
+    if [[ -d "$storage_root/TrainingData" ]]; then
+        printf '%s\n' "$storage_root/TrainingData"
+        return 0
+    fi
+    if [[ -d "$TRAINING_ROOT" ]]; then
+        find "$TRAINING_ROOT" -type d -name sources -printf '%T@ %p\n' 2>/dev/null |
+            sort -nr | sed -n '1s/^[^ ]* //p' || true
+    fi
 }
 
 AGENTARI_SELECTED="$(latest_file "$PROJECT_ROOT" 'agentari-console')"
