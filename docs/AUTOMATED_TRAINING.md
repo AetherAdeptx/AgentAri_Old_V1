@@ -20,13 +20,20 @@ TrainingData/
 ```
 
 Add new `.txt`, `.text`, `.md`, `.markdown`, `.html`, `.htm`, `.xml`, `.json`,
-`.jsonl`, `.csv`, `.tsv`, `.log`, `.cha`, `.yaml`, or `.yml` files anywhere
-under `TrainingData`. They are discovered on the next cycle; no manifest edit
-is required. `.bz2`, `.gz`, and `.xz` sources are also supported. Wikipedia is
+`.jsonl`, `.csv`, `.tsv`, `.log`, `.cha`, `.yaml`, `.yml`, `.c`, `.h`, `.cpp`,
+`.hpp`, `.cc`, `.py`, `.rs`, `.go`, `.java`, `.js`, `.ts`, `.sh`, `.lua`, `.rb`,
+`.sql`, `.asm`, `.cmake`, `.toml`, and other common source files anywhere under
+`TrainingData`. They are discovered on the next cycle; no manifest edit is
+required. `.bz2`, `.gz`, and `.xz` sources are also supported. Wikipedia is
 kept compressed and sampled through its decompressor so the full dump is not
 copied or expanded on disk. Compressed sampling uses a bounded decompressed
 skip window by default; increase it with `--compressed-skip-bytes` if broader
 Wikipedia coverage is worth the extra decompression time.
+
+For an extension not built in, add it to the project-level
+`agentari-training-formats.txt`, one extension per line. The automated start
+command passes this file to the trainer, and it is reread whenever the corpus
+is rescanned.
 
 ## Control commands
 

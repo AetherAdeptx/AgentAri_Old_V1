@@ -39,6 +39,7 @@ AGENTARI_COMMAND=(
     --checkpoint "$AGENTARI_CHECKPOINT"
     --status "$AGENTARI_TRAIN_STATUS_FILE"
     --log "$AGENTARI_TRAIN_LOG_FILE"
+    --formats "$AGENTARI_PROJECT_ROOT/agentari-training-formats.txt"
 )
 AGENTARI_COMMAND+=("$@")
 

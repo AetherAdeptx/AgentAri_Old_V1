@@ -43,6 +43,7 @@ struct TrainerOptions final {
     std::filesystem::path checkpoint_path{};
     std::filesystem::path status_path{};
     std::filesystem::path log_path{};
+    std::filesystem::path formats_path{"agentari-training-formats.txt"};
     std::size_t sample_bytes{65536U};
     std::size_t windows_per_sample{64U};
     std::size_t updates_per_cycle{10U};
@@ -113,7 +114,38 @@ bool is_compressed(const std::filesystem::path& path) {
     return extension == ".bz2" || extension == ".gz" || extension == ".xz";
 }
 
-bool is_supported_text(const std::filesystem::path& path, const bool include_compressed) {
+std::vector<std::string> custom_extensions(const std::filesystem::path& path) {
+    std::vector<std::string> extensions;
+    std::ifstream input(path);
+    if (!input) {
+        return extensions;
+    }
+    std::string line;
+    while (std::getline(input, line)) {
+        const std::size_t first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || line[first] == '#') {
+            continue;
+        }
+        const std::size_t last = line.find_last_not_of(" \t\r\n");
+        std::string extension = line.substr(first, last - first + 1U);
+        if (extension.empty()) {
+            continue;
+        }
+        if (extension.front() != '.') {
+            extension.insert(extension.begin(), '.');
+        }
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](const unsigned char value) {
+                           return static_cast<char>(std::tolower(value));
+                       });
+        extensions.push_back(std::move(extension));
+    }
+    return extensions;
+}
+
+bool is_supported_text(const std::filesystem::path& path,
+                       const bool include_compressed,
+                       const std::vector<std::string>& custom) {
     const std::string extension = lower_extension(path);
     if (include_compressed && is_compressed(path)) {
         return true;
@@ -121,10 +153,18 @@ bool is_supported_text(const std::filesystem::path& path, const bool include_com
     static constexpr std::string_view supported[] = {
         ".txt",  ".text", ".md",   ".markdown", ".html", ".htm", ".xml",
         ".json", ".jsonl", ".csv", ".tsv",      ".log",  ".cha",  ".yaml",
-        ".yml",
+        ".yml",  ".c",    ".h",    ".cc",       ".hh",   ".cpp",  ".hpp",
+        ".cxx",  ".hxx",  ".py",   ".pyw",      ".rs",   ".go",   ".java",
+        ".kt",   ".kts",  ".swift", ".m",        ".mm",   ".cs",   ".php",
+        ".js",   ".jsx",  ".ts",   ".tsx",      ".sh",   ".bash", ".zsh",
+        ".fish", ".lua",  ".rb",   ".pl",       ".pm",   ".r",    ".sql",
+        ".asm",  ".s",    ".inc",  ".cmake",    ".mk",   ".make", ".gradle",
+        ".toml", ".ini",  ".conf", ".config",   ".glsl", ".vert", ".frag",
+        ".wgsl",
     };
     return std::find(std::begin(supported), std::end(supported), extension) !=
-           std::end(supported);
+               std::end(supported) ||
+           std::find(custom.begin(), custom.end(), extension) != custom.end();
 }
 
 std::vector<std::filesystem::path> discover_sources(const TrainerOptions& options) {
@@ -133,6 +173,7 @@ std::vector<std::filesystem::path> discover_sources(const TrainerOptions& option
     if (!std::filesystem::is_directory(options.corpus_root, error)) {
         return sources;
     }
+    const std::vector<std::string> custom = custom_extensions(options.formats_path);
     const auto iterator_options = std::filesystem::directory_options::skip_permission_denied |
                                   std::filesystem::directory_options::follow_directory_symlink;
     for (std::filesystem::recursive_directory_iterator iterator(options.corpus_root,
@@ -149,7 +190,7 @@ std::vector<std::filesystem::path> discover_sources(const TrainerOptions& option
             error.clear();
             continue;
         }
-        if (is_supported_text(entry.path(), options.include_compressed)) {
+        if (is_supported_text(entry.path(), options.include_compressed, custom)) {
             sources.push_back(entry.path());
         }
     }
@@ -314,6 +355,7 @@ void print_usage(const char* program) {
               << "  --checkpoint PATH             Model checkpoint to load/save\n"
               << "  --status PATH                 Status file\n"
               << "  --log PATH                    Training log\n"
+              << "  --formats PATH               Extra file extensions, one per line\n"
               << "  --sample-bytes N              Random bytes per cycle (default 65536)\n"
               << "  --windows-per-sample N       Windows per sampled file\n"
               << "  --updates-per-cycle N         Optimizer updates per cycle\n"
@@ -352,6 +394,8 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                 options.status_path = absolute_path(next_value(index, argument));
             } else if (argument == "--log") {
                 options.log_path = absolute_path(next_value(index, argument));
+            } else if (argument == "--formats") {
+                options.formats_path = absolute_path(next_value(index, argument));
             } else {
                 std::size_t value = 0U;
                 const std::string_view text = next_value(index, argument);
@@ -391,6 +435,7 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
     if (options.log_path.empty()) {
         options.log_path = options.run_directory / "trainer.log";
     }
+    options.formats_path = absolute_path(options.formats_path);
     return true;
 }
 

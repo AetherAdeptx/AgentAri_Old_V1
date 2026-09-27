@@ -1,0 +1,9 @@
+# Add one extra text/code file extension per line.
+# A leading dot is optional. Lines beginning with # are ignored.
+# Changes are picked up on the next training-cycle scan.
+#
+# Examples:
+# .dart
+# .zig
+# .proto
+# .shader

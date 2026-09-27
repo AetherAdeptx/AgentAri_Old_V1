@@ -127,7 +127,9 @@ Add supported text files anywhere under
 automatically. Books, conversations, dictionaries, and the compressed English
 Wikipedia dump are separated there without copying the original data. See
 [`docs/AUTOMATED_TRAINING.md`](docs/AUTOMATED_TRAINING.md) for sampling and
-resume options.
+resume options. Common C/C++, Python, Rust, Go, JavaScript/TypeScript, shell,
+and other source files are supported. Add extra suffixes to
+`agentari-training-formats.txt` in the program folder.
 
 Plain text is treated as `/chat` and uses the newest discovered byte-model
 checkpoint. Use `/learn TEXT` for explicit hierarchical-tokenizer learning.
