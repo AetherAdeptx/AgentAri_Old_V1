@@ -6,6 +6,10 @@
 #include <cstdint>
 #include <vector>
 
+namespace agentari::neuron {
+class NeuronGuidance;
+}
+
 namespace agentari::nn {
 
 class Linear {
@@ -141,8 +145,19 @@ public:
     explicit TransformerModel(TransformerConfig config);
 
     [[nodiscard]] Tensor forward(const std::vector<std::size_t>& token_ids) const;
+    // The guidance path is an optional research hook for heterogeneous custom
+    // neurons. Its residual is intentionally detached, so ordinary tensor
+    // backpropagation remains exact and the scalar neuron bank cannot create a
+    // hidden, untestable gradient path.
+    [[nodiscard]] Tensor forward_with_guidance(
+        const std::vector<std::size_t>& token_ids,
+        const agentari::neuron::NeuronGuidance& guidance) const;
     [[nodiscard]] Tensor loss(const std::vector<std::size_t>& input_ids,
                               const std::vector<std::size_t>& target_ids) const;
+    [[nodiscard]] Tensor loss_with_guidance(
+        const std::vector<std::size_t>& input_ids,
+        const std::vector<std::size_t>& target_ids,
+        const agentari::neuron::NeuronGuidance& guidance) const;
     [[nodiscard]] Tensor step(std::size_t token_id,
                               std::vector<KeyValueCache>& cache,
                               std::size_t position) const;
@@ -178,6 +193,8 @@ public:
 
     void step();
     void zero_grad();
+    [[nodiscard]] float learning_rate() const noexcept;
+    void set_learning_rate(float learning_rate);
     [[nodiscard]] std::size_t update_count() const noexcept;
     [[nodiscard]] State state() const;
     void load_state(State state);

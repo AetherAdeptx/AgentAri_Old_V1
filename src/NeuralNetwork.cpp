@@ -1,4 +1,5 @@
 #include "agentari/NeuralNetwork.hpp"
+#include "agentari/NeuronGuidance.hpp"
 #include "agentari/Parallel.hpp"
 
 #include <algorithm>
@@ -346,12 +347,39 @@ Tensor TransformerModel::forward(const std::vector<std::size_t>& token_ids) cons
     return project_to_vocabulary(final_norm_.forward(hidden));
 }
 
+Tensor TransformerModel::forward_with_guidance(
+    const std::vector<std::size_t>& token_ids,
+    const agentari::neuron::NeuronGuidance& guidance) const {
+    if (token_ids.empty() || token_ids.size() > config_.maximum_sequence_length) {
+        throw std::invalid_argument("input sequence is empty or exceeds the model context length");
+    }
+    Tensor hidden = token_embedding_.forward(token_ids);
+    for (const TransformerBlock& block : blocks_) {
+        hidden = block.forward(hidden);
+        // NeuronGuidance returns a detached residual by design. This preserves
+        // a transparent, lossless gradient path through the Transformer while
+        // still allowing custom scalar neuron families to steer activations.
+        hidden = hidden + guidance.forward(hidden);
+    }
+    return project_to_vocabulary(final_norm_.forward(hidden));
+}
+
 Tensor TransformerModel::loss(const std::vector<std::size_t>& input_ids,
                               const std::vector<std::size_t>& target_ids) const {
     if (input_ids.size() != target_ids.size() || input_ids.empty()) {
         throw std::invalid_argument("input and target sequences must be non-empty and equally sized");
     }
     return cross_entropy(forward(input_ids), target_ids);
+}
+
+Tensor TransformerModel::loss_with_guidance(
+    const std::vector<std::size_t>& input_ids,
+    const std::vector<std::size_t>& target_ids,
+    const agentari::neuron::NeuronGuidance& guidance) const {
+    if (input_ids.size() != target_ids.size() || input_ids.empty()) {
+        throw std::invalid_argument("input and target sequences must be non-empty and equally sized");
+    }
+    return cross_entropy(forward_with_guidance(input_ids, guidance), target_ids);
 }
 
 Tensor TransformerModel::step(std::size_t token_id,
@@ -489,6 +517,17 @@ void AdamW::zero_grad() {
     parallel::parallel_for(0U, parameters_.size(), [&](std::size_t parameter_index) {
         parameters_[parameter_index]->zero_grad();
     }, parallel_config);
+}
+
+float AdamW::learning_rate() const noexcept {
+    return learning_rate_;
+}
+
+void AdamW::set_learning_rate(const float learning_rate) {
+    if (!(learning_rate > 0.0F) || !std::isfinite(learning_rate)) {
+        throw std::invalid_argument("AdamW learning rate must be finite and positive");
+    }
+    learning_rate_ = learning_rate;
 }
 
 std::size_t AdamW::update_count() const noexcept {

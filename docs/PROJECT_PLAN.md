@@ -50,11 +50,20 @@ The first CPU reference implementation is now present. It includes:
 - executable tests for tensor math, gradients, model shapes, optimization, and
   decoding.
 
-The predictor now has a versioned binary checkpoint containing model weights,
-AdamW moments, and tokenizer learning-node state. The next work should be
-measurement-driven: verify learning curves and resume behavior on a tiny
-dataset, then introduce batching and an accelerated backend one operation at a
-time.
+The predictor has a versioned binary checkpoint containing model weights,
+AdamW moments, and tokenizer learning-node state. The standalone
+`TransformerTrainer` now adds deterministic token-window generation,
+mini-batch updates, warmup/cosine scheduling, evaluation, and a separate
+lossless model/optimizer checkpoint. The custom neuron experiment is available
+as an opt-in detached guidance bridge, so heterogeneous scalar neuron classes
+can be evaluated without contaminating the exact tensor gradient path.
+
+The next safe milestone is one deliberately tiny overfit run, reviewed by
+loss curves, generated tokens, and checkpoint-resume equality. It must happen
+before a large corpus pass. The current trainer is not claiming GPT-3-level
+capability; it is a modern, inspectable foundation that can be scaled toward
+that minimum usefulness target as model size, data, and compute become
+available.
 
 ## Questions for our next design pass
 

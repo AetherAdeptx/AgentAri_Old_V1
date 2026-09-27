@@ -106,19 +106,49 @@ sequence. It returns mean cross-entropy over the vocabulary. `AdamW` owns first
 and second moments for the model parameters, and gradient clipping is exposed
 as a separate operation so an agent policy can choose its training rules later.
 
-The current model is intentionally a research kernel, not a production LLM:
-it has no dataset batching, dropout,
-mixed precision, distributed training, or full Transformer GPU execution yet. Those should be
-added behind the existing boundaries and measured against the CPU reference.
+`TransformerTraining.hpp` now supplies the first controlled training loop:
+
+- `TokenDataset` retains integer token records and deterministically creates
+  shifted next-token windows, including a final tail window;
+- `TransformerTrainer` performs mini-batch gradient accumulation, finite-value
+  checks, gradient clipping, warmup, cosine decay, evaluation, and accounting;
+- a portable little-endian checkpoint stores model tensors, AdamW moments, and
+  update count, and installs atomically after validation;
+- the trainer is a library API only at this stage. No corpus training job is
+  launched by the build or tests.
+
+The heterogeneous neuron experiment is connected through `NeuronGuidance`.
+It instantiates the configured `NeuronMixConfig` (including user-defined C++
+neuron subclasses), projects hidden states through that bank, and adds a small
+detached residual after each Transformer block. The detached boundary is
+intentional: arbitrary scalar C++ neurons cannot claim to provide exact tensor
+gradients. `observe()` is an explicit online-learning hook for later work.
+Checkpointing is rejected while this bridge is enabled until its arbitrary
+custom state has a lossless serialization contract.
+
+This is still a portable research kernel, not a production LLM. The dense
+reference path remains FP32 and CPU-first, while Vulkan currently accelerates
+selected tensor kernels. Mixed precision, fused attention, full Transformer
+GPU execution, distributed training, activation checkpointing, quantized
+inference, and a production data loader remain future work. They should be
+added behind tested interfaces and compared against this CPU reference rather
+than replacing it prematurely.
 
 ## Planned extension points
 
-1. Add a `DType` and storage/backend abstraction while retaining FP32 as the
-   reference implementation.
-2. Add batched tensor operations and a data-loader interface.
-3. Add checkpoint metadata for tokenizer vocabulary/configuration hashes.
-4. Route the existing Vulkan matrix backend into matrix multiplication, then add normalization and
-   attention, comparing every kernel against the CPU implementation.
-5. Add tokenizer and dataset interfaces without coupling them to SDL.
-6. Add dropout, learning-rate schedules, validation metrics, and checkpoint
-   recovery after the reference training loop is stable.
+1. Run a deliberately tiny overfit experiment through `TransformerTrainer`,
+   inspect loss and generated tokens, then review the result before any large
+   corpus pass.
+2. Add a `DType` and storage/backend abstraction while retaining FP32 as the
+   reference implementation; make BF16/FP16 and quantized inference optional.
+3. Add true batched tensor operations and a streaming data-loader interface so
+   training does not copy every window into one large vector.
+4. Add tokenizer vocabulary and dataset fingerprints to the checkpoint.
+5. Route the existing Vulkan matrix backend into matrix multiplication, then
+   add normalization and attention, comparing every kernel against the CPU
+   implementation.
+6. Add fused attention, activation checkpointing, validation/evaluation sets,
+   and resumable mixed-precision training.
+7. Add a backend-neutral ARM/Android build target. Keep the core free of
+   x86-only intrinsics; select AVX/FMA or NEON kernels behind the backend
+   boundary. CUDA can remain an optional backend rather than a dependency.

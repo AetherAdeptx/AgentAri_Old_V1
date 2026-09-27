@@ -1,0 +1,67 @@
+# Transformer training handoff
+
+This is the reviewable training boundary for AgentAri. It is a library API; it
+does not start a corpus job during configuration, build, or test execution.
+
+```cpp
+agentari::nn::TransformerConfig model_config;
+model_config.vocabulary_size = 8192;
+model_config.maximum_sequence_length = 256;
+model_config.model_dimension = 512;
+model_config.layer_count = 8;
+model_config.attention_head_count = 8;
+model_config.key_value_head_count = 2;
+model_config.feed_forward_dimension = 2048;
+
+agentari::nn::TransformerModel model(model_config);
+
+agentari::nn::TokenDataset dataset;
+dataset.add_record(token_ids_for_one_document);
+
+agentari::nn::TrainerConfig training_config;
+training_config.batch_size = 4;
+training_config.maximum_sequence_length = 256;
+training_config.window_stride = 128;
+training_config.learning_rate = 3.0e-4F;
+training_config.minimum_learning_rate = 3.0e-5F;
+training_config.warmup_updates = 100;
+training_config.decay_updates = 10000;
+training_config.gradient_clip_norm = 1.0F;
+
+agentari::nn::TransformerTrainer trainer(model, training_config);
+const float initial_loss = trainer.evaluate_dataset(dataset);
+const auto summary = trainer.train_dataset(dataset, 1);
+trainer.save_checkpoint("data/checkpoints/agentari-trainer.bin");
+```
+
+The first real run should be intentionally small: a few hundred or thousand
+tokens, a tiny model, and enough repeated passes to overfit a known sample.
+Review the loss curve, generated text, token coverage, memory use, and a
+checkpoint-resume equality check before selecting a larger corpus. The unit
+test performs one bounded update only; it is not a training result.
+
+The model path is modern by default for this scale: pre-norm RMSNorm, RoPE,
+grouped-query attention, SwiGLU, tied input/output embeddings, causal masking,
+and KV-cache generation. The CPU FP32 implementation is the correctness
+reference. Vulkan and later ARM/NEON/CUDA backends should be added as tested
+kernel replacements, not as required dependencies.
+
+Custom neuron classes can be listed through `NeuronMixConfig` and enabled with
+`TrainerConfig::neuron_guidance`. Their output is a small detached residual
+after each Transformer block, preserving exact dense backpropagation. The
+bridge has an explicit `observe()` method for online scalar learning. It is
+not checkpointable yet because arbitrary user-defined neuron state has no
+universal serialization contract; the trainer rejects such a checkpoint
+instead of silently discarding that state.
+
+## What is deliberately still missing
+
+- true batched tensor kernels and a streaming/sharded data loader;
+- BF16/FP16 mixed precision and quantized inference;
+- fused attention, activation checkpointing, and full Transformer GPU
+  execution;
+- tokenizer vocabulary/configuration fingerprints in the generic checkpoint;
+- distributed training and a backend-neutral Android/ARM build target.
+
+Those are scaling steps after the tiny overfit test, not reasons to obscure the
+CPU reference implementation now.

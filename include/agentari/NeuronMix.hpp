@@ -308,7 +308,7 @@ struct NeuronMixConfig {
     }
 
 private:
-    void append(const NeuronMixEntry entry) {
+    void append(NeuronMixEntry&& entry) {
         if (entry_count >= entries.size()) {
             throw std::length_error("neuron mix has reached its entry capacity");
         }
@@ -322,7 +322,7 @@ private:
                 throw std::invalid_argument("neuron mix cannot contain duplicate neuron types");
             }
         }
-        entries[entry_count++] = entry;
+        entries[entry_count++] = std::move(entry);
     }
 
     [[nodiscard]] static std::vector<std::size_t>

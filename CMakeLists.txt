@@ -85,10 +85,12 @@ add_library(agentari-nn STATIC
     src/WordVocabulary.cpp
     src/Hardware.cpp
     src/NeuralNetwork.cpp
+    src/NeuronGuidance.cpp
     src/RunLog.cpp
     src/Tensor.cpp
     src/Tokenizer.cpp
     src/TokenizerNeural.cpp
+    src/TransformerTraining.cpp
 )
 
 target_include_directories(agentari-nn PUBLIC include)
@@ -140,6 +142,20 @@ target_compile_options(agentari-tests PRIVATE
     -Wshadow
 )
 add_test(NAME agentari-tensor-tests COMMAND agentari-tests)
+
+add_executable(agentari-transformer-training-tests
+    tests/TransformerTrainingTests.cpp
+)
+target_link_libraries(agentari-transformer-training-tests PRIVATE agentari-nn)
+target_compile_options(agentari-transformer-training-tests PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wconversion
+    -Wshadow
+)
+add_test(NAME agentari-transformer-training-tests
+         COMMAND agentari-transformer-training-tests)
 
 add_executable(agentari-tokenizer-tests
     tests/TokenizerTests.cpp
