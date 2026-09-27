@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-/var/home/Ari/Codex/AI/Projects/AgentAri}"
+TRAINING_ROOT="${AGENTARI_TRAINING_ROOT:-/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns}"
+
+latest_file() {
+    local search_root="$1"
+    local filename="$2"
+    find "$search_root" -type f -name "$filename" -perm -111 -printf '%T@ %p\n' 2>/dev/null |
+        sort -nr | sed -n '1s/^[^ ]* //p'
+}
+
+latest_checkpoint() {
+    find "$TRAINING_ROOT" -type f -name '*.checkpoint' -printf '%T@ %p\n' 2>/dev/null |
+        sort -nr | sed -n '1s/^[^ ]* //p'
+}
+
+latest_source_directory() {
+    find "$TRAINING_ROOT" -type d -name sources -printf '%T@ %p\n' 2>/dev/null |
+        sort -nr | sed -n '1s/^[^ ]* //p'
+}
+
+AGENTARI_SELECTED="$(latest_file "$PROJECT_ROOT" 'agentari-console')"
+if [[ -z "$AGENTARI_SELECTED" ]]; then
+    printf '%s\n' 'AgentAri console build not found.' >&2
+    printf '%s\n' "Build it with: cmake --build $PROJECT_ROOT/build-agentari --parallel" >&2
+    exit 127
+fi
+
+AGENTARI_CHECKPOINT="${AGENTARI_CHECKPOINT:-$(latest_checkpoint)}"
+AGENTARI_SOURCE_DIRECTORY="${AGENTARI_SOURCE_DIRECTORY:-$(latest_source_directory)}"
+AGENTARI_DATA_DIRECTORY="${AGENTARI_DATA_DIRECTORY:-}"
+
+if [[ -z "$AGENTARI_DATA_DIRECTORY" && -n "$AGENTARI_CHECKPOINT" ]]; then
+    AGENTARI_DATA_DIRECTORY="$(dirname "$AGENTARI_CHECKPOINT")"
+fi
+
+AGENTARI_HAS_CHECKPOINT=0
+AGENTARI_HAS_SOURCE_DIRECTORY=0
+AGENTARI_HAS_DATA_DIRECTORY=0
+for AGENTARI_ARGUMENT in "$@"; do
+    case "$AGENTARI_ARGUMENT" in
+    --transformer-checkpoint|--transformer-checkpoint=*)
+        AGENTARI_HAS_CHECKPOINT=1
+        ;;
+    --transformer-data-directory|--transformer-data-directory=*)
+        AGENTARI_HAS_SOURCE_DIRECTORY=1
+        ;;
+    --data-directory|--data-directory=*)
+        AGENTARI_HAS_DATA_DIRECTORY=1
+        ;;
+    esac
+done
+
+AGENTARI_DEFAULT_ARGS=()
+if ((AGENTARI_HAS_CHECKPOINT == 0)) && [[ -n "$AGENTARI_CHECKPOINT" ]]; then
+    AGENTARI_DEFAULT_ARGS+=(--transformer-checkpoint "$AGENTARI_CHECKPOINT")
+fi
+if ((AGENTARI_HAS_SOURCE_DIRECTORY == 0)) && [[ -n "$AGENTARI_SOURCE_DIRECTORY" ]]; then
+    AGENTARI_DEFAULT_ARGS+=(--transformer-data-directory "$AGENTARI_SOURCE_DIRECTORY")
+fi
+if ((AGENTARI_HAS_DATA_DIRECTORY == 0)) && [[ -n "$AGENTARI_DATA_DIRECTORY" ]]; then
+    AGENTARI_DEFAULT_ARGS+=(--data-directory "$AGENTARI_DATA_DIRECTORY")
+fi
+
+exec "$AGENTARI_SELECTED" "${AGENTARI_DEFAULT_ARGS[@]}" "$@"

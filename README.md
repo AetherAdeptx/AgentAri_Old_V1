@@ -57,8 +57,13 @@ agentari
 ```
 
 The launcher selects the newest executable `agentari-console` under the
-project's `build*` directories. The `$agentari` environment variable points to
-that launcher for scripts.
+project's `build*` directories and automatically attaches the newest
+`.checkpoint` found under `/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns`, the
+newest `sources` directory, and the matching training-run directory for chat
+state. Override discovery with `AGENTARI_PROJECT_ROOT`,
+`AGENTARI_TRAINING_ROOT`, `AGENTARI_CHECKPOINT`,
+`AGENTARI_SOURCE_DIRECTORY`, or `AGENTARI_DATA_DIRECTORY`. Explicit command
+line options override these defaults.
 
 Manual CMake builds are also supported:
 
@@ -88,8 +93,9 @@ and a bounded output history below it. In a terminal, `a`/Up and `z`/Down
 followed by Enter scroll older/newer output, `/search TEXT` filters the viewport, and
 `/clear-search` restores the full history. `Ctrl-X` requests cooperative
 cancellation of the current console task. Ctrl-P cycles the eight palettes and
-Ctrl-R cycles reasoning levels 0–3. `Ctrl-C` flushes the readable state journal
-without exiting. `/save` performs the same flush explicitly.
+Ctrl-R cycles reasoning levels 0–3. `Ctrl-C` saves, stops a current task at a
+safe boundary, and exits back to the shell. `/save` performs the state flush
+without exiting.
 
 Then enter:
 
