@@ -1645,9 +1645,8 @@ private:
                 std::cout << "  " << line << '\n';
             }
         }
-        std::cout << theme_.paint("  controls", ConsoleColor::cyan)
-                  << " a/Up older, z/Down newer | Ctrl-P palette | Ctrl-R reasoning\n"
-                  << "  /help /save /search TEXT /quit | Ctrl-C=save + exit\n"
+        std::cout << theme_.paint("  navigation", ConsoleColor::cyan)
+                  << " a/Up older, z/Down newer | /search TEXT | /clear-search\n"
                   << theme_.paint("agentari> ", ConsoleColor::magenta) << std::flush;
     }
 
@@ -1704,9 +1703,29 @@ private:
     }
 
     void print_banner() const {
-        std::cout << "  " << theme_.paint("AGENTARI", ConsoleColor::magenta)
-                  << " " << theme_.paint("· o + * O #", ConsoleColor::cyan)
-                  << " " << theme_.paint("SSH CONSOLE", ConsoleColor::white) << '\n';
+        std::cout << theme_.paint("  +----------------------------------------------------------+",
+                                  ConsoleColor::cyan)
+                  << '\n'
+                  << theme_.paint("  |", ConsoleColor::cyan) << "  "
+                  << theme_.paint("AGENTARI", ConsoleColor::magenta) << "  "
+                  << theme_.paint("· o + * O #", ConsoleColor::yellow) << "  "
+                  << theme_.paint("SSH CONSOLE", ConsoleColor::white)
+                  << "                         " << theme_.paint("|", ConsoleColor::cyan)
+                  << '\n'
+                  << theme_.paint("  |", ConsoleColor::cyan) << "  "
+                  << theme_.paint("keys", ConsoleColor::cyan) << ": "
+                  << theme_.paint("Ctrl-X", ConsoleColor::yellow) << " stop  "
+                  << theme_.paint("Ctrl-C", ConsoleColor::red) << " save+exit "
+                  << theme_.paint("|", ConsoleColor::cyan) << '\n'
+                  << theme_.paint("  |", ConsoleColor::cyan) << "  "
+                  << theme_.paint("keys", ConsoleColor::cyan) << ": "
+                  << theme_.paint("Ctrl-P", ConsoleColor::green) << " palette  "
+                  << theme_.paint("Ctrl-R", ConsoleColor::blue) << " reasoning "
+                  << theme_.paint("|", ConsoleColor::cyan)
+                  << '\n'
+                  << theme_.paint("  +----------------------------------------------------------+",
+                                  ConsoleColor::cyan)
+                  << '\n';
     }
 
     void print_noninteractive_intro() {
