@@ -5,10 +5,12 @@
 #include "agentari/System.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <csignal>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -20,11 +22,18 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <deque>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+#include <sys/ioctl.h>
 #include <poll.h>
+#include <signal.h>
 #include <termios.h>
 #include <unistd.h>
 #endif
@@ -51,22 +60,199 @@ struct ConsoleOptions {
     std::size_t tokenizer_neurons{8000U};
     std::size_t workers{0U};
     std::size_t max_cpu_usage_percent{100U};
+    std::size_t max_gpu_usage_percent{100U};
     std::string log_path{"agentari-console.log"};
     std::string state_path{"agentari-console-state.txt"};
+    std::string output_file{};
+    std::filesystem::path program_directory{};
+    std::filesystem::path data_directory{};
+    std::filesystem::path config_path{};
+    std::string workspace{"default"};
+    std::string chat_name{};
+    std::size_t reasoning_level{1U};
+    std::size_t learning_level{1U};
+    std::size_t memory_compression_level{0U};
+    std::size_t logging_level{1U};
+    std::size_t color_scheme{1U};
     bool resume_state{false};
     bool prompt{true};
+    bool color{true};
+    bool verbose_thinking{false};
+    bool dump_output{false};
+    bool persistence{false};
+    bool isolation{false};
+    bool state_path_explicit{false};
+    bool log_path_explicit{false};
+    bool output_file_explicit{false};
+    bool program_directory_explicit{false};
+    bool data_directory_explicit{false};
+    bool config_path_explicit{false};
+    bool workspace_explicit{false};
+    bool chat_name_explicit{false};
 };
+
+volatile std::sig_atomic_t console_save_requested = 0;
+
+void handle_console_sigint(const int) noexcept {
+    // The signal handler only records intent. Stream flushing and logging are
+    // performed by the normal console thread, where those operations are safe.
+    console_save_requested = 1;
+}
+
+class ConsoleSignalGuard final {
+public:
+    ConsoleSignalGuard() noexcept {
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+        struct sigaction action{};
+        action.sa_handler = handle_console_sigint;
+        (void)::sigemptyset(&action.sa_mask);
+        // Do not request SA_RESTART. This lets the main input read wake up and
+        // service Ctrl-C immediately instead of waiting for another Enter.
+        action.sa_flags = 0;
+        installed_ = ::sigaction(SIGINT, &action, &previous_) == 0;
+#else
+        previous_ = std::signal(SIGINT, handle_console_sigint);
+        installed_ = previous_ != SIG_ERR;
+#endif
+    }
+
+    ~ConsoleSignalGuard() {
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+        if (installed_) {
+            (void)::sigaction(SIGINT, &previous_, nullptr);
+        }
+#else
+        if (installed_) {
+            (void)std::signal(SIGINT, previous_);
+        }
+#endif
+    }
+
+    ConsoleSignalGuard(const ConsoleSignalGuard&) = delete;
+    ConsoleSignalGuard& operator=(const ConsoleSignalGuard&) = delete;
+
+private:
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+    struct sigaction previous_{};
+#else
+    using SignalHandler = void (*)(int);
+    SignalHandler previous_{SIG_DFL};
+#endif
+    bool installed_{false};
+};
+
+enum class ConsoleColor : std::uint8_t {
+    cyan,
+    magenta,
+    yellow,
+    green,
+    red,
+    blue,
+    white,
+};
+
+class ConsoleTheme final {
+public:
+    ConsoleTheme(const bool enabled, const std::size_t scheme) noexcept
+        : enabled_(enabled), scheme_(std::clamp<std::size_t>(scheme, 1U, 8U)) {}
+
+    [[nodiscard]] bool enabled() const noexcept { return enabled_; }
+    [[nodiscard]] std::size_t scheme() const noexcept { return scheme_; }
+
+    [[nodiscard]] std::string_view code(const ConsoleColor color) const noexcept {
+        if (!enabled_) {
+            return {};
+        }
+        static constexpr std::array<std::array<std::string_view, 7U>, 8U> palettes{{
+            {"\033[96m", "\033[95m", "\033[93m", "\033[92m", "\033[91m",
+             "\033[94m", "\033[97m"},
+            {"\033[95m", "\033[93m", "\033[96m", "\033[92m", "\033[97m",
+             "\033[91m", "\033[94m"},
+            {"\033[96m", "\033[94m", "\033[97m", "\033[92m", "\033[95m",
+             "\033[93m", "\033[91m"},
+            {"\033[93m", "\033[91m", "\033[95m", "\033[97m", "\033[96m",
+             "\033[92m", "\033[94m"},
+            {"\033[92m", "\033[96m", "\033[93m", "\033[97m", "\033[95m",
+             "\033[91m", "\033[94m"},
+            {"\033[94m", "\033[95m", "\033[96m", "\033[93m", "\033[92m",
+             "\033[91m", "\033[97m"},
+            {"\033[97m", "\033[96m", "\033[93m", "\033[95m", "\033[92m",
+             "\033[94m", "\033[91m"},
+            {"\033[97m", "\033[97m", "\033[96m", "\033[97m", "\033[93m",
+             "\033[97m", "\033[97m"},
+        }};
+        return palettes[scheme_ - 1U][static_cast<std::size_t>(color)];
+    }
+
+    [[nodiscard]] std::string paint(const std::string_view text,
+                                     const ConsoleColor color) const {
+        if (!enabled_) {
+            return std::string(text);
+        }
+        std::string result;
+        const std::string_view prefix = code(color);
+        result.reserve(prefix.size() + text.size() + 4U);
+        result.append(prefix);
+        result.append(text);
+        result.append("\033[0m");
+        return result;
+    }
+
+private:
+    bool enabled_{false};
+    std::size_t scheme_{1U};
+};
+
+bool stdout_is_terminal() noexcept {
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+    return ::isatty(STDOUT_FILENO) != 0;
+#else
+    return false;
+#endif
+}
+
+bool stdin_is_terminal() noexcept {
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+    return ::isatty(STDIN_FILENO) != 0;
+#else
+    return false;
+#endif
+}
 
 void print_usage(const char* program) {
     std::cout << "Usage: " << program
-              << " [--total-neurons N] [--tokenizer-neurons N]"
-                 " [--workers N] [--max-cpu-usage PCT]"
-                 " [--log PATH] [--state PATH]"
-                 " [--resume-state] [--no-prompt]\n\n"
+              << " [options]\n\n"
               << "The default is a fresh 56,000-neuron network: 8,000 tokenizer neurons\n"
               << "plus 48,000 general-layer neurons across 24 outer layers.\n"
-              << "Learned records are appended to the state file on each update.\n"
-              << "Normal startup deletes only that exact state file; --resume-state loads it.\n\n"
+              << "Every session has a workspace/chat directory under Data_Directory.\n"
+              << "Persistence is off by default; --persistence resumes the named chat.\n\n"
+              << "Paths and runtime options:\n"
+              << "  --config PATH                  Configuration file (default: agentari.conf)\n"
+              << "  --program-directory PATH       Active program directory\n"
+              << "  --data-directory PATH          Workspace/state root\n"
+              << "  --workspace NAME               Workspace name\n"
+              << "  --chat NAME                    Chat name (fresh timestamp if omitted)\n"
+              << "  --persistence | --no-persistence\n"
+              << "  --isolation | --no-isolation   Keep chat state scoped to this chat\n"
+              << "  --output-file PATH             Output dump destination\n"
+              << "  --dump-output                 Enable lossless output dump\n"
+              << "  --logging-level 1..3           Output, benchmarks, or verbose diagnostics\n"
+              << "  --reasoning-level 0..3         Operational reasoning/benchmark detail\n"
+              << "  --verbose-thinking             Show verbose operational diagnostics\n"
+              << "  --learning-level 0..3          Learning intensity (0 disables updates)\n"
+              << "  --memory-compression-level 0..3 Bound in-memory output history\n"
+              << "  --color-scheme 1..8            Bright ANSI palette\n"
+              << "  --no-prompt                    Read commands from stdin without a prompt\n"
+              << "  --no-color                     Disable ANSI colors\n"
+              << "  --resume-state                 Compatibility alias for --persistence\n"
+              << "\nNetwork options:\n"
+              << "  --total-neurons N              General network budget\n"
+              << "  --tokenizer-neurons N          Fixed tokenizer budget\n"
+              << "  --workers N                    Worker threads (0 = automatic)\n"
+              << "  --max-cpu-usage PCT            CPU worker budget\n"
+              << "  --max-gpu-usage PCT            GPU budget (recorded until backend use)\n"
+              << "  --log PATH                     Transient diagnostic log\n"
+              << "  --state PATH                   Override the chat state journal\n\n"
               << "Commands:\n"
               << "  /help                         Show this help\n"
               << "  /learn TEXT                   Learn one text record immediately\n"
@@ -77,8 +263,11 @@ void print_usage(const char* program) {
               << "  /feedback QUALITY CONF TEXT   Apply bounded teacher feedback to existing state\n"
               << "  /state                        Show network, tokenizer, and layer state\n"
               << "  /context                      Show the current recent-word context\n"
+              << "  /save                         Flush the readable state journal\n"
               << "  /quit                         End the session\n\n"
-              << "Plain text is treated as /learn TEXT. QUALITY and CONF are clamped by the learner.\n";
+              << "Plain text is treated as /learn TEXT. QUALITY and CONF are clamped by the learner.\n"
+              << "In a terminal, a/z or Up/Down scroll output and /search TEXT filters it. Ctrl-X requests\n"
+              << "cooperative cancellation; Ctrl-C flushes the state journal.\n";
 }
 
 bool parse_size(const std::string_view value, std::size_t& result) {
@@ -108,6 +297,297 @@ std::string_view trim(std::string_view value) noexcept {
         value.remove_suffix(1U);
     }
     return value;
+}
+
+bool parse_bool(const std::string_view value, bool& result) noexcept {
+    if (value == "1" || value == "true" || value == "yes" || value == "on") {
+        result = true;
+        return true;
+    }
+    if (value == "0" || value == "false" || value == "no" || value == "off") {
+        result = false;
+        return true;
+    }
+    return false;
+}
+
+std::filesystem::path resolve_path(const std::string_view value,
+                                    const std::filesystem::path& base) {
+    std::filesystem::path path{std::string(value)};
+    if (path.is_relative()) {
+        path = base / path;
+    }
+    std::error_code filesystem_error;
+    const std::filesystem::path absolute = std::filesystem::absolute(path, filesystem_error);
+    return filesystem_error ? path : absolute;
+}
+
+std::string sanitize_component(std::string value, const std::string_view fallback) {
+    std::string result;
+    result.reserve(std::min<std::size_t>(value.size(), 64U));
+    for (const unsigned char character : value) {
+        if (std::isalnum(character) != 0 || character == '_' || character == '-' ||
+            character == '.') {
+            result.push_back(static_cast<char>(character));
+        } else {
+            result.push_back('_');
+        }
+        if (result.size() == 64U) {
+            break;
+        }
+    }
+    return result.empty() ? std::string(fallback) : result;
+}
+
+std::string new_chat_name() {
+    const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
+    return "chat-" + std::to_string(timestamp);
+}
+
+bool apply_config_setting(ConsoleOptions& options,
+                          const std::string_view key,
+                          const std::string_view value,
+                          const std::filesystem::path& config_directory,
+                          std::string& error) {
+    if (key == "program_directory") {
+        options.program_directory = resolve_path(value, config_directory);
+        options.program_directory_explicit = true;
+        return true;
+    }
+    if (key == "data_directory") {
+        options.data_directory = resolve_path(value, config_directory);
+        options.data_directory_explicit = true;
+        return true;
+    }
+    if (key == "workspace") {
+        options.workspace = std::string(value);
+        return true;
+    }
+    if (key == "chat" || key == "chat_name") {
+        options.chat_name = std::string(value);
+        options.chat_name_explicit = true;
+        return true;
+    }
+    if (key == "log" || key == "log_path") {
+        options.log_path = resolve_path(value, config_directory).string();
+        options.log_path_explicit = true;
+        return true;
+    }
+    if (key == "state" || key == "state_path") {
+        options.state_path = resolve_path(value, config_directory).string();
+        options.state_path_explicit = true;
+        return true;
+    }
+    if (key == "output_file") {
+        options.output_file = resolve_path(value, config_directory).string();
+        options.output_file_explicit = true;
+        return true;
+    }
+
+    std::size_t parsed = 0U;
+    if (key == "total_neurons" || key == "neurons") {
+        if (!parse_size(value, parsed) || parsed == 0U) {
+            error = "total_neurons must be a positive integer";
+            return false;
+        }
+        options.neurons = parsed;
+        return true;
+    }
+    if (key == "tokenizer_neurons" || key == "tokenizer_neuron_count") {
+        if (!parse_size(value, parsed) || parsed == 0U) {
+            error = "tokenizer_neurons must be a positive integer";
+            return false;
+        }
+        options.tokenizer_neurons = parsed;
+        return true;
+    }
+    if (key == "workers" || key == "max_cpu_usage" || key == "max_cpu_usage_percent" ||
+        key == "max_gpu_usage" || key == "max_gpu_usage_percent" ||
+        key == "reasoning_level" || key == "learning_level" ||
+        key == "memory_compression_level" || key == "logging_level" ||
+        key == "color_scheme") {
+        if (!parse_size(value, parsed)) {
+            error = std::string(key) + " must be a non-negative integer";
+            return false;
+        }
+        if ((key == "max_cpu_usage" || key == "max_cpu_usage_percent") &&
+            (parsed == 0U || parsed > 100U)) {
+            error = "max_cpu_usage must be between 1 and 100";
+            return false;
+        }
+        if ((key == "max_gpu_usage" || key == "max_gpu_usage_percent") &&
+            (parsed == 0U || parsed > 100U)) {
+            error = "max_gpu_usage must be between 1 and 100";
+            return false;
+        }
+        if (key == "reasoning_level" && parsed > 3U) {
+            error = "reasoning_level must be between 0 and 3";
+            return false;
+        }
+        if (key == "learning_level" && parsed > 3U) {
+            error = "learning_level must be between 0 and 3";
+            return false;
+        }
+        if (key == "memory_compression_level" && parsed > 3U) {
+            error = "memory_compression_level must be between 0 and 3";
+            return false;
+        }
+        if (key == "logging_level" && (parsed == 0U || parsed > 3U)) {
+            error = "logging_level must be between 1 and 3";
+            return false;
+        }
+        if (key == "color_scheme" && (parsed == 0U || parsed > 8U)) {
+            error = "color_scheme must be between 1 and 8";
+            return false;
+        }
+        if (key == "workers") {
+            options.workers = parsed;
+        } else if (key == "max_cpu_usage" || key == "max_cpu_usage_percent") {
+            options.max_cpu_usage_percent = parsed;
+        } else if (key == "max_gpu_usage" || key == "max_gpu_usage_percent") {
+            options.max_gpu_usage_percent = parsed;
+        } else if (key == "reasoning_level") {
+            options.reasoning_level = parsed;
+        } else if (key == "learning_level") {
+            options.learning_level = parsed;
+        } else if (key == "memory_compression_level") {
+            options.memory_compression_level = parsed;
+        } else if (key == "logging_level") {
+            options.logging_level = parsed;
+        } else {
+            options.color_scheme = parsed;
+        }
+        return true;
+    }
+
+    bool boolean = false;
+    if (key == "color" || key == "no_color" || key == "prompt" || key == "no_prompt" ||
+        key == "verbose_thinking" || key == "dump_output" || key == "persistence" ||
+        key == "isolation") {
+        if (!parse_bool(value, boolean)) {
+            error = std::string(key) + " must be true/false";
+            return false;
+        }
+        if (key == "color") {
+            options.color = boolean;
+        } else if (key == "no_color") {
+            options.color = !boolean;
+        } else if (key == "prompt") {
+            options.prompt = boolean;
+        } else if (key == "no_prompt") {
+            options.prompt = !boolean;
+        } else if (key == "verbose_thinking") {
+            options.verbose_thinking = boolean;
+        } else if (key == "dump_output") {
+            options.dump_output = boolean;
+        } else if (key == "persistence") {
+            options.persistence = boolean;
+        } else {
+            options.isolation = boolean;
+        }
+        return true;
+    }
+
+    error = "unknown configuration key: " + std::string(key);
+    return false;
+}
+
+bool load_config_file(ConsoleOptions& options, std::string& error) {
+    if (options.config_path.empty()) {
+        return true;
+    }
+    std::ifstream input(options.config_path);
+    if (!input) {
+        return true;
+    }
+    const std::filesystem::path config_directory = options.config_path.parent_path();
+    std::string line;
+    std::size_t line_number = 0U;
+    while (std::getline(input, line)) {
+        ++line_number;
+        const std::size_t comment = line.find('#');
+        if (comment != std::string::npos) {
+            line.erase(comment);
+        }
+        const std::string_view setting = trim(line);
+        if (setting.empty()) {
+            continue;
+        }
+        const std::size_t equals = setting.find('=');
+        if (equals == std::string_view::npos) {
+            error = "config line " + std::to_string(line_number) + " needs key=value";
+            return false;
+        }
+        const std::string_view key = trim(setting.substr(0U, equals));
+        const std::string_view value = trim(setting.substr(equals + 1U));
+        if (!apply_config_setting(options, key, value, config_directory, error)) {
+            error = "config line " + std::to_string(line_number) + ": " + error;
+            return false;
+        }
+    }
+    return true;
+}
+
+std::filesystem::path infer_program_directory(const char* program) {
+    std::error_code filesystem_error;
+    std::filesystem::path executable = std::filesystem::absolute(
+        std::filesystem::path(program == nullptr ? "agentari-console" : program),
+        filesystem_error);
+    if (filesystem_error) {
+        executable = std::filesystem::current_path(filesystem_error);
+    }
+    const std::filesystem::path parent = executable.parent_path();
+    const std::string directory_name = parent.filename().string();
+    if (directory_name.starts_with("build") && !parent.parent_path().empty()) {
+        return parent.parent_path();
+    }
+    return parent.empty() ? std::filesystem::current_path(filesystem_error) : parent;
+}
+
+void finalize_options(ConsoleOptions& options) {
+    if (options.program_directory.empty()) {
+        options.program_directory = std::filesystem::current_path();
+    } else {
+        options.program_directory = resolve_path(options.program_directory.string(),
+                                                 std::filesystem::current_path());
+    }
+    if (!options.data_directory_explicit) {
+        options.data_directory = options.program_directory / "data";
+    } else {
+        options.data_directory = resolve_path(options.data_directory.string(),
+                                              options.program_directory);
+    }
+
+    options.workspace = sanitize_component(std::move(options.workspace), "default");
+    if (options.chat_name.empty()) {
+        options.chat_name = options.persistence ? "default" : new_chat_name();
+    } else {
+        options.chat_name = sanitize_component(std::move(options.chat_name), "default");
+    }
+
+    const std::filesystem::path chat_directory =
+        options.data_directory / "workspaces" / options.workspace / "chats" / options.chat_name;
+    if (!options.state_path_explicit) {
+        options.state_path = (chat_directory / "state.journal").string();
+    }
+    if (!options.log_path_explicit) {
+        options.log_path = (chat_directory / "run.log").string();
+    } else {
+        options.log_path = resolve_path(options.log_path, options.program_directory).string();
+    }
+    if (options.dump_output && !options.output_file_explicit) {
+        options.output_file = (chat_directory / "console-output.log").string();
+    } else if (options.output_file_explicit) {
+        options.output_file = resolve_path(options.output_file, options.program_directory).string();
+    }
+
+    // Persistence is an explicit opt-in. A named persistent workspace resumes
+    // its journal automatically; --no-persistence clears both behaviors.
+    if (options.persistence) {
+        options.resume_state = true;
+    }
 }
 
 bool command_is(std::string_view line, const std::string_view command) noexcept {
@@ -216,25 +696,29 @@ std::string word_label(const PredictionCandidate& candidate,
 }
 
 template <typename Label>
-void print_candidates(const std::string_view title,
+void print_candidates(const ConsoleTheme& theme,
+                      const std::string_view title,
                       const std::vector<PredictionCandidate>& candidates,
                       Label&& label) {
-    std::cout << title;
+    std::cout << theme.paint(title, ConsoleColor::cyan);
     if (candidates.empty()) {
         std::cout << " <no learned association>\n";
         return;
     }
     for (const PredictionCandidate& candidate : candidates) {
-        std::cout << ' ' << label(candidate) << "[count=" << candidate.count
+        std::cout << ' ' << theme.paint(label(candidate), ConsoleColor::yellow)
+                  << "[count=" << candidate.count
                   << ", p=" << std::fixed << std::setprecision(3) << candidate.probability
                   << ']';
     }
     std::cout << '\n';
 }
 
-void print_word_candidates(const std::vector<PredictionCandidate>& candidates,
+void print_word_candidates(const ConsoleTheme& theme,
+                           const std::vector<PredictionCandidate>& candidates,
                            const HierarchicalTokenizer& tokenizer) {
-    std::cout << "  next word candidates (up to 64):\n";
+    std::cout << theme.paint("  next word candidates (up to 64):", ConsoleColor::magenta)
+              << '\n';
     if (candidates.empty()) {
         std::cout << "    <no learned association>\n";
         return;
@@ -242,7 +726,8 @@ void print_word_candidates(const std::vector<PredictionCandidate>& candidates,
     for (std::size_t index = 0U; index < candidates.size(); ++index) {
         const PredictionCandidate& candidate = candidates[index];
         std::cout << "    [" << std::setw(2) << index << "] "
-                  << word_label(candidate, tokenizer) << " [count=" << candidate.count
+                  << theme.paint(word_label(candidate, tokenizer), ConsoleColor::yellow)
+                  << " [count=" << candidate.count
                   << ", p=" << std::fixed << std::setprecision(3)
                   << candidate.probability << "]\n";
     }
@@ -392,15 +877,202 @@ PickerKey read_picker_key() noexcept {
     }
     return PickerKey::next;
 }
+
+class TaskControlMonitor final {
+public:
+    explicit TaskControlMonitor(std::atomic_bool& cancellation) noexcept
+        : cancellation_(cancellation) {}
+
+    ~TaskControlMonitor() {
+        stop();
+    }
+
+    TaskControlMonitor(const TaskControlMonitor&) = delete;
+    TaskControlMonitor& operator=(const TaskControlMonitor&) = delete;
+
+    bool start() noexcept {
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+        if (::isatty(STDIN_FILENO) == 0 || ::tcgetattr(STDIN_FILENO, &original_) != 0) {
+            return false;
+        }
+        termios raw = original_;
+        raw.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO));
+        raw.c_iflag &= static_cast<tcflag_t>(~(IXON | ICRNL));
+        raw.c_cc[VMIN] = 0U;
+        raw.c_cc[VTIME] = 0U;
+        if (::tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) {
+            return false;
+        }
+        stopping_.store(false, std::memory_order_release);
+        try {
+            watcher_ = std::thread(&TaskControlMonitor::watch, this);
+        } catch (...) {
+            (void)::tcsetattr(STDIN_FILENO, TCSANOW, &original_);
+            return false;
+        }
+        active_ = true;
+        return true;
+#else
+        return false;
 #endif
+    }
+
+    void stop() noexcept {
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+        if (!active_) {
+            return;
+        }
+        stopping_.store(true, std::memory_order_release);
+        if (watcher_.joinable()) {
+            watcher_.join();
+        }
+        (void)::tcsetattr(STDIN_FILENO, TCSANOW, &original_);
+        active_ = false;
+#endif
+    }
+
+private:
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+    void watch() noexcept {
+        while (!stopping_.load(std::memory_order_acquire)) {
+            pollfd descriptor{};
+            descriptor.fd = STDIN_FILENO;
+            descriptor.events = POLLIN;
+            const int ready = ::poll(&descriptor, 1U, 50);
+            if (ready <= 0 || (descriptor.revents & POLLIN) == 0) {
+                continue;
+            }
+            char value = '\0';
+            if (::read(STDIN_FILENO, &value, 1U) != 1) {
+                continue;
+            }
+            if (value == '\x18') {
+                cancellation_.store(true, std::memory_order_release);
+            }
+            // Other bytes typed while a task is running are intentionally
+            // consumed so they cannot become accidental training input.
+        }
+    }
+
+    termios original_{};
+    std::thread watcher_{};
+    std::atomic_bool stopping_{false};
+#endif
+    std::atomic_bool& cancellation_;
+    bool active_{false};
+};
+#endif
+
+#if !defined(__linux__) && !defined(__APPLE__) && !defined(__unix__)
+class TaskControlMonitor final {
+public:
+    explicit TaskControlMonitor(std::atomic_bool&) noexcept {}
+    bool start() noexcept { return false; }
+    void stop() noexcept {}
+};
+#endif
+
+struct TerminalSize final {
+    std::size_t width{80U};
+    std::size_t height{24U};
+};
+
+TerminalSize detect_terminal_size() noexcept {
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+    winsize window{};
+    if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &window) == 0 && window.ws_col != 0U &&
+        window.ws_row != 0U) {
+        return TerminalSize{window.ws_col, window.ws_row};
+    }
+#endif
+    return {};
+}
+
+std::string strip_ansi(std::string_view value) {
+    std::string result;
+    result.reserve(value.size());
+    bool escape = false;
+    bool csi = false;
+    for (const char character : value) {
+        if (!escape && character == '\033') {
+            escape = true;
+            continue;
+        }
+        if (escape) {
+            if (!csi && character == '[') {
+                csi = true;
+                continue;
+            }
+            if ((!csi && character >= '@' && character <= '~') ||
+                (csi && character >= '@' && character <= '~')) {
+                escape = false;
+                csi = false;
+            }
+            continue;
+        }
+        if (character != '\r') {
+            result.push_back(character);
+        }
+    }
+    return result;
+}
+
+bool contains_case_insensitive(const std::string_view text,
+                               const std::string_view query) noexcept {
+    if (query.empty()) {
+        return true;
+    }
+    if (query.size() > text.size()) {
+        return false;
+    }
+    for (std::size_t begin = 0U; begin + query.size() <= text.size(); ++begin) {
+        bool match = true;
+        for (std::size_t index = 0U; index < query.size(); ++index) {
+            const auto left = static_cast<unsigned char>(text[begin + index]);
+            const auto right = static_cast<unsigned char>(query[index]);
+            if (std::tolower(left) != std::tolower(right)) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
+class CoutCapture final {
+public:
+    CoutCapture() : previous_(std::cout.rdbuf(buffer_.rdbuf())) {}
+
+    ~CoutCapture() {
+        std::cout.rdbuf(previous_);
+    }
+
+    CoutCapture(const CoutCapture&) = delete;
+    CoutCapture& operator=(const CoutCapture&) = delete;
+
+    [[nodiscard]] std::string take() {
+        std::cout.flush();
+        return buffer_.str();
+    }
+
+private:
+    std::ostringstream buffer_;
+    std::streambuf* previous_{nullptr};
+};
 
 class ConsoleSession final {
 public:
     explicit ConsoleSession(ConsoleOptions options)
         : options_(std::move(options)),
+          theme_(options_.color && options_.prompt && stdout_is_terminal(),
+                 options_.color_scheme),
           tokenizer_(make_tokenizer()),
           network_(make_network(options_.neurons, options_.tokenizer_neurons)),
-          log_(options_.log_path) {}
+          log_(options_.log_path),
+          interactive_(options_.prompt && stdout_is_terminal() && stdin_is_terminal()) {}
 
     int run() {
         if (options_.resume_state) {
@@ -410,66 +1082,487 @@ public:
             std::cerr << "Could not open state file: " << options_.state_path << '\n';
             return 1;
         }
-        const auto& cpu = agentari::system::cpu_capabilities();
-        const auto& gpu = agentari::system::gpu_capabilities();
-        const auto state = network_.state();
-        std::cout << "AgentAri SSH console\n"
-                  << "  fresh state: " << (restored_event_count_ == 0U ? "yes" : "no (resumed)")
-                  << "\n"
-                  << "  restored records: " << restored_event_count_ << "\n"
-                  << "  neurons: " << state.total_neuron_count
-                  << " (tokenizer=" << state.tokenizer_neuron_count
-                  << ", general=" << state.layer_neuron_count << ")"
-                  << "\n"
-                  << "  layers: " << state.layers.size() << " (4 tokenizer + 24 outer)\n"
-                  << "  workers: " << agentari::parallel::default_worker_count()
-                  << " (requested " << options_.workers << ")\n"
-                  << "  max CPU scheduler budget: " << options_.max_cpu_usage_percent << "%\n"
-                  << "  CPU SIMD: " << preferred_simd_backend()
-                  << "  GPU candidate: " << (gpu.vulkan_candidate ? "yes" : "no") << '\n'
-                  << "  logical/usable CPUs: " << cpu.topology.logical_processors << '/'
-                  << cpu.topology.usable_processors << "\n"
-                  << "  transient log: " << log_.path() << '\n'
-                  << "  state file: " << options_.state_path << '\n'
-                  << "Type /help for commands. Plain text learns immediately.\n";
+        if (!open_workspace_file()) {
+            std::cerr << "Could not open workspace persistence file under: "
+                      << options_.data_directory << '\n';
+            return 1;
+        }
+        chat_name_ = options_.chat_name;
+        if (!open_output_dump()) {
+            std::cerr << "Could not open output file: " << options_.output_file << '\n';
+            return 1;
+        }
+        terminal_size_ = detect_terminal_size();
+        if (interactive_) {
+            render_screen();
+        } else {
+            print_noninteractive_intro();
+        }
         log_.info("record=" + std::to_string(record_number_) +
                   " session_start restored=" + std::to_string(restored_event_count_) +
-                  " neurons=" + std::to_string(state.total_neuron_count) +
-                  " tokenizer_neurons=" + std::to_string(state.tokenizer_neuron_count) +
-                  " layer_neurons=" + std::to_string(state.layer_neuron_count) +
-                  " layers=" + std::to_string(state.layers.size()) +
+                  " workspace=" + options_.workspace + " chat=" + chat_name_ +
                   " workers=" + std::to_string(agentari::parallel::default_worker_count()));
 
         std::string line;
         while (true) {
-            if (options_.prompt) {
-                std::cout << "agentari> " << std::flush;
-            }
+            service_pending_controls();
             if (!std::getline(std::cin, line)) {
+                service_pending_controls();
+                if (std::cin.eof()) {
+                    break;
+                }
+                std::cin.clear();
+                if (interactive_) {
+                    render_screen();
+                }
+                continue;
+            }
+            const std::string_view input = trim(line);
+            if (interactive_ && handle_viewport_command(input)) {
+                render_screen();
+                continue;
+            }
+            if (interactive_ && !input.empty()) {
+                append_output("agentari> " + std::string(input) + "\n");
+            }
+            if (!dispatch_line(input)) {
                 break;
             }
-            if (!handle_line(trim(line))) {
-                break;
+            service_pending_controls();
+            if (interactive_) {
+                render_screen();
             }
         }
         log_.info("record=" + std::to_string(record_number_) + " session_end");
-        state_stream_.flush();
-        std::cout << "Session ended. Learned state is stored in " << options_.state_path
-                  << ".\n";
+        flush_state();
+        const std::string ended = "Session ended. Learned state is stored in " +
+                                  options_.state_path + ".\n";
+        if (interactive_) {
+            append_output(ended);
+            render_screen();
+        } else {
+            std::cout << theme_.paint("Session ended.", ConsoleColor::cyan) << " Learned state is stored in "
+                      << options_.state_path << ".\n";
+        }
         return 0;
     }
 
 private:
     ConsoleOptions options_;
+    ConsoleTheme theme_;
     HierarchicalTokenizer tokenizer_;
     HierarchicalPredictionNetwork network_;
     RunLog log_;
     std::ofstream state_stream_;
+    std::ofstream output_dump_stream_;
     bool state_healthy_{false};
     std::size_t restored_event_count_{0U};
     std::size_t record_number_{0U};
+    mutable std::atomic_bool cancel_requested_{false};
+    bool interactive_{false};
+    TerminalSize terminal_size_{};
+    std::deque<std::string> output_history_{};
+    std::size_t output_scroll_offset_{0U};
+    std::string search_query_{};
+    std::string chat_name_{};
+    std::size_t command_count_{0U};
 
     static constexpr std::string_view state_header = "AGENTARI_CONSOLE_STATE_V1";
+
+    bool open_output_dump() {
+        if (!options_.dump_output) {
+            return true;
+        }
+        const std::filesystem::path output_path(options_.output_file);
+        std::error_code filesystem_error;
+        if (const std::filesystem::path parent = output_path.parent_path(); !parent.empty()) {
+            std::filesystem::create_directories(parent, filesystem_error);
+            if (filesystem_error) {
+                return false;
+            }
+        }
+        output_dump_stream_.open(output_path, std::ios::out | std::ios::app);
+        if (!output_dump_stream_.good()) {
+            return false;
+        }
+        output_dump_stream_ << "\n=== AgentAri session workspace=" << options_.workspace
+                            << " chat=" << chat_name_ << " ===\n";
+        output_dump_stream_.flush();
+        return output_dump_stream_.good();
+    }
+
+    bool open_workspace_file() const {
+        const std::filesystem::path workspace_directory =
+            options_.data_directory / "workspaces" / options_.workspace;
+        if (workspace_directory.empty()) {
+            return true;
+        }
+        std::error_code filesystem_error;
+        std::filesystem::create_directories(workspace_directory, filesystem_error);
+        if (filesystem_error) {
+            return false;
+        }
+        const std::filesystem::path workspace_path = workspace_directory / "workspace.state";
+        std::ofstream workspace_stream(workspace_path, std::ios::out | std::ios::app);
+        if (!workspace_stream.good()) {
+            return false;
+        }
+        const auto size = std::filesystem::file_size(workspace_path, filesystem_error);
+        if (filesystem_error) {
+            return false;
+        }
+        if (size == 0U) {
+            workspace_stream << "AGENTARI_WORKSPACE_STATE_V1\n"
+                             << "workspace=" << options_.workspace << '\n'
+                             << "isolation=" << (options_.isolation ? "true" : "false") << '\n';
+            workspace_stream.flush();
+        }
+        return workspace_stream.good();
+    }
+
+    void write_dump(const std::string_view text) {
+        if (!output_dump_stream_.is_open()) {
+            return;
+        }
+        output_dump_stream_ << strip_ansi(text);
+        if (text.empty() || text.back() != '\n') {
+            output_dump_stream_ << '\n';
+        }
+        output_dump_stream_.flush();
+    }
+
+    [[nodiscard]] std::size_t output_history_limit() const noexcept {
+        switch (options_.memory_compression_level) {
+        case 1U:
+            return 2048U;
+        case 2U:
+            return 1024U;
+        case 3U:
+            return 512U;
+        default:
+            return 4096U;
+        }
+    }
+
+    void append_output(const std::string_view text) {
+        if (text.empty()) {
+            return;
+        }
+        const std::string clean = strip_ansi(text);
+        write_dump(clean);
+        std::size_t begin = 0U;
+        while (begin < clean.size()) {
+            const std::size_t end = clean.find('\n', begin);
+            const std::size_t length = end == std::string::npos ? clean.size() - begin
+                                                                 : end - begin;
+            output_history_.emplace_back(clean.substr(begin, length));
+            if (!output_history_.empty() && !output_history_.back().empty() &&
+                output_history_.back().back() == '\r') {
+                output_history_.back().pop_back();
+            }
+            begin = end == std::string::npos ? clean.size() : end + 1U;
+        }
+        while (output_history_.size() > output_history_limit()) {
+            output_history_.pop_front();
+        }
+        output_scroll_offset_ = 0U;
+    }
+
+    [[nodiscard]] std::vector<std::size_t> matching_output_lines() const {
+        std::vector<std::size_t> matches;
+        matches.reserve(output_history_.size());
+        for (std::size_t index = 0U; index < output_history_.size(); ++index) {
+            if (contains_case_insensitive(output_history_[index], search_query_)) {
+                matches.push_back(index);
+            }
+        }
+        return matches;
+    }
+
+    [[nodiscard]] std::size_t output_rows() const noexcept {
+        constexpr std::size_t reserved_rows = 16U;
+        return terminal_size_.height > reserved_rows ? terminal_size_.height - reserved_rows : 1U;
+    }
+
+    void scroll_output(const bool older) {
+        const std::vector<std::size_t> matches = matching_output_lines();
+        const std::size_t rows = output_rows();
+        const std::size_t maximum_offset = matches.size() > rows ? matches.size() - rows : 0U;
+        const std::size_t step = std::max<std::size_t>(rows / 2U, 1U);
+        if (older) {
+            output_scroll_offset_ = std::min(maximum_offset, output_scroll_offset_ + step);
+        } else {
+            output_scroll_offset_ = output_scroll_offset_ > step
+                                         ? output_scroll_offset_ - step
+                                         : 0U;
+        }
+    }
+
+    void set_search(const std::string_view query) {
+        search_query_ = std::string(trim(query));
+        output_scroll_offset_ = 0U;
+    }
+
+    void print_status() const {
+        const auto state = network_.state();
+        const auto& cpu = agentari::system::cpu_capabilities();
+        const auto& gpu = agentari::system::gpu_capabilities();
+        const std::vector<std::size_t> matches = matching_output_lines();
+        std::cout << "  " << theme_.paint("[READY]", ConsoleColor::green)
+                  << " workspace=" << options_.workspace << " chat=" << chat_name_
+                  << " persistence=" << (options_.persistence ? "on" : "off")
+                  << " isolation=" << (options_.isolation ? "on" : "off") << '\n'
+                  << "  " << theme_.paint("network", ConsoleColor::cyan)
+                  << " step=" << state.step << " neurons=" << state.total_neuron_count
+                  << " vocabulary=" << tokenizer_.words().size()
+                  << " context=" << tokenizer_.context().snapshot().recent_words.size() << '\n'
+                  << "  " << theme_.paint("modes", ConsoleColor::cyan)
+                  << " reasoning=" << options_.reasoning_level
+                  << " verbose=" << (options_.verbose_thinking ? "on" : "off")
+                  << " learning=" << options_.learning_level
+                  << " compression=" << options_.memory_compression_level
+                  << " logging=" << options_.logging_level
+                  << " colors=" << theme_.scheme() << '\n'
+                  << "  " << theme_.paint("terminal", ConsoleColor::cyan)
+                  << " " << terminal_size_.width << 'x' << terminal_size_.height
+                  << " output=" << output_history_.size() << " matches=" << matches.size();
+        if (!search_query_.empty()) {
+            std::cout << " search=\"" << search_query_ << '"';
+        }
+        std::cout << " scroll=" << output_scroll_offset_ << '\n'
+                  << "  " << theme_.paint("hardware", ConsoleColor::cyan)
+                  << " logical/usable=" << cpu.topology.logical_processors << '/'
+                  << cpu.topology.usable_processors << " workers="
+                  << agentari::parallel::default_worker_count() << " simd="
+                  << preferred_simd_backend() << " gpu_candidate="
+                  << (gpu.vulkan_candidate ? "yes" : "no")
+                  << " gpu_budget=" << options_.max_gpu_usage_percent << "%\n"
+                  << "  " << theme_.paint("paths", ConsoleColor::cyan)
+                  << " program=" << options_.program_directory
+                  << " data=" << options_.data_directory << '\n';
+    }
+
+    void print_operational_diagnostics(
+        const std::string_view operation,
+        const std::chrono::steady_clock::time_point started,
+        const std::string_view detail) const {
+        const bool benchmark = options_.logging_level >= 2U ||
+                               options_.reasoning_level >= 2U ||
+                               options_.verbose_thinking;
+        if (!benchmark) {
+            return;
+        }
+        const auto elapsed = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - started)
+                                 .count();
+        std::cout << "  " << theme_.paint("reasoning benchmark:", ConsoleColor::cyan)
+                  << " operation=" << operation << " elapsed_ms=" << std::fixed
+                  << std::setprecision(3) << elapsed;
+        if (!detail.empty()) {
+            std::cout << ' ' << detail;
+        }
+        std::cout << '\n';
+        if (options_.logging_level >= 3U || options_.reasoning_level >= 3U ||
+            options_.verbose_thinking) {
+            const auto state = network_.state();
+            std::cout << "    diagnostics: record=" << record_number_
+                      << " network_step=" << state.step
+                      << " output_lines=" << output_history_.size()
+                      << " tokenizer_words=" << tokenizer_.words().size()
+                      << " tokenizer_parts=" << tokenizer_.parts().size()
+                      << " worker_count=" << agentari::parallel::default_worker_count()
+                      << "\n";
+        }
+    }
+
+    void render_screen() {
+        if (!interactive_) {
+            return;
+        }
+        terminal_size_ = detect_terminal_size();
+        const std::vector<std::size_t> matches = matching_output_lines();
+        const std::size_t rows = output_rows();
+        const std::size_t maximum_offset = matches.size() > rows ? matches.size() - rows : 0U;
+        output_scroll_offset_ = std::min(output_scroll_offset_, maximum_offset);
+        std::cout << "\033[2J\033[H";
+        print_banner();
+        print_status();
+        std::cout << theme_.paint("  output", ConsoleColor::magenta)
+                  << " (a/Up=older, z/Down=newer, Ctrl-F=search)\n";
+        const std::size_t start = matches.size() > rows
+                                      ? matches.size() - rows - output_scroll_offset_
+                                      : 0U;
+        const std::size_t end = std::min(matches.size(), start + rows);
+        if (matches.empty()) {
+            std::cout << "  <no output yet>\n";
+        } else {
+            for (std::size_t position = start; position < end; ++position) {
+                std::string line = output_history_[matches[position]];
+                const std::size_t maximum_width = terminal_size_.width > 4U
+                                                       ? terminal_size_.width - 4U
+                                                       : terminal_size_.width;
+                if (line.size() > maximum_width) {
+                    line.resize(maximum_width > 3U ? maximum_width - 3U : maximum_width);
+                    if (maximum_width > 3U) {
+                        line.append("...");
+                    }
+                }
+                std::cout << "  " << line << '\n';
+            }
+        }
+        std::cout << theme_.paint("  controls", ConsoleColor::cyan)
+                  << " a/Up older, z/Down newer | /help /save /search TEXT /quit | Ctrl-C=save\n"
+                  << theme_.paint("agentari> ", ConsoleColor::magenta) << std::flush;
+    }
+
+    bool handle_viewport_command(const std::string_view input) {
+        if (input == "a" || input == "\033[A") {
+            scroll_output(true);
+            return true;
+        }
+        if (input == "z" || input == "\033[B") {
+            scroll_output(false);
+            return true;
+        }
+        if (command_is(input, "/search")) {
+            set_search(command_argument(input, "/search"));
+            return true;
+        }
+        if (input == "/clear-search") {
+            set_search({});
+            return true;
+        }
+        const std::size_t search_key = input.find('\x06');
+        if (search_key != std::string_view::npos) {
+            set_search(input.substr(search_key + 1U));
+            return true;
+        }
+        return false;
+    }
+
+    bool dispatch_line(const std::string_view input) {
+        const bool direct_picker = interactive_ && command_is(input, "/predict") &&
+                                   picker_available();
+        if (direct_picker) {
+            return handle_line(input);
+        }
+        bool keep_running = true;
+        std::string output;
+        {
+            CoutCapture capture;
+            keep_running = handle_line(input);
+            output = capture.take();
+        }
+        if (!output.empty()) {
+            if (!interactive_) {
+                std::cout << output;
+            }
+            append_output(output);
+        }
+        ++command_count_;
+        return keep_running;
+    }
+
+    void print_banner() const {
+        static constexpr std::array<std::string_view, 3U> peg_rows{
+            " . o + * O # . o + * O # . o + * O # . o + * O # . o + *",
+            " o + * O # . o + * O # . o + * O # . o + * O # . o + * O",
+            " + * O # . o + * O # . o + * O # . o + * O # . o + * O #",
+        };
+        static constexpr std::array<ConsoleColor, 7U> peg_colors{
+            ConsoleColor::cyan,
+            ConsoleColor::magenta,
+            ConsoleColor::yellow,
+            ConsoleColor::green,
+            ConsoleColor::red,
+            ConsoleColor::blue,
+            ConsoleColor::white,
+        };
+
+        std::cout << theme_.paint("  +----------------------------------------------------------+",
+                                  ConsoleColor::cyan)
+                  << '\n';
+        for (std::size_t row = 0U; row < peg_rows.size(); ++row) {
+            std::cout << theme_.paint("  |", ConsoleColor::cyan) << ' ';
+            for (std::size_t column = 0U; column < peg_rows[row].size(); ++column) {
+                const char peg = peg_rows[row][column];
+                if (peg == ' ') {
+                    std::cout << ' ';
+                    continue;
+                }
+                const ConsoleColor color = peg_colors[(row * 2U + column) % peg_colors.size()];
+                std::cout << theme_.paint(std::string(1U, peg), color);
+            }
+            std::cout << ' ' << theme_.paint("|", ConsoleColor::cyan) << '\n';
+        }
+        std::cout << theme_.paint("  |", ConsoleColor::cyan) << "  "
+                  << theme_.paint("AGENTARI", ConsoleColor::magenta) << "  "
+                  << theme_.paint("LITE-BRITE SSH CONSOLE", ConsoleColor::white)
+                  << "                        " << theme_.paint("|", ConsoleColor::cyan) << '\n'
+                  << theme_.paint("  +----------------------------------------------------------+",
+                                  ConsoleColor::cyan)
+                  << '\n';
+    }
+
+    void print_noninteractive_intro() {
+        std::string intro;
+        {
+            CoutCapture capture;
+            print_banner();
+            print_status();
+            std::cout << "Type /help for commands. Plain text learns immediately.\n";
+            intro = capture.take();
+        }
+        std::cout << intro;
+        write_dump(intro);
+    }
+
+    void flush_state() {
+        if (!state_stream_.is_open()) {
+            return;
+        }
+        state_stream_.flush();
+        state_healthy_ = state_stream_.good();
+    }
+
+    void save_state_now() {
+        flush_state();
+        log_.info("record=" + std::to_string(record_number_) + " manual_save");
+        std::cout << "  " << theme_.paint("[SAVED]", ConsoleColor::green)
+                  << " state journal flushed";
+        if (!state_healthy_) {
+            std::cout << " " << theme_.paint("write failed", ConsoleColor::red);
+        }
+        std::cout << '\n';
+    }
+
+    void service_pending_controls() {
+        if (console_save_requested == 0) {
+            return;
+        }
+        console_save_requested = 0;
+        if (!interactive_) {
+            save_state_now();
+            return;
+        }
+        flush_state();
+        log_.info("record=" + std::to_string(record_number_) + " signal_save");
+        std::string message = "  [SAVED] state journal flushed";
+        if (!state_healthy_) {
+            message.append(" (write failed)");
+        }
+        message.push_back('\n');
+        append_output(message);
+    }
+
+    [[nodiscard]] bool consume_cancel_request() const noexcept {
+        return cancel_requested_.exchange(false, std::memory_order_acq_rel);
+    }
+
+    void announce_cancelled(const std::string_view task) const {
+        std::cout << "  " << theme_.paint("[CANCELLED]", ConsoleColor::yellow) << ' ' << task
+                  << " did not continue.\n";
+    }
 
     std::size_t restore_state() {
         std::ifstream input(options_.state_path);
@@ -571,11 +1664,21 @@ private:
     }
 
     void report_state_write_failure() const {
-        std::cout << "  warning: learned state could not be written to "
+        std::cout << "  " << theme_.paint("warning:", ConsoleColor::red)
+                  << " learned state could not be written to "
                   << options_.state_path << '\n';
     }
 
     bool handle_line(const std::string_view line) {
+        if (line.find('\x18') != std::string_view::npos) {
+            cancel_requested_.store(false, std::memory_order_release);
+            announce_cancelled("the pending input");
+            return true;
+        }
+        if (consume_cancel_request()) {
+            announce_cancelled("the pending task");
+            return true;
+        }
         if (line.empty()) {
             return true;
         }
@@ -592,6 +1695,10 @@ private:
         }
         if (line == "/context") {
             print_context();
+            return true;
+        }
+        if (line == "/save") {
+            save_state_now();
             return true;
         }
         if (command_is(line, "/learn")) {
@@ -613,7 +1720,8 @@ private:
             return feedback(command_argument(line, "/feedback"));
         }
         if (line.front() == '/') {
-            std::cout << "Unknown command. Type /help.\n";
+            std::cout << theme_.paint("Unknown command.", ConsoleColor::red)
+                      << " Type /help.\n";
             log_.error("record=" + std::to_string(record_number_) + " unknown_command");
             return true;
         }
@@ -625,18 +1733,36 @@ private:
             std::cout << "Usage: /learn TEXT\n";
             return true;
         }
+        if (consume_cancel_request()) {
+            announce_cancelled("learning");
+            return true;
+        }
+        if (options_.learning_level == 0U) {
+            std::cout << "  learning is disabled (learning_level=0); input was not stored.\n";
+            return true;
+        }
         try {
             const auto started = std::chrono::steady_clock::now();
+            TaskControlMonitor control(cancel_requested_);
+            (void)control.start();
             const HierarchicalTokenTrace trace = network_.train_step(tokenizer_, text);
+            control.stop();
+            const bool cancelled = consume_cancel_request();
             ++record_number_;
             if (!append_learn_event(text)) {
                 report_state_write_failure();
+            }
+            if (cancelled) {
+                std::cout << "  " << theme_.paint("[CANCELLED]", ConsoleColor::yellow)
+                          << " the atomic learning update completed and was saved.\n";
+                return true;
             }
             const auto elapsed = std::chrono::duration<double>(
                                       std::chrono::steady_clock::now() - started)
                                       .count();
             const auto state = network_.state();
-            std::cout << "learned record=" << record_number_ << " step=" << state.step
+            std::cout << theme_.paint("learned", ConsoleColor::green)
+                      << " record=" << record_number_ << " step=" << state.step
                       << " bytes=" << text.size() << " atomic=" << trace.atomic_tokens.size()
                       << " words=" << trace.words.size() << " parts=" << tokenizer_.parts().size()
                       << " vocabulary=" << tokenizer_.words().size() << " elapsed_s="
@@ -647,8 +1773,13 @@ private:
                       " words=" + std::to_string(trace.words.size()) +
                       " step=" + std::to_string(state.step));
             print_predictions(trace, false);
+            print_operational_diagnostics(
+                "learn", started,
+                "atomic=" + std::to_string(trace.atomic_tokens.size()) +
+                    " words=" + std::to_string(trace.words.size()));
         } catch (const std::exception& exception) {
-            std::cout << "learn failed: " << exception.what() << '\n';
+            std::cout << theme_.paint("learn failed:", ConsoleColor::red) << ' '
+                      << exception.what() << '\n';
             log_.error("record=" + std::to_string(record_number_) +
                        " learn_failed=" + exception.what());
         }
@@ -660,39 +1791,74 @@ private:
             std::cout << "Usage: /predict TEXT\n";
             return true;
         }
+        const auto started = std::chrono::steady_clock::now();
         const HierarchicalTokenTrace trace = tokenizer_.encode(text);
         std::cout << "read-only prediction trace: bytes=" << text.size()
                   << " atomic=" << trace.atomic_tokens.size()
                   << " words=" << trace.words.size() << '\n';
         print_predictions(trace, true);
+        print_operational_diagnostics(
+            "predict", started,
+            "atomic=" + std::to_string(trace.atomic_tokens.size()) +
+                " words=" + std::to_string(trace.words.size()));
         return true;
     }
 
-    bool generate(const std::string_view text) const {
+    bool generate(const std::string_view text) {
         if (text.empty()) {
             std::cout << "Usage: /generate TEXT\n";
             return true;
         }
+        if (consume_cancel_request()) {
+            announce_cancelled("character generation");
+            return true;
+        }
+        const auto started = std::chrono::steady_clock::now();
         const HierarchicalTokenTrace trace = tokenizer_.encode(text);
         const std::uint32_t current = trace.atomic_tokens.empty()
                                            ? sequence_begin_id
                                            : trace.atomic_tokens.back().id;
+        TaskControlMonitor control(cancel_requested_);
+        (void)control.start();
         const auto generated = network_.generate_characters(current, 64U);
-        std::cout << "generated continuation steps=" << generated.steps
+        control.stop();
+        if (consume_cancel_request()) {
+            announce_cancelled("character generation");
+            return true;
+        }
+        std::cout << theme_.paint("generated", ConsoleColor::green)
+                  << " continuation steps=" << generated.steps
                   << " stopped=" << (generated.stopped_on_sequence_end ? "yes" : "no")
                   << " text=\"" << generated.text << "\"\n";
+        print_operational_diagnostics("generate", started,
+                                     "steps=" + std::to_string(generated.steps));
         return true;
     }
 
-    bool generate_words(const std::string_view text) const {
+    bool generate_words(const std::string_view text) {
         if (text.empty()) {
             std::cout << "Usage: /generate-words TEXT\n";
             return true;
         }
+        if (consume_cancel_request()) {
+            announce_cancelled("word generation");
+            return true;
+        }
+        const auto started = std::chrono::steady_clock::now();
+        TaskControlMonitor control(cancel_requested_);
+        (void)control.start();
         const auto generated = network_.generate_words(tokenizer_, text, 16U, 1U);
-        std::cout << "generated word continuation steps=" << generated.steps
+        control.stop();
+        if (consume_cancel_request()) {
+            announce_cancelled("word generation");
+            return true;
+        }
+        std::cout << theme_.paint("generated", ConsoleColor::green)
+                  << " word continuation steps=" << generated.steps
                   << " stopped=" << (generated.stopped_on_sequence_end ? "yes" : "no")
                   << " text=\"" << generated.text << "\"\n";
+        print_operational_diagnostics("generate-words", started,
+                                     "steps=" + std::to_string(generated.steps));
         return true;
     }
 
@@ -741,6 +1907,10 @@ private:
     }
 
     bool feedback(const std::string_view arguments) {
+        if (consume_cancel_request()) {
+            announce_cancelled("feedback");
+            return true;
+        }
         std::istringstream input{std::string(arguments)};
         float quality = 0.0F;
         float confidence = 1.0F;
@@ -755,18 +1925,35 @@ private:
             std::cout << "Feedback requires finite QUALITY, CONF, and non-empty TEXT.\n";
             return true;
         }
+        if (options_.learning_level == 0U) {
+            std::cout << "  learning is disabled (learning_level=0); feedback was not applied.\n";
+            return true;
+        }
+        const auto started = std::chrono::steady_clock::now();
+        TaskControlMonitor control(cancel_requested_);
+        (void)control.start();
         const HierarchicalTokenTrace trace = tokenizer_.encode(trimmed_text);
         tokenizer_.apply_teacher_feedback(trace, quality);
         network_.apply_teacher_feedback(trace, quality, confidence);
+        control.stop();
+        const bool cancelled = consume_cancel_request();
         ++record_number_;
         if (!append_feedback_event(quality, confidence, trimmed_text)) {
             report_state_write_failure();
         }
-        std::cout << "feedback applied record=" << record_number_ << " quality="
+        std::cout << theme_.paint("feedback applied", ConsoleColor::green)
+                  << " record=" << record_number_ << " quality="
                   << std::fixed << std::setprecision(3) << quality << " confidence="
                   << confidence << " (existing associations only)\n";
+        if (cancelled) {
+            std::cout << "  " << theme_.paint("[CANCELLED]", ConsoleColor::yellow)
+                      << " request arrived after the feedback update; update was saved.\n";
+        }
         log_.info("record=" + std::to_string(record_number_) + " feedback quality=" +
                   std::to_string(quality) + " confidence=" + std::to_string(confidence));
+        print_operational_diagnostics("feedback", started,
+                                     "quality=" + std::to_string(quality) +
+                                         " confidence=" + std::to_string(confidence));
         return true;
     }
 
@@ -775,7 +1962,7 @@ private:
         const std::uint32_t current_character = trace.atomic_tokens.empty()
                                                     ? sequence_begin_id
                                                     : trace.atomic_tokens.back().id;
-        print_candidates("  next character:",
+        print_candidates(theme_, "  next character:",
                          network_.predict_next_character(current_character, 5U),
                          [](const PredictionCandidate& candidate) {
                              return character_label(candidate);
@@ -783,7 +1970,7 @@ private:
 
         const PartSpan* part = last_learned_part(trace);
         if (part != nullptr) {
-            print_candidates("  next part:", network_.predict_next_part(part->id, 5U),
+            print_candidates(theme_, "  next part:", network_.predict_next_part(part->id, 5U),
                              [this](const PredictionCandidate& candidate) {
                                  return part_label(candidate, tokenizer_);
                              });
@@ -796,7 +1983,7 @@ private:
             word == WordVocabulary::unknown_id ? sequence_begin_id : word,
             allow_picker ? 64U : 5U);
         if (allow_picker) {
-            print_word_candidates(word_candidates, tokenizer_);
+            print_word_candidates(theme_, word_candidates, tokenizer_);
             if (picker_available() && !word_candidates.empty()) {
                 const std::optional<std::size_t> selected = pick_word(word_candidates);
                 if (selected.has_value()) {
@@ -808,7 +1995,7 @@ private:
                 }
             }
         } else {
-            print_candidates("  next word:", word_candidates,
+            print_candidates(theme_, "  next word:", word_candidates,
                              [this](const PredictionCandidate& candidate) {
                                  return word_label(candidate, tokenizer_);
                              });
@@ -816,7 +2003,7 @@ private:
         if (word == WordVocabulary::unknown_id) {
             std::cout << "  left context: <no known current word>\n";
         } else {
-            print_candidates("  left context:", network_.predict_left_context(word, 5U),
+            print_candidates(theme_, "  left context:", network_.predict_left_context(word, 5U),
                              [this](const PredictionCandidate& candidate) {
                                  return word_label(candidate, tokenizer_);
                              });
@@ -842,12 +2029,18 @@ private:
         std::size_t selected = 0U;
         for (;;) {
             std::cout << "\033[2J\033[H"
-                      << "AgentAri word picker (" << candidates.size() << " candidates)\n"
-                      << "  Up/Down: move   Tab: next   Enter: select   Esc/Q: cancel\n\n";
+                      << theme_.paint("AgentAri word picker", ConsoleColor::magenta) << " ("
+                      << candidates.size() << " candidates)\n"
+                      << theme_.paint("  Up/Down: move   Tab: next   Enter: select   Esc/Q: cancel",
+                                      ConsoleColor::cyan)
+                      << "\n\n";
             for (std::size_t index = 0U; index < candidates.size(); ++index) {
                 const PredictionCandidate& candidate = candidates[index];
-                std::cout << (index == selected ? "  > " : "    ") << '[' << std::setw(2)
-                          << index << "] " << word_label(candidate, tokenizer_)
+                std::cout << (index == selected
+                                  ? theme_.paint("  > ", ConsoleColor::green)
+                                  : "    ")
+                          << '[' << std::setw(2) << index << "] "
+                          << theme_.paint(word_label(candidate, tokenizer_), ConsoleColor::yellow)
                           << "  count=" << candidate.count << " p=" << std::fixed
                           << std::setprecision(3) << candidate.probability << '\n';
             }
@@ -881,7 +2074,8 @@ private:
             total_observations += layer.observations;
             total_transitions += layer.transition_neurons;
         }
-        std::cout << "state: step=" << state.step << " neurons=" << state.total_neuron_count
+        std::cout << theme_.paint("state:", ConsoleColor::cyan) << " step=" << state.step
+                  << " neurons=" << state.total_neuron_count
                   << " tokenizer_neurons=" << state.tokenizer_neuron_count
                   << " layer_neurons=" << state.layer_neuron_count
                   << " objects=" << network_.instantiated_neuron_count()
@@ -955,7 +2149,8 @@ private:
 
     void print_context() const {
         const ContextSnapshot context = tokenizer_.context().snapshot();
-        std::cout << "context: observed_words=" << context.observed_words
+        std::cout << theme_.paint("context:", ConsoleColor::cyan)
+                  << " observed_words=" << context.observed_words
                   << " retained_words=" << context.recent_words.size() << "\n";
         const std::size_t begin = context.recent_words.size() > 16U
                                       ? context.recent_words.size() - 16U
@@ -973,6 +2168,57 @@ private:
 
 int main(int argc, char* argv[]) {
     ConsoleOptions options;
+    options.program_directory = infer_program_directory(argc > 0 ? argv[0] : nullptr);
+    options.data_directory = options.program_directory / "data";
+    options.config_path = options.program_directory / "agentari.conf";
+
+    // Locate the configuration file and any early program-directory override
+    // before loading settings. The second pass below gives CLI values the
+    // expected final precedence over the file.
+    for (int index = 1; index < argc; ++index) {
+        const std::string_view argument(argv[index]);
+        if (argument == "--config" || argument == "--program-directory") {
+            if (index + 1 >= argc) {
+                std::cerr << "Missing value for " << argument << '\n';
+                return 2;
+            }
+            const std::string_view value(argv[++index]);
+            if (value.empty()) {
+                std::cerr << argument << " requires a path\n";
+                return 2;
+            }
+            if (argument == "--config") {
+                options.config_path = resolve_path(value, std::filesystem::current_path());
+                options.config_path_explicit = true;
+            } else {
+                options.program_directory = resolve_path(value, std::filesystem::current_path());
+                options.program_directory_explicit = true;
+            }
+        }
+    }
+    if (!options.config_path_explicit) {
+        options.config_path = options.program_directory / "agentari.conf";
+    }
+    std::string config_error;
+    if (!load_config_file(options, config_error)) {
+        std::cerr << "Could not load AgentAri config: " << config_error << '\n';
+        return 2;
+    }
+
+    auto require_value = [&](const int& index, const std::string_view argument,
+                             std::string_view& value) -> bool {
+        if (index + 1 >= argc) {
+            std::cerr << "Missing value for " << argument << '\n';
+            return false;
+        }
+        value = std::string_view(argv[index + 1]);
+        if (value.empty()) {
+            std::cerr << argument << " requires a non-empty value\n";
+            return false;
+        }
+        return true;
+    };
+
     for (int index = 1; index < argc; ++index) {
         const std::string_view argument(argv[index]);
         if (argument == "--help") {
@@ -983,57 +2229,155 @@ int main(int argc, char* argv[]) {
             options.prompt = false;
             continue;
         }
+        if (argument == "--no-gui") {
+            options.prompt = false;
+            continue;
+        }
+        if (argument == "--no-color") {
+            options.color = false;
+            continue;
+        }
+        if (argument == "--color") {
+            options.color = true;
+            continue;
+        }
         if (argument == "--resume-state") {
             options.resume_state = true;
+            options.persistence = true;
             continue;
         }
-        if (argument == "--neurons" || argument == "--total-neurons" ||
-            argument == "--tokenizer-neurons" ||
-            argument == "--tokenizer-neuron-count" ||
-            argument == "--workers" || argument == "--max-cpu-usage" ||
-            argument == "--log" || argument == "--state") {
-            if (index + 1 >= argc) {
-                std::cerr << "Missing value for " << argument << '\n';
-                return 2;
-            }
-            const std::string_view value(argv[++index]);
-            if (argument == "--log" || argument == "--state") {
-                if (value.empty()) {
-                    std::cerr << argument << " requires a path\n";
-                    return 2;
-                }
-                if (argument == "--log") {
-                    options.log_path = std::string(value);
-                } else {
-                    options.state_path = std::string(value);
-                }
+        if (argument == "--persistence") {
+            options.persistence = true;
+            continue;
+        }
+        if (argument == "--no-persistence") {
+            options.persistence = false;
+            options.resume_state = false;
+            continue;
+        }
+        if (argument == "--isolation") {
+            options.isolation = true;
+            continue;
+        }
+        if (argument == "--no-isolation") {
+            options.isolation = false;
+            continue;
+        }
+        if (argument == "--verbose-thinking") {
+            options.verbose_thinking = true;
+            continue;
+        }
+        if (argument == "--no-verbose-thinking") {
+            options.verbose_thinking = false;
+            continue;
+        }
+        if (argument == "--dump-output") {
+            options.dump_output = true;
+            continue;
+        }
+        if (argument == "--no-dump-output") {
+            options.dump_output = false;
+            continue;
+        }
+        const bool takes_value =
+            argument == "--config" || argument == "--program-directory" ||
+            argument == "--data-directory" || argument == "--workspace" ||
+            argument == "--chat" || argument == "--chat-name" ||
+            argument == "--output-file" || argument == "--neurons" ||
+            argument == "--total-neurons" || argument == "--tokenizer-neurons" ||
+            argument == "--tokenizer-neuron-count" || argument == "--workers" ||
+            argument == "--max-cpu-usage" || argument == "--max-gpu-usage" ||
+            argument == "--log" ||
+            argument == "--state" || argument == "--reasoning-level" ||
+            argument == "--learning-level" ||
+            argument == "--memory-compression-level" ||
+            argument == "--logging-level" || argument == "--color-scheme";
+        if (!takes_value) {
+            if (argument == "--config" || argument == "--program-directory") {
+                // These were consumed by the preliminary pass. This branch is
+                // unreachable because both arguments take values, but keeping
+                // it explicit makes future additions less error-prone.
                 continue;
             }
-            std::size_t parsed = 0U;
-            if (!parse_size(value, parsed) ||
-                ((argument == "--neurons" || argument == "--total-neurons" ||
-                  argument == "--tokenizer-neurons" ||
-                  argument == "--tokenizer-neuron-count") &&
-                 parsed == 0U) ||
-                (argument == "--max-cpu-usage" && (parsed == 0U || parsed > 100U))) {
-                std::cerr << "Invalid value for " << argument << ": " << value << '\n';
-                return 2;
-            }
-            if (argument == "--neurons" || argument == "--total-neurons") {
-                options.neurons = parsed;
-            } else if (argument == "--tokenizer-neurons" ||
-                       argument == "--tokenizer-neuron-count") {
-                options.tokenizer_neurons = parsed;
-            } else if (argument == "--max-cpu-usage") {
-                options.max_cpu_usage_percent = parsed;
-            } else {
-                options.workers = parsed;
-            }
+            std::cerr << "Unknown option: " << argument << '\n';
+            print_usage(argv[0]);
+            return 2;
+        }
+
+        std::string_view value;
+        if (!require_value(index, argument, value)) {
+            return 2;
+        }
+        ++index;
+
+        std::string config_key;
+        if (argument == "--config") {
+            options.config_path = resolve_path(value, std::filesystem::current_path());
+            options.config_path_explicit = true;
             continue;
         }
-        print_usage(argv[0]);
-        return 2;
+        if (argument == "--program-directory") {
+            options.program_directory = resolve_path(value, std::filesystem::current_path());
+            options.program_directory_explicit = true;
+            continue;
+        }
+        if (argument == "--data-directory") {
+            options.data_directory = resolve_path(value, std::filesystem::current_path());
+            options.data_directory_explicit = true;
+            continue;
+        }
+        if (argument == "--workspace") {
+            options.workspace = std::string(value);
+            options.workspace_explicit = true;
+            continue;
+        }
+        if (argument == "--chat" || argument == "--chat-name") {
+            options.chat_name = std::string(value);
+            options.chat_name_explicit = true;
+            continue;
+        }
+
+        if (argument == "--neurons" || argument == "--total-neurons") {
+            config_key = "total_neurons";
+        } else if (argument == "--tokenizer-neurons" ||
+                   argument == "--tokenizer-neuron-count") {
+            config_key = "tokenizer_neurons";
+        } else if (argument == "--max-cpu-usage") {
+            config_key = "max_cpu_usage";
+        } else if (argument == "--max-gpu-usage") {
+            config_key = "max_gpu_usage";
+        } else if (argument == "--log") {
+            config_key = "log_path";
+        } else if (argument == "--state") {
+            config_key = "state_path";
+        } else if (argument == "--output-file") {
+            config_key = "output_file";
+        } else if (argument == "--reasoning-level") {
+            config_key = "reasoning_level";
+        } else if (argument == "--learning-level") {
+            config_key = "learning_level";
+        } else if (argument == "--memory-compression-level") {
+            config_key = "memory_compression_level";
+        } else if (argument == "--logging-level") {
+            config_key = "logging_level";
+        } else if (argument == "--color-scheme") {
+            config_key = "color_scheme";
+        } else if (argument == "--workers") {
+            config_key = "workers";
+        } else {
+            std::cerr << "Unknown option: " << argument << '\n';
+            return 2;
+        }
+
+        std::string option_error;
+        if (!apply_config_setting(options, config_key, value,
+                                  std::filesystem::current_path(), option_error)) {
+            std::cerr << "Invalid value for " << argument << ": " << option_error << '\n';
+            return 2;
+        }
     }
+
+    finalize_options(options);
 
     if (!options.resume_state) {
         std::string state_error;
@@ -1044,6 +2388,8 @@ int main(int argc, char* argv[]) {
     }
     agentari::parallel::set_max_cpu_usage_percent(options.max_cpu_usage_percent);
     agentari::parallel::set_default_worker_count(options.workers);
+    console_save_requested = 0;
+    ConsoleSignalGuard signal_guard;
     try {
         return ConsoleSession(options).run();
     } catch (const std::exception& exception) {

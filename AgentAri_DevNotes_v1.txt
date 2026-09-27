@@ -394,6 +394,17 @@ Tab advances, Enter selects, and Esc or `q` cancels. `/generate` performs a
 bounded deterministic character continuation. Piped and `--no-prompt` runs
 print the list without raw-terminal input, so automation cannot hang.
 
+The interactive TTY now uses a compact ASCII Lite-Brite-inspired frame with
+bright ANSI cyan, magenta, yellow, green, red, blue, and white accents. It
+automatically suppresses color when stdout is not a terminal; `--no-color`
+forces the same plain mode for logs and scripted inspection. Ctrl-X is watched
+cooperatively while learning, feedback, and generation tasks are running. It
+does not corrupt a completed atomic update: if cancellation arrives during a
+learn or feedback operation, that update is committed to the readable journal
+and the console reports the boundary. Ctrl-C is handled as a save request and
+flushes the state journal without terminating the session. `/save` is the
+explicit equivalent.
+
 Phase 1 tokenizer-neuron path
 -----------------------------
 
@@ -457,3 +468,50 @@ the newest executable `agentari-console`, forwarding all command-line options.
 The Bash environment also exports lowercase `$agentari` with the launcher's
 path for scripts. It launches the AgentAri line console; it does not start the
 separate Hermes model/service.
+
+Console workspace/configuration refresh (2026-09-27)
+------------------------------------------------------
+
+The console now loads `agentari.conf` from the active program directory and
+applies command-line switches after the file, so command-line values win. The
+active program directory can be selected with `--program-directory`; data is
+selected independently with `--data-directory`. The default executable
+location heuristic treats a `build-*` directory as a build output and uses its
+parent as the program directory.
+
+Runtime state is scoped as:
+
+  Data_Directory/workspaces/<workspace>/workspace.state
+  Data_Directory/workspaces/<workspace>/chats/<chat>/state.journal
+  Data_Directory/workspaces/<workspace>/chats/<chat>/run.log
+
+The optional output dump is written to the same chat directory unless
+`--output-file` supplies another path. RunLog still removes only the exact
+configured transient log at startup. A default run creates a timestamped chat
+and removes only that journal on its next startup. `--persistence` (or the
+legacy `--resume-state`) uses the named chat and replays its lossless journal;
+`--workspace`, `--chat`, and `--isolation` make the scope explicit. Isolation
+currently guarantees that no other chat journal is loaded; cross-chat retrieval
+is deliberately not implemented yet.
+
+The interactive screen redraws a bright ANSI Lite-Brite-style header, status
+bar, runtime modes, and a bounded output viewport. Terminal dimensions are
+queried on each redraw. `a`/Up and `z`/Down followed by Enter scroll the
+viewport, `/search TEXT` filters it, and `/clear-search` resets the filter. Ctrl-X remains
+cooperative cancellation for active work and Ctrl-C requests a normal state
+flush. `--color-scheme 1..8` selects one of eight bright palettes.
+
+The new reasoning, learning, memory-compression, logging, verbose-diagnostic,
+and output-dump switches are intentionally safe at this stage. Learning level
+0 disables learning and feedback. Memory compression bounds only the displayed
+output history; it never replaces the lossless state journal or learned
+transition tables. Logging level 2 adds elapsed-time benchmarks and level 3
+adds operational state/worker diagnostics. No hidden chain-of-thought is
+stored or displayed.
+
+Verification for this refresh: the Code::Blocks CMake build succeeds; the
+existing six-test suite remains green; a fresh scripted console run prints its
+captured command output; a persistent run reloads its network step and
+vocabulary; a non-persistent rerun starts at step zero; workspace/chat files
+and optional output dumps are created in the requested data directory; and
+learning level zero leaves the state journal without a learned record.

@@ -81,6 +81,15 @@ Start the console with:
 ./build-agentari/agentari-console --workers 0
 ```
 
+Interactive TTY sessions use a bright ASCII Lite-Brite-style header and ANSI
+colors; color is disabled automatically when output is piped. Use `--no-color`
+to force plain output. The screen is redrawn with status and modes at the top
+and a bounded output history below it. In a terminal, `a`/Up and `z`/Down
+followed by Enter scroll older/newer output, `/search TEXT` filters the viewport, and
+`/clear-search` restores the full history. `Ctrl-X` requests cooperative
+cancellation of the current console task, while `Ctrl-C` flushes the readable
+state journal without exiting. `/save` performs the same flush explicitly.
+
 Then enter:
 
 ```text
@@ -91,6 +100,7 @@ Then enter:
 /inspect semantic parts and atomic tokens
 /state
 /context
+/save
 /quit
 ```
 
@@ -100,15 +110,44 @@ follows the learned character transitions for a bounded deterministic
 continuation. `/generate-words` uses the newest known words first and backs off
 through the configured context history.
 
-Learned records can persist between runs in a state journal:
+`agentari.conf` is the checked-in configuration file. Command-line values
+override it. The main runtime switches are:
+
+```bash
+./build-agentari/agentari-console \
+  --workspace tokenizer --chat experiment-1 --persistence --isolation \
+  --data-directory /path/to/AgentAri/data \
+  --reasoning-level 2 --logging-level 2 --learning-level 1 \
+  --memory-compression-level 1 --color-scheme 3 --dump-output
+```
+
+Chat journals, transient run logs, optional output dumps, and one workspace
+metadata file are stored below `Data_Directory/workspaces/<workspace>/`. Each
+chat gets its own `chats/<chat>/state.journal`; `--persistence` resumes the
+named chat, while the default creates a timestamped chat and clears its exact
+journal on the next startup. `--program-directory`, `--config`,
+`--data-directory`, `--workspace`, `--chat`, `--output-file`, and the switches
+shown in `agentari-console --help` are available for separate installations or
+projects. The state journal and output dump retain plain data; memory
+compression only bounds the interactive viewport history and does not replace
+learned associations.
+
+Learned records can also persist between runs in an explicitly selected state
+journal:
 
 ```bash
 ./build-agentari/agentari-console \
   --resume-state --state /absolute/path/agentari-state.txt
 ```
 
-Without `--resume-state`, the exact state path is cleared on startup so an
-experiment begins fresh.
+Without `--resume-state` (or `--persistence`), the exact state path is cleared
+on startup so an experiment begins fresh. `--resume-state` remains a
+compatibility alias for `--persistence` when a custom `--state` path is used.
+
+Logging levels are intentionally operational: level 1 keeps the normal output,
+level 2 adds elapsed-time reasoning benchmarks, and level 3 adds state and
+worker diagnostics. `--verbose-thinking` enables the level-3 operational
+diagnostics; it does not expose hidden chain-of-thought.
 
 The network can load a mix of the available compile-time neuron presets at
 runtime. Each entry stores a neuron type and percentage fill:
