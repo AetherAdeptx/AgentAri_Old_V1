@@ -76,6 +76,7 @@ target_compile_options(agentari-kernels-vulkan PRIVATE
 
 add_library(agentari-nn STATIC
     src/AtomicTokenizer.cpp
+    src/ByteLanguageModel.cpp
     src/ContextTokenizer.cpp
     src/HierarchicalPrediction.cpp
     src/HierarchicalTokenizer.cpp
@@ -156,6 +157,20 @@ target_compile_options(agentari-transformer-training-tests PRIVATE
 )
 add_test(NAME agentari-transformer-training-tests
          COMMAND agentari-transformer-training-tests)
+
+add_executable(agentari-byte-language-model-tests
+    tests/ByteLanguageModelTests.cpp
+)
+target_link_libraries(agentari-byte-language-model-tests PRIVATE agentari-nn)
+target_compile_options(agentari-byte-language-model-tests PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wconversion
+    -Wshadow
+)
+add_test(NAME agentari-byte-language-model-tests
+         COMMAND agentari-byte-language-model-tests)
 
 add_executable(agentari-tokenizer-tests
     tests/TokenizerTests.cpp

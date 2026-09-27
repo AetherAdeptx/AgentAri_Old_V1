@@ -1,0 +1,74 @@
+#pragma once
+
+#include "agentari/TransformerTraining.hpp"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace agentari::nn {
+
+// A byte-level model is intentionally the first end-to-end chat path. It
+// preserves every input byte, avoids a second untested vocabulary mapping, and
+// leaves the hierarchical semantic tokenizer available as a parallel system.
+struct ByteTrainingConfig {
+    std::vector<std::filesystem::path> source_files;
+    std::size_t maximum_bytes_per_file{65536U};
+    std::size_t maximum_windows_per_file{64U};
+    std::size_t maximum_updates{100U};
+    std::size_t epochs{1U};
+    std::size_t checkpoint_every_updates{10U};
+    std::string checkpoint_path{};
+};
+
+struct ByteTrainingReport {
+    std::size_t optimizer_updates{0U};
+    std::size_t example_count{0U};
+    std::size_t token_count{0U};
+    std::size_t source_bytes{0U};
+    float mean_loss{0.0F};
+    float last_learning_rate{0.0F};
+    bool stopped{false};
+};
+
+class ByteLanguageModel {
+public:
+    ByteLanguageModel();
+    ByteLanguageModel(TransformerConfig model_config, TrainerConfig trainer_config);
+
+    [[nodiscard]] static TransformerConfig default_model_config();
+    [[nodiscard]] static TrainerConfig default_trainer_config();
+
+    [[nodiscard]] ByteTrainingReport train(const ByteTrainingConfig& config,
+                                           std::atomic_bool& stop_requested);
+    void save_checkpoint(const std::string& path) const;
+    void load_checkpoint(const std::string& path);
+
+    // Returns only the generated continuation. This is a byte-level causal
+    // continuation, not instruction tuning yet; the console labels it clearly.
+    [[nodiscard]] std::string chat(std::string_view prompt,
+                                   std::size_t maximum_new_tokens = 96U,
+                                   float temperature = 0.8F,
+                                   std::size_t top_k = 40U,
+                                   std::uint64_t seed = 0xC0FFEEULL) const;
+
+    [[nodiscard]] std::size_t optimizer_update_count() const noexcept;
+    [[nodiscard]] std::size_t parameter_count() const noexcept;
+    [[nodiscard]] const TransformerConfig& model_config() const noexcept;
+    [[nodiscard]] const TrainerConfig& trainer_config() const noexcept;
+
+private:
+    TransformerModel model_;
+    TransformerTrainer trainer_;
+
+    [[nodiscard]] static std::vector<std::size_t> read_bytes(
+        const std::filesystem::path& path,
+        std::size_t maximum_bytes,
+        std::size_t& bytes_read);
+};
+
+}  // namespace agentari::nn

@@ -1,4 +1,5 @@
 #include "agentari/Hardware.hpp"
+#include "agentari/ByteLanguageModel.hpp"
 #include "agentari/HierarchicalPrediction.hpp"
 #include "agentari/Parallel.hpp"
 #include "agentari/RunLog.hpp"
@@ -67,6 +68,8 @@ struct ConsoleOptions {
     std::filesystem::path program_directory{};
     std::filesystem::path data_directory{};
     std::filesystem::path config_path{};
+    std::filesystem::path transformer_data_directory{};
+    std::filesystem::path transformer_checkpoint_path{};
     std::string workspace{"default"};
     std::string chat_name{};
     std::size_t reasoning_level{1U};
@@ -74,6 +77,9 @@ struct ConsoleOptions {
     std::size_t memory_compression_level{0U};
     std::size_t logging_level{1U};
     std::size_t color_scheme{1U};
+    std::size_t transformer_bytes_per_file{65536U};
+    std::size_t transformer_windows_per_file{64U};
+    std::size_t transformer_updates{100U};
     bool resume_state{false};
     bool prompt{true};
     bool color{true};
@@ -87,6 +93,8 @@ struct ConsoleOptions {
     bool program_directory_explicit{false};
     bool data_directory_explicit{false};
     bool config_path_explicit{false};
+    bool transformer_data_directory_explicit{false};
+    bool transformer_checkpoint_explicit{false};
     bool workspace_explicit{false};
     bool chat_name_explicit{false};
 };
@@ -233,6 +241,11 @@ void print_usage(const char* program) {
               << "  --config PATH                  Configuration file (default: agentari.conf)\n"
               << "  --program-directory PATH       Active program directory\n"
               << "  --data-directory PATH          Workspace/state root\n"
+              << "  --transformer-data-directory PATH  Byte-model source directory\n"
+              << "  --transformer-checkpoint PATH      Byte-model checkpoint\n"
+              << "  --transformer-updates N             Default bounded updates\n"
+              << "  --transformer-bytes-per-file N     Source bytes per file\n"
+              << "  --transformer-windows-per-file N   Windows sampled per file\n"
               << "  --workspace NAME               Workspace name\n"
               << "  --chat NAME                    Chat name (fresh timestamp if omitted)\n"
               << "  --persistence | --no-persistence\n"
@@ -264,6 +277,10 @@ void print_usage(const char* program) {
               << "  /generate-words TEXT          Generate a context-conditioned word continuation\n"
               << "  /inspect TEXT                 Show lossless token and learned-part decomposition\n"
               << "  /feedback QUALITY CONF TEXT   Apply bounded teacher feedback to existing state\n"
+              << "  /train [UPDATES] [BYTES]      Train the small byte Transformer; Ctrl-X checkpoints/stops\n"
+              << "  /train-resume [UPDATES] [BYTES] Load its checkpoint, then continue training\n"
+              << "  /train-status                 Show byte-model/checkpoint status\n"
+              << "  /chat TEXT                    Chat using the trained byte-model continuation\n"
               << "  /state                        Show network, tokenizer, and layer state\n"
               << "  /context                      Show the current recent-word context\n"
               << "  /save                         Flush the readable state journal\n"
@@ -389,6 +406,16 @@ bool apply_config_setting(ConsoleOptions& options,
         options.output_file_explicit = true;
         return true;
     }
+    if (key == "transformer_data_directory" || key == "training_data_directory") {
+        options.transformer_data_directory = resolve_path(value, config_directory);
+        options.transformer_data_directory_explicit = true;
+        return true;
+    }
+    if (key == "transformer_checkpoint" || key == "transformer_checkpoint_path") {
+        options.transformer_checkpoint_path = resolve_path(value, config_directory);
+        options.transformer_checkpoint_explicit = true;
+        return true;
+    }
 
     std::size_t parsed = 0U;
     if (key == "total_neurons" || key == "neurons") {
@@ -411,7 +438,8 @@ bool apply_config_setting(ConsoleOptions& options,
         key == "max_gpu_usage" || key == "max_gpu_usage_percent" ||
         key == "reasoning_level" || key == "learning_level" ||
         key == "memory_compression_level" || key == "logging_level" ||
-        key == "color_scheme") {
+        key == "color_scheme" || key == "transformer_bytes_per_file" ||
+        key == "transformer_windows_per_file" || key == "transformer_updates") {
         if (!parse_size(value, parsed)) {
             error = std::string(key) + " must be a non-negative integer";
             return false;
@@ -446,6 +474,12 @@ bool apply_config_setting(ConsoleOptions& options,
             error = "color_scheme must be between 1 and 8";
             return false;
         }
+        if ((key == "transformer_bytes_per_file" ||
+             key == "transformer_windows_per_file" ||
+             key == "transformer_updates") && parsed == 0U) {
+            error = std::string(key) + " must be positive";
+            return false;
+        }
         if (key == "workers") {
             options.workers = parsed;
         } else if (key == "max_cpu_usage" || key == "max_cpu_usage_percent") {
@@ -460,6 +494,12 @@ bool apply_config_setting(ConsoleOptions& options,
             options.memory_compression_level = parsed;
         } else if (key == "logging_level") {
             options.logging_level = parsed;
+        } else if (key == "transformer_bytes_per_file") {
+            options.transformer_bytes_per_file = parsed;
+        } else if (key == "transformer_windows_per_file") {
+            options.transformer_windows_per_file = parsed;
+        } else if (key == "transformer_updates") {
+            options.transformer_updates = parsed;
         } else {
             options.color_scheme = parsed;
         }
@@ -564,6 +604,20 @@ void finalize_options(ConsoleOptions& options) {
                                               options.program_directory);
     }
 
+    if (!options.transformer_data_directory_explicit) {
+        const std::filesystem::path stored_book_sources =
+            "/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/book-mix-20260914/sources";
+        std::error_code source_error;
+        if (std::filesystem::is_directory(stored_book_sources, source_error)) {
+            options.transformer_data_directory = stored_book_sources;
+        } else {
+            options.transformer_data_directory = options.data_directory / "training";
+        }
+    } else {
+        options.transformer_data_directory = resolve_path(
+            options.transformer_data_directory.string(), options.program_directory);
+    }
+
     options.workspace = sanitize_component(std::move(options.workspace), "default");
     if (options.chat_name.empty()) {
         options.chat_name = options.persistence ? "default" : new_chat_name();
@@ -585,6 +639,14 @@ void finalize_options(ConsoleOptions& options) {
         options.output_file = (chat_directory / "console-output.log").string();
     } else if (options.output_file_explicit) {
         options.output_file = resolve_path(options.output_file, options.program_directory).string();
+    }
+    if (!options.transformer_checkpoint_explicit) {
+        options.transformer_checkpoint_path =
+            options.data_directory / "workspaces" / options.workspace / "models" /
+            "byte-transformer.checkpoint";
+    } else {
+        options.transformer_checkpoint_path = resolve_path(
+            options.transformer_checkpoint_path.string(), options.program_directory);
     }
 
     // Persistence is an explicit opt-in. A named persistent workspace resumes
@@ -1081,6 +1143,7 @@ public:
                  options_.color_scheme),
           tokenizer_(make_tokenizer()),
           network_(make_network(options_.neurons, options_.tokenizer_neurons)),
+          byte_model_(),
           log_(options_.log_path),
           interactive_(options_.prompt && stdout_is_terminal() && stdin_is_terminal()) {}
 
@@ -1163,6 +1226,7 @@ private:
     ConsoleTheme theme_;
     HierarchicalTokenizer tokenizer_;
     HierarchicalPredictionNetwork network_;
+    agentari::nn::ByteLanguageModel byte_model_;
     RunLog log_;
     std::ofstream state_stream_;
     std::ofstream output_dump_stream_;
@@ -1177,6 +1241,7 @@ private:
     std::string search_query_{};
     std::string chat_name_{};
     std::size_t command_count_{0U};
+    bool byte_checkpoint_loaded_{false};
 
     static constexpr std::string_view state_header = "AGENTARI_CONSOLE_STATE_V1";
 
@@ -1274,6 +1339,11 @@ private:
             }
             if (value == '\x04' && line.empty()) {
                 return InputReadResult::end_of_input;
+            }
+            if (value == '\x18') {
+                cancel_requested_.store(true, std::memory_order_release);
+                terminal.restore();
+                return InputReadResult::redraw;
             }
             if (value == '\x15') {
                 line.clear();
@@ -1462,7 +1532,12 @@ private:
                   << " gpu_budget=" << options_.max_gpu_usage_percent << "%\n"
                   << "  " << theme_.paint("paths", ConsoleColor::cyan)
                   << " program=" << options_.program_directory
-                  << " data=" << options_.data_directory << '\n';
+                  << " data=" << options_.data_directory << '\n'
+                  << "  " << theme_.paint("byte-model", ConsoleColor::cyan)
+                  << " updates=" << byte_model_.optimizer_update_count()
+                  << " loaded=" << (byte_checkpoint_loaded_ ? "yes" : "no")
+                  << " sources=" << options_.transformer_data_directory
+                  << " checkpoint=" << options_.transformer_checkpoint_path << '\n';
     }
 
     void print_operational_diagnostics(
@@ -1843,6 +1918,19 @@ private:
         if (command_is(line, "/feedback")) {
             return feedback(command_argument(line, "/feedback"));
         }
+        if (command_is(line, "/train")) {
+            return train_byte_model(false, command_argument(line, "/train"));
+        }
+        if (command_is(line, "/train-resume")) {
+            return train_byte_model(true, command_argument(line, "/train-resume"));
+        }
+        if (line == "/train-status") {
+            print_byte_model_status();
+            return true;
+        }
+        if (command_is(line, "/chat")) {
+            return chat_with_byte_model(command_argument(line, "/chat"));
+        }
         if (line.front() == '/') {
             std::cout << theme_.paint("Unknown command.", ConsoleColor::red)
                       << " Type /help.\n";
@@ -2078,6 +2166,185 @@ private:
         print_operational_diagnostics("feedback", started,
                                      "quality=" + std::to_string(quality) +
                                          " confidence=" + std::to_string(confidence));
+        return true;
+    }
+
+    std::vector<std::filesystem::path> byte_training_sources() const {
+        std::vector<std::filesystem::path> sources;
+        const std::filesystem::path source_path = options_.transformer_data_directory;
+        std::error_code filesystem_error;
+        if (std::filesystem::is_regular_file(source_path, filesystem_error)) {
+            sources.push_back(source_path);
+        } else if (std::filesystem::is_directory(source_path, filesystem_error)) {
+            for (const auto& entry : std::filesystem::directory_iterator(
+                     source_path, filesystem_error)) {
+                if (filesystem_error) {
+                    break;
+                }
+                if (!entry.is_regular_file()) {
+                    continue;
+                }
+                const std::string extension = entry.path().extension().string();
+                if (extension == ".txt" || extension == ".text" || extension == ".md") {
+                    sources.push_back(entry.path());
+                }
+            }
+        }
+        std::sort(sources.begin(), sources.end());
+        return sources;
+    }
+
+    void print_byte_model_status() const {
+        const auto& model_config = byte_model_.model_config();
+        const auto& trainer_config = byte_model_.trainer_config();
+        std::cout << theme_.paint("byte model:", ConsoleColor::cyan)
+                  << " updates=" << byte_model_.optimizer_update_count()
+                  << " parameters=" << byte_model_.parameter_count()
+                  << " model_dim=" << model_config.model_dimension
+                  << " layers=" << model_config.layer_count
+                  << " context=" << model_config.maximum_sequence_length
+                  << " vocab=" << model_config.vocabulary_size
+                  << " batch=" << trainer_config.batch_size
+                  << " checkpoint=" << options_.transformer_checkpoint_path << '\n'
+                  << "  sources=" << options_.transformer_data_directory
+                  << " bytes_per_file=" << options_.transformer_bytes_per_file
+                  << " windows_per_file=" << options_.transformer_windows_per_file
+                  << " default_updates=" << options_.transformer_updates << '\n';
+    }
+
+    bool train_byte_model(const bool resume, const std::string_view arguments) {
+        if (options_.learning_level == 0U) {
+            std::cout << "  learning is disabled (learning_level=0); byte training was not started.\n";
+            return true;
+        }
+        std::istringstream input{std::string(arguments)};
+        std::size_t maximum_updates = options_.transformer_updates;
+        std::size_t maximum_bytes = options_.transformer_bytes_per_file;
+        if (input >> maximum_updates && maximum_updates == 0U) {
+            std::cout << "Usage: /train [UPDATES] [BYTES_PER_FILE]\n";
+            return true;
+        }
+        if (input >> maximum_bytes && maximum_bytes < 2U) {
+            std::cout << "BYTES_PER_FILE must be at least 2.\n";
+            return true;
+        }
+        std::string extra;
+        if (input >> extra) {
+            std::cout << "Usage: /train [UPDATES] [BYTES_PER_FILE]\n";
+            return true;
+        }
+
+        const std::vector<std::filesystem::path> sources = byte_training_sources();
+        if (sources.empty()) {
+            std::cout << theme_.paint("byte training failed:", ConsoleColor::red)
+                      << " no .txt/.text/.md files found at "
+                      << options_.transformer_data_directory << '\n';
+            return true;
+        }
+        if (resume) {
+            std::error_code filesystem_error;
+            if (!std::filesystem::is_regular_file(options_.transformer_checkpoint_path,
+                                                  filesystem_error)) {
+                std::cout << theme_.paint("resume unavailable:", ConsoleColor::red)
+                          << " no checkpoint at " << options_.transformer_checkpoint_path << '\n';
+                return true;
+            }
+            try {
+                byte_model_.load_checkpoint(options_.transformer_checkpoint_path.string());
+                byte_checkpoint_loaded_ = true;
+            } catch (const std::exception& exception) {
+                std::cout << theme_.paint("resume failed:", ConsoleColor::red)
+                          << ' ' << exception.what() << '\n';
+                return true;
+            }
+        }
+
+        agentari::nn::ByteTrainingConfig training;
+        training.source_files = sources;
+        training.maximum_bytes_per_file = maximum_bytes;
+        training.maximum_windows_per_file = options_.transformer_windows_per_file;
+        training.maximum_updates = maximum_updates;
+        training.epochs = maximum_updates + 1U;
+        training.checkpoint_every_updates = 10U;
+        training.checkpoint_path = options_.transformer_checkpoint_path.string();
+
+        std::cout << theme_.paint(resume ? "resuming byte training" : "starting byte training",
+                                  ConsoleColor::green)
+                  << " files=" << sources.size() << " updates=" << maximum_updates
+                  << " bytes_per_file=" << maximum_bytes
+                  << " (Ctrl-X stops after the current update and saves)\n";
+        const auto started = std::chrono::steady_clock::now();
+        TaskControlMonitor control(cancel_requested_);
+        (void)control.start();
+        agentari::nn::ByteTrainingReport report;
+        try {
+            report = byte_model_.train(training, cancel_requested_);
+        } catch (const std::exception& exception) {
+            control.stop();
+            std::cout << theme_.paint("byte training failed:", ConsoleColor::red)
+                      << ' ' << exception.what() << '\n';
+            log_.error("record=" + std::to_string(record_number_) +
+                       " byte_training_failed=" + exception.what());
+            return true;
+        }
+        control.stop();
+        const bool cancelled = consume_cancel_request();
+        byte_checkpoint_loaded_ = report.optimizer_updates > 0U || byte_checkpoint_loaded_;
+        const auto elapsed = std::chrono::duration<double>(
+                                  std::chrono::steady_clock::now() - started)
+                                  .count();
+        std::cout << theme_.paint(report.stopped || cancelled ? "byte training stopped"
+                                                               : "byte training finished",
+                                  report.stopped || cancelled ? ConsoleColor::yellow
+                                                               : ConsoleColor::green)
+                  << " updates=" << report.optimizer_updates
+                  << " total_updates=" << byte_model_.optimizer_update_count()
+                  << " examples=" << report.example_count
+                  << " bytes=" << report.source_bytes
+                  << " loss=" << std::fixed << std::setprecision(5) << report.mean_loss
+                  << " elapsed_s=" << std::setprecision(3) << elapsed
+                  << " checkpoint=" << options_.transformer_checkpoint_path << '\n';
+        log_.info("record=" + std::to_string(record_number_) +
+                  " byte_training updates=" + std::to_string(report.optimizer_updates) +
+                  " loss=" + std::to_string(report.mean_loss));
+        return true;
+    }
+
+    bool chat_with_byte_model(const std::string_view prompt) {
+        if (prompt.empty()) {
+            std::cout << "Usage: /chat TEXT\n";
+            return true;
+        }
+        if (!byte_checkpoint_loaded_ && byte_model_.optimizer_update_count() == 0U) {
+            std::error_code filesystem_error;
+            if (std::filesystem::is_regular_file(options_.transformer_checkpoint_path,
+                                                 filesystem_error)) {
+                try {
+                    byte_model_.load_checkpoint(options_.transformer_checkpoint_path.string());
+                    byte_checkpoint_loaded_ = true;
+                    std::cout << "  loaded byte-model checkpoint at "
+                              << options_.transformer_checkpoint_path << '\n';
+                } catch (const std::exception& exception) {
+                    std::cout << theme_.paint("chat load failed:", ConsoleColor::red)
+                              << ' ' << exception.what() << '\n';
+                    return true;
+                }
+            }
+        }
+        if (byte_model_.optimizer_update_count() == 0U) {
+            std::cout << theme_.paint("byte model is untrained:", ConsoleColor::yellow)
+                      << " run /train first.\n";
+            return true;
+        }
+        try {
+            const std::string response = byte_model_.chat(prompt, 96U, 0.8F, 40U,
+                                                           command_count_ + 1U);
+            std::cout << theme_.paint("agentari model:", ConsoleColor::magenta)
+                      << ' ' << response << '\n';
+        } catch (const std::exception& exception) {
+            std::cout << theme_.paint("chat failed:", ConsoleColor::red)
+                      << ' ' << exception.what() << '\n';
+        }
         return true;
     }
 
@@ -2407,6 +2674,11 @@ int main(int argc, char* argv[]) {
             argument == "--config" || argument == "--program-directory" ||
             argument == "--data-directory" || argument == "--workspace" ||
             argument == "--chat" || argument == "--chat-name" ||
+            argument == "--transformer-data-directory" ||
+            argument == "--transformer-checkpoint" ||
+            argument == "--transformer-updates" ||
+            argument == "--transformer-bytes-per-file" ||
+            argument == "--transformer-windows-per-file" ||
             argument == "--output-file" || argument == "--neurons" ||
             argument == "--total-neurons" || argument == "--tokenizer-neurons" ||
             argument == "--tokenizer-neuron-count" || argument == "--workers" ||
@@ -2460,35 +2732,46 @@ int main(int argc, char* argv[]) {
             options.chat_name_explicit = true;
             continue;
         }
+        if (argument == "--transformer-data-directory") {
+            config_key = "transformer_data_directory";
+        } else if (argument == "--transformer-checkpoint") {
+            config_key = "transformer_checkpoint";
+        } else if (argument == "--transformer-updates") {
+            config_key = "transformer_updates";
+        } else if (argument == "--transformer-bytes-per-file") {
+            config_key = "transformer_bytes_per_file";
+        } else if (argument == "--transformer-windows-per-file") {
+            config_key = "transformer_windows_per_file";
+        }
 
-        if (argument == "--neurons" || argument == "--total-neurons") {
+        if (config_key.empty() && (argument == "--neurons" || argument == "--total-neurons")) {
             config_key = "total_neurons";
-        } else if (argument == "--tokenizer-neurons" ||
-                   argument == "--tokenizer-neuron-count") {
+        } else if (config_key.empty() && (argument == "--tokenizer-neurons" ||
+                   argument == "--tokenizer-neuron-count")) {
             config_key = "tokenizer_neurons";
-        } else if (argument == "--max-cpu-usage") {
+        } else if (config_key.empty() && argument == "--max-cpu-usage") {
             config_key = "max_cpu_usage";
-        } else if (argument == "--max-gpu-usage") {
+        } else if (config_key.empty() && argument == "--max-gpu-usage") {
             config_key = "max_gpu_usage";
-        } else if (argument == "--log") {
+        } else if (config_key.empty() && argument == "--log") {
             config_key = "log_path";
-        } else if (argument == "--state") {
+        } else if (config_key.empty() && argument == "--state") {
             config_key = "state_path";
-        } else if (argument == "--output-file") {
+        } else if (config_key.empty() && argument == "--output-file") {
             config_key = "output_file";
-        } else if (argument == "--reasoning-level") {
+        } else if (config_key.empty() && argument == "--reasoning-level") {
             config_key = "reasoning_level";
-        } else if (argument == "--learning-level") {
+        } else if (config_key.empty() && argument == "--learning-level") {
             config_key = "learning_level";
-        } else if (argument == "--memory-compression-level") {
+        } else if (config_key.empty() && argument == "--memory-compression-level") {
             config_key = "memory_compression_level";
-        } else if (argument == "--logging-level") {
+        } else if (config_key.empty() && argument == "--logging-level") {
             config_key = "logging_level";
-        } else if (argument == "--color-scheme") {
+        } else if (config_key.empty() && argument == "--color-scheme") {
             config_key = "color_scheme";
-        } else if (argument == "--workers") {
+        } else if (config_key.empty() && argument == "--workers") {
             config_key = "workers";
-        } else {
+        } else if (config_key.empty()) {
             std::cerr << "Unknown option: " << argument << '\n';
             return 2;
         }

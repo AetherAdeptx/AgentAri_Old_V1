@@ -65,3 +65,32 @@ instead of silently discarding that state.
 
 Those are scaling steps after the tiny overfit test, not reasons to obscure the
 CPU reference implementation now.
+
+## Console workflow
+
+The SSH-friendly console now exposes the byte-level model without replacing
+the existing hierarchical tokenizer commands:
+
+```text
+/train 100 65536
+/chat hello
+/train-status
+```
+
+`/train` reads `.txt`, `.text`, and `.md` files from the configured
+`transformer_data_directory`. On this machine the default resolves to the
+prepared book-mix sources on the mechanical drive. The second argument limits
+bytes read from each file, which keeps early experiments bounded. The default
+model checkpoint is workspace-scoped, so a new chat can resume the same model.
+
+Press Ctrl-X during `/train` to stop at an update boundary. The latest model
+and AdamW state are checkpointed automatically. A later console session can
+continue with:
+
+```text
+/train-resume 100 65536
+```
+
+The checkpoint resumes optimizer/model state; the source windows are rebuilt
+deterministically from the configured files. This is intentionally a safe
+restart boundary before we add a full dataset cursor and sharded loader.
