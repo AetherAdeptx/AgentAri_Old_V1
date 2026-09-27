@@ -111,8 +111,10 @@ Then enter:
 /quit
 ```
 
-Plain text is treated as `/learn`. `/predict` displays up to 64 candidate
-words; use Up/Down and Enter to select one in a real terminal. `/generate`
+Plain text is treated as `/chat` and uses the newest discovered byte-model
+checkpoint. Use `/learn TEXT` for explicit hierarchical-tokenizer learning.
+`/predict` displays up to 64 candidate words; use Up/Down and Enter to select
+one in a real terminal. `/generate`
 follows the learned character transitions for a bounded deterministic
 continuation. `/generate-words` uses the newest known words first and backs off
 through the configured context history.

@@ -83,6 +83,7 @@ struct ConsoleOptions {
     bool resume_state{false};
     bool prompt{true};
     bool color{true};
+    bool debug{false};
     bool verbose_thinking{false};
     bool dump_output{false};
     bool persistence{false};
@@ -256,6 +257,7 @@ void print_usage(const char* program) {
               << "  --dump-output                 Enable lossless output dump\n"
               << "  --logging-level 1..3           Output, benchmarks, or verbose diagnostics\n"
               << "  --reasoning-level 0..3         Operational reasoning/benchmark detail\n"
+              << "  --debug                       Show diagnostic console details (off by default)\n"
               << "  --verbose-thinking             Show verbose operational diagnostics\n"
               << "  --learning-level 0..3          Learning intensity (0 disables updates)\n"
               << "  --memory-compression-level 0..3 Bound in-memory output history\n"
@@ -288,7 +290,7 @@ void print_usage(const char* program) {
               << "  /context                      Show the current recent-word context\n"
               << "  /save                         Flush the readable state journal\n"
               << "  /quit                         End the session\n\n"
-              << "Plain text is treated as /learn TEXT. QUALITY and CONF are clamped by the learner.\n"
+              << "Plain text is treated as /chat TEXT. Use /learn TEXT for explicit tokenizer learning.\n"
               << "In a terminal, a/z or Up/Down scroll output, Ctrl-P cycles palettes, Ctrl-R cycles\n"
               << "reasoning levels, and /search TEXT filters it. Ctrl-X cancels a task;\n"
               << "Ctrl-C saves, closes the application, and returns to the shell.\n";
@@ -511,7 +513,7 @@ bool apply_config_setting(ConsoleOptions& options,
 
     bool boolean = false;
     if (key == "color" || key == "no_color" || key == "prompt" || key == "no_prompt" ||
-        key == "verbose_thinking" || key == "dump_output" || key == "persistence" ||
+        key == "debug" || key == "verbose_thinking" || key == "dump_output" || key == "persistence" ||
         key == "isolation") {
         if (!parse_bool(value, boolean)) {
             error = std::string(key) + " must be true/false";
@@ -525,6 +527,8 @@ bool apply_config_setting(ConsoleOptions& options,
             options.prompt = boolean;
         } else if (key == "no_prompt") {
             options.prompt = !boolean;
+        } else if (key == "debug") {
+            options.debug = boolean;
         } else if (key == "verbose_thinking") {
             options.verbose_thinking = boolean;
         } else if (key == "dump_output") {
@@ -1514,10 +1518,17 @@ private:
 
     void print_status() const {
         const auto state = network_.state();
+        std::error_code checkpoint_error;
+        const bool checkpoint_available =
+            byte_checkpoint_loaded_ || byte_model_.optimizer_update_count() > 0U ||
+            std::filesystem::is_regular_file(options_.transformer_checkpoint_path,
+                                              checkpoint_error);
         std::cout << "  " << theme_.paint("[READY]", ConsoleColor::green)
                   << " workspace=" << options_.workspace << " chat=" << chat_name_
                   << " | step=" << state.step
                   << " | byte_updates=" << byte_model_.optimizer_update_count()
+                  << " | model="
+                  << (checkpoint_available ? "ready" : "untrained")
                   << " | output=" << output_history_.size()
                   << " | Ctrl-X stop, Ctrl-C exit";
         if (!search_query_.empty()) {
@@ -1525,7 +1536,7 @@ private:
         }
         std::cout << '\n';
 
-        const bool diagnostics = options_.logging_level >= 2U ||
+        const bool diagnostics = options_.debug || options_.logging_level >= 2U ||
                                  options_.reasoning_level >= 2U ||
                                  options_.verbose_thinking;
         if (!diagnostics) {
@@ -1570,7 +1581,7 @@ private:
         const std::string_view operation,
         const std::chrono::steady_clock::time_point started,
         const std::string_view detail) const {
-        const bool benchmark = options_.logging_level >= 2U ||
+        const bool benchmark = options_.debug || options_.logging_level >= 2U ||
                                options_.reasoning_level >= 2U ||
                                options_.verbose_thinking;
         if (!benchmark) {
@@ -1693,44 +1704,9 @@ private:
     }
 
     void print_banner() const {
-        static constexpr std::array<std::string_view, 3U> peg_rows{
-            " . o + * O # . o + * O # . o + * O # . o + * O # . o + *",
-            " o + * O # . o + * O # . o + * O # . o + * O # . o + * O",
-            " + * O # . o + * O # . o + * O # . o + * O # . o + * O #",
-        };
-        static constexpr std::array<ConsoleColor, 7U> peg_colors{
-            ConsoleColor::cyan,
-            ConsoleColor::magenta,
-            ConsoleColor::yellow,
-            ConsoleColor::green,
-            ConsoleColor::red,
-            ConsoleColor::blue,
-            ConsoleColor::white,
-        };
-
-        std::cout << theme_.paint("  +----------------------------------------------------------+",
-                                  ConsoleColor::cyan)
-                  << '\n';
-        for (std::size_t row = 0U; row < peg_rows.size(); ++row) {
-            std::cout << theme_.paint("  |", ConsoleColor::cyan) << ' ';
-            for (std::size_t column = 0U; column < peg_rows[row].size(); ++column) {
-                const char peg = peg_rows[row][column];
-                if (peg == ' ') {
-                    std::cout << ' ';
-                    continue;
-                }
-                const ConsoleColor color = peg_colors[(row * 2U + column) % peg_colors.size()];
-                std::cout << theme_.paint(std::string(1U, peg), color);
-            }
-            std::cout << ' ' << theme_.paint("|", ConsoleColor::cyan) << '\n';
-        }
-        std::cout << theme_.paint("  |", ConsoleColor::cyan) << "  "
-                  << theme_.paint("AGENTARI", ConsoleColor::magenta) << "  "
-                  << theme_.paint("LITE-BRITE SSH CONSOLE", ConsoleColor::white)
-                  << "                        " << theme_.paint("|", ConsoleColor::cyan) << '\n'
-                  << theme_.paint("  +----------------------------------------------------------+",
-                                  ConsoleColor::cyan)
-                  << '\n';
+        std::cout << "  " << theme_.paint("AGENTARI", ConsoleColor::magenta)
+                  << " " << theme_.paint("· o + * O #", ConsoleColor::cyan)
+                  << " " << theme_.paint("SSH CONSOLE", ConsoleColor::white) << '\n';
     }
 
     void print_noninteractive_intro() {
@@ -1739,7 +1715,7 @@ private:
             CoutCapture capture;
             print_banner();
             print_status();
-            std::cout << "Type /help for commands. Plain text learns immediately.\n";
+            std::cout << "Type a message to chat. Use /help for commands.\n";
             intro = capture.take();
         }
         std::cout << intro;
@@ -1970,7 +1946,7 @@ private:
             log_.error("record=" + std::to_string(record_number_) + " unknown_command");
             return true;
         }
-        return learn(line);
+        return chat_with_byte_model(line);
     }
 
     bool learn(const std::string_view text) {
@@ -2378,8 +2354,10 @@ private:
                 try {
                     byte_model_.load_checkpoint(options_.transformer_checkpoint_path.string());
                     byte_checkpoint_loaded_ = true;
-                    std::cout << "  loaded byte-model checkpoint at "
-                              << options_.transformer_checkpoint_path << '\n';
+                    if (options_.debug) {
+                        std::cout << "  loaded byte-model checkpoint at "
+                                  << options_.transformer_checkpoint_path << '\n';
+                    }
                 } catch (const std::exception& exception) {
                     std::cout << theme_.paint("chat load failed:", ConsoleColor::red)
                               << ' ' << exception.what() << '\n';
@@ -2716,6 +2694,14 @@ int main(int argc, char* argv[]) {
         }
         if (argument == "--no-verbose-thinking") {
             options.verbose_thinking = false;
+            continue;
+        }
+        if (argument == "--debug") {
+            options.debug = true;
+            continue;
+        }
+        if (argument == "--no-debug") {
+            options.debug = false;
             continue;
         }
         if (argument == "--dump-output") {
