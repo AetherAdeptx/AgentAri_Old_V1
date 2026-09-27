@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+AGENTARI_CODE_RAW_ROOT="${AGENTARI_CODE_RAW_ROOT:-/var/mnt/Storage/AI-Data/AgentAri/Corpora/TheVault/function}"
+AGENTARI_CODE_TEXT_ROOT="${AGENTARI_CODE_TEXT_ROOT:-/var/mnt/Storage/AI-Data/AgentAri/TrainingData/code/the-vault}"
+
+printf 'raw_root=%s\n' "$AGENTARI_CODE_RAW_ROOT"
+printf 'text_root=%s\n' "$AGENTARI_CODE_TEXT_ROOT"
+printf 'raw_files=%s\n' "$(find "$AGENTARI_CODE_RAW_ROOT" -type f -name '*.parquet' 2>/dev/null | wc -l)"
+printf 'raw_bytes=%s\n' "$(find "$AGENTARI_CODE_RAW_ROOT" -type f -name '*.parquet' -printf '%s\n' 2>/dev/null | awk '{sum += $1} END {print sum + 0}')"
+printf 'text_files=%s\n' "$(find "$AGENTARI_CODE_TEXT_ROOT" -type f -name '*.txt' 2>/dev/null | wc -l)"
+printf 'text_bytes=%s\n' "$(find "$AGENTARI_CODE_TEXT_ROOT" -type f -name '*.txt' -printf '%s\n' 2>/dev/null | awk '{sum += $1} END {print sum + 0}')"

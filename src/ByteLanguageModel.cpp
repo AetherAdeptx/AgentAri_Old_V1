@@ -9,6 +9,105 @@
 
 namespace agentari::nn {
 
+namespace {
+
+bool is_utf8_continuation(const unsigned char value) noexcept {
+    return (value & 0xC0U) == 0x80U;
+}
+
+std::size_t valid_utf8_length(const std::string& value, const std::size_t index) noexcept {
+    const unsigned char first = static_cast<unsigned char>(value[index]);
+    if (first < 0x80U) {
+        return 1U;
+    }
+    std::size_t length = 0U;
+    unsigned char minimum_second = 0x80U;
+    unsigned char maximum_second = 0xBFU;
+    if (first >= 0xC2U && first <= 0xDFU) {
+        length = 2U;
+    } else if (first == 0xE0U) {
+        length = 3U;
+        minimum_second = 0xA0U;
+    } else if (first >= 0xE1U && first <= 0xECU) {
+        length = 3U;
+    } else if (first == 0xEDU) {
+        length = 3U;
+        maximum_second = 0x9FU;
+    } else if (first >= 0xEEU && first <= 0xEFU) {
+        length = 3U;
+    } else if (first == 0xF0U) {
+        length = 4U;
+        minimum_second = 0x90U;
+    } else if (first >= 0xF1U && first <= 0xF3U) {
+        length = 4U;
+    } else if (first == 0xF4U) {
+        length = 4U;
+        maximum_second = 0x8FU;
+    } else {
+        return 0U;
+    }
+    if (index + length > value.size()) {
+        return 0U;
+    }
+    const unsigned char second = static_cast<unsigned char>(value[index + 1U]);
+    if (second < minimum_second || second > maximum_second) {
+        return 0U;
+    }
+    for (std::size_t offset = 2U; offset < length; ++offset) {
+        if (!is_utf8_continuation(static_cast<unsigned char>(value[index + offset]))) {
+            return 0U;
+        }
+    }
+    return length;
+}
+
+void append_byte_escape(std::string& output, const unsigned char value) {
+    constexpr char hex[] = "0123456789abcdef";
+    output.append("\\x");
+    output.push_back(hex[value >> 4U]);
+    output.push_back(hex[value & 0x0FU]);
+}
+
+std::string display_safe_bytes(const std::vector<std::size_t>& tokens,
+                               const std::size_t begin) {
+    if (begin >= tokens.size()) {
+        return {};
+    }
+    std::string raw;
+    raw.reserve(tokens.size() - begin);
+    for (std::size_t index = begin; index < tokens.size(); ++index) {
+        raw.push_back(static_cast<char>(static_cast<unsigned char>(tokens[index])));
+    }
+
+    std::string display;
+    display.reserve(raw.size());
+    for (std::size_t index = 0U; index < raw.size();) {
+        const unsigned char value = static_cast<unsigned char>(raw[index]);
+        if (value >= 32U && value < 127U) {
+            display.push_back(static_cast<char>(value));
+            ++index;
+        } else if (value == '\n' || value == '\r' || value == '\t') {
+            display.push_back(static_cast<char>(value));
+            ++index;
+        } else if (value >= 128U) {
+            const std::size_t length = valid_utf8_length(raw, index);
+            if (length == 0U) {
+                append_byte_escape(display, value);
+                ++index;
+            } else {
+                display.append(raw, index, length);
+                index += length;
+            }
+        } else {
+            append_byte_escape(display, value);
+            ++index;
+        }
+    }
+    return display;
+}
+
+}  // namespace
+
 ByteLanguageModel::ByteLanguageModel()
     : ByteLanguageModel(default_model_config(), default_trainer_config()) {}
 
@@ -209,22 +308,7 @@ std::string ByteLanguageModel::chat(const std::string_view prompt,
         .seed = seed,
     };
     const std::vector<std::size_t> result = model_.generate(prompt_tokens, generation);
-    std::string continuation;
-    continuation.reserve(result.size() - prompt_tokens.size());
-    for (std::size_t index = prompt_tokens.size(); index < result.size(); ++index) {
-        const unsigned char value = static_cast<unsigned char>(result[index]);
-        if (value == 0U) {
-            continuation.append("\\x00");
-        } else if (value == '\n' || value == '\r' || value == '\t' || value >= 32U) {
-            continuation.push_back(static_cast<char>(value));
-        } else {
-            constexpr char hex[] = "0123456789abcdef";
-            continuation.append("\\x");
-            continuation.push_back(hex[value >> 4U]);
-            continuation.push_back(hex[value & 0x0FU]);
-        }
-    }
-    return continuation;
+    return display_safe_bytes(result, prompt_tokens.size());
 }
 
 std::size_t ByteLanguageModel::optimizer_update_count() const noexcept {

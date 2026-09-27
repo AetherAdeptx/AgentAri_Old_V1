@@ -1,4 +1,5 @@
 #include "agentari/ByteLanguageModel.hpp"
+#include "agentari/Parallel.hpp"
 
 #include <algorithm>
 #include <array>
@@ -49,6 +50,8 @@ struct TrainerOptions final {
     std::size_t updates_per_cycle{10U};
     std::size_t cycle_delay_milliseconds{100U};
     std::size_t compressed_skip_bytes{16U * 1024U * 1024U};
+    std::size_t workers{0U};
+    std::size_t max_cpu_usage_percent{100U};
     bool include_compressed{true};
 };
 
@@ -361,6 +364,8 @@ void print_usage(const char* program) {
               << "  --updates-per-cycle N         Optimizer updates per cycle\n"
               << "  --cycle-delay-ms N            Pause between cycles\n"
               << "  --compressed-skip-bytes N     Random decompressed skip bound\n"
+              << "  --workers N                  Worker threads (0 = logical CPUs minus two)\n"
+              << "  --max-cpu-usage PCT          Cap the worker-thread budget\n"
               << "  --no-compressed               Ignore .bz2/.gz/.xz sources\n"
               << "  --help                        Show this help\n";
 }
@@ -412,6 +417,10 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                     options.cycle_delay_milliseconds = value;
                 } else if (argument == "--compressed-skip-bytes") {
                     options.compressed_skip_bytes = value;
+                } else if (argument == "--workers") {
+                    options.workers = value;
+                } else if (argument == "--max-cpu-usage") {
+                    options.max_cpu_usage_percent = value;
                 } else {
                     throw std::invalid_argument("unknown option: " + std::string(argument));
                 }
@@ -424,6 +433,10 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
     if (options.sample_bytes < 2U || options.windows_per_sample == 0U ||
         options.updates_per_cycle == 0U) {
         std::cerr << "sample-bytes must be at least 2; windows and updates must be positive\n";
+        return false;
+    }
+    if (options.max_cpu_usage_percent == 0U || options.max_cpu_usage_percent > 100U) {
+        std::cerr << "max-cpu-usage must be between 1 and 100\n";
         return false;
     }
     if (options.checkpoint_path.empty()) {
@@ -484,6 +497,8 @@ int main(int argc, char** argv) {
     }
     std::signal(SIGINT, handle_stop_signal);
     std::signal(SIGTERM, handle_stop_signal);
+    agentari::parallel::set_default_worker_count(options.workers);
+    agentari::parallel::set_max_cpu_usage_percent(options.max_cpu_usage_percent);
 
     TrainerStatus status;
     status.process_id = current_process_id();
@@ -491,7 +506,10 @@ int main(int argc, char** argv) {
     status.state = "running";
     status.message = "discovering corpus";
     (void)write_status(options.status_path, status);
-    append_log(options.log_path, "trainer started corpus=" + options.corpus_root.string());
+    append_log(options.log_path,
+               "trainer started corpus=" + options.corpus_root.string() +
+                   " workers=" + std::to_string(agentari::parallel::default_worker_count()) +
+                   " max_cpu_usage=" + std::to_string(options.max_cpu_usage_percent));
 
     try {
         agentari::nn::ByteLanguageModel model;

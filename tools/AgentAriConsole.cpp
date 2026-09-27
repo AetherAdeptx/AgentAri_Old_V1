@@ -233,6 +233,61 @@ bool stdin_is_terminal() noexcept {
 #endif
 }
 
+std::string lowercase_extension(const std::filesystem::path& path) {
+    std::string extension = path.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](const unsigned char value) {
+                       return static_cast<char>(std::tolower(value));
+                   });
+    return extension;
+}
+
+std::vector<std::string> custom_training_extensions(
+    const std::filesystem::path& path) {
+    std::vector<std::string> extensions;
+    std::ifstream input(path);
+    if (!input) {
+        return extensions;
+    }
+    std::string line;
+    while (std::getline(input, line)) {
+        const std::size_t first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || line[first] == '#') {
+            continue;
+        }
+        const std::size_t last = line.find_last_not_of(" \t\r\n");
+        std::string extension = line.substr(first, last - first + 1U);
+        if (!extension.empty() && extension.front() != '.') {
+            extension.insert(extension.begin(), '.');
+        }
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](const unsigned char value) {
+                           return static_cast<char>(std::tolower(value));
+                       });
+        if (!extension.empty()) {
+            extensions.push_back(std::move(extension));
+        }
+    }
+    return extensions;
+}
+
+bool is_byte_training_source(const std::filesystem::path& path,
+                             const std::vector<std::string>& custom) {
+    static constexpr std::array<std::string_view, 64U> extensions{
+        ".txt", ".text", ".md", ".markdown", ".html", ".htm", ".xml",
+        ".json", ".jsonl", ".csv", ".tsv", ".log", ".cha", ".yaml", ".yml",
+        ".c", ".h", ".cc", ".hh", ".cpp", ".hpp", ".cxx", ".hxx", ".py",
+        ".pyw", ".rs", ".go", ".java", ".kt", ".kts", ".swift", ".m", ".mm",
+        ".cs", ".php", ".js", ".jsx", ".ts", ".tsx", ".sh", ".bash", ".zsh",
+        ".fish", ".lua", ".rb", ".pl", ".pm", ".r", ".sql", ".asm", ".s",
+        ".inc", ".cmake", ".mk", ".make", ".gradle", ".toml", ".ini", ".conf",
+        ".config", ".glsl", ".vert", ".frag", ".wgsl",
+    };
+    const std::string extension = lowercase_extension(path);
+    return std::find(extensions.begin(), extensions.end(), extension) != extensions.end() ||
+           std::find(custom.begin(), custom.end(), extension) != custom.end();
+}
+
 void print_usage(const char* program) {
     std::cout << "Usage: " << program
               << " [options]\n\n"
@@ -612,10 +667,14 @@ void finalize_options(ConsoleOptions& options) {
     }
 
     if (!options.transformer_data_directory_explicit) {
+        const std::filesystem::path stored_training_data =
+            "/var/mnt/Storage/AI-Data/AgentAri/TrainingData";
         const std::filesystem::path stored_book_sources =
             "/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/book-mix-20260914/sources";
         std::error_code source_error;
-        if (std::filesystem::is_directory(stored_book_sources, source_error)) {
+        if (std::filesystem::is_directory(stored_training_data, source_error)) {
+            options.transformer_data_directory = stored_training_data;
+        } else if (std::filesystem::is_directory(stored_book_sources, source_error)) {
             options.transformer_data_directory = stored_book_sources;
         } else {
             options.transformer_data_directory = options.data_directory / "training";
@@ -2204,16 +2263,24 @@ private:
         if (std::filesystem::is_regular_file(source_path, filesystem_error)) {
             sources.push_back(source_path);
         } else if (std::filesystem::is_directory(source_path, filesystem_error)) {
-            for (const auto& entry : std::filesystem::directory_iterator(
-                     source_path, filesystem_error)) {
+            const std::vector<std::string> custom = custom_training_extensions(
+                options_.program_directory / "agentari-training-formats.txt");
+            const auto iterator_options =
+                std::filesystem::directory_options::skip_permission_denied |
+                std::filesystem::directory_options::follow_directory_symlink;
+            for (std::filesystem::recursive_directory_iterator iterator(
+                     source_path, iterator_options, filesystem_error), end;
+                 iterator != end; iterator.increment(filesystem_error)) {
                 if (filesystem_error) {
-                    break;
-                }
-                if (!entry.is_regular_file()) {
+                    filesystem_error.clear();
                     continue;
                 }
-                const std::string extension = entry.path().extension().string();
-                if (extension == ".txt" || extension == ".text" || extension == ".md") {
+                const auto& entry = *iterator;
+                if (!entry.is_regular_file(filesystem_error)) {
+                    filesystem_error.clear();
+                    continue;
+                }
+                if (is_byte_training_source(entry.path(), custom)) {
                     sources.push_back(entry.path());
                 }
             }

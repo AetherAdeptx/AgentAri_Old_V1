@@ -1,0 +1,58 @@
+# Offline runbook
+
+The shortest local workflow is:
+
+```bash
+agentari-train-start --updates-per-cycle 25 --workers 0 --max-cpu-usage 85
+agentari-train-status
+agentari
+```
+
+`agentari-train-start` runs in the background, samples random files and byte
+windows from the mechanical-drive corpus, resumes the newest checkpoint, and
+writes an atomic checkpoint after each cycle. The default worker setting (`0`)
+uses usable logical CPUs minus two. Lower `--max-cpu-usage` if you want more
+headroom while chatting. Add `--cycle-delay-ms 500` for a cooler, quieter
+background pass.
+
+Open another terminal for interaction:
+
+```text
+agentari
+hello, what have you learned?
+/chat Explain a small C++ loop
+/train-status
+/state
+/save
+```
+
+Plain text is chat. `/learn TEXT` updates the hierarchical tokenizer directly;
+`/chat TEXT` uses the newest byte-model checkpoint. `Ctrl-X` cancels the active
+task and stays in the application. `Ctrl-C` saves and exits. The console keeps
+its status header and output viewport clean by default; `--debug` or
+`--logging-level 2/3` enables extra operational diagnostics.
+
+Stop background training safely before shutting down:
+
+```bash
+agentari-train-stop
+agentari-train-status
+```
+
+The checkpoint and logs are under:
+
+```text
+/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/
+```
+
+Training is resumable. Do not delete the newest `.checkpoint` while a trainer
+is running. The transient sampled window is removed after a clean stop, while
+the status and log files remain for inspection.
+
+This build is deliberately honest about capability. The byte Transformer is a
+small, CPU-friendly end-to-end path with 256-byte vocabulary, 128-byte context,
+two decoder blocks, GQA, RoPE, RMSNorm, SwiGLU, AdamW, and a KV cache. The
+56,000-neuron hierarchical network remains a separate tokenizer/context
+experiment. Neither path is a GPT-3/5-scale model yet, so expect learning,
+continuation, and code-pattern experiments rather than reliable general
+conversation or autonomous reasoning.

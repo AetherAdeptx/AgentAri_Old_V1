@@ -131,6 +131,15 @@ resume options. Common C/C++, Python, Rust, Go, JavaScript/TypeScript, shell,
 and other source files are supported. Add extra suffixes to
 `agentari-training-formats.txt` in the program folder.
 
+The staged multilingual code corpus is described in
+[`docs/CODE_CORPUS.md`](docs/CODE_CORPUS.md). Use
+`agentari-code-corpus-status` and `agentari-code-corpus-prepare` to inspect or
+rebuild its readable text view; the raw files and license metadata remain on
+the mechanical drive.
+
+For an offline start/stop/chat workflow, see
+[`docs/OFFLINE_RUNBOOK.md`](docs/OFFLINE_RUNBOOK.md).
+
 Plain text is treated as `/chat` and uses the newest discovered byte-model
 checkpoint. Use `/learn TEXT` for explicit hierarchical-tokenizer learning.
 `/predict` displays up to 64 candidate words; use Up/Down and Enter to select

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-/var/home/Ari/Codex/AI/Projects/AgentAri}"
+AGENTARI_CODE_RAW_ROOT="${AGENTARI_CODE_RAW_ROOT:-/var/mnt/Storage/AI-Data/AgentAri/Corpora/TheVault/function}"
+AGENTARI_CODE_TEXT_ROOT="${AGENTARI_CODE_TEXT_ROOT:-/var/mnt/Storage/AI-Data/AgentAri/TrainingData/code/the-vault}"
+
+if [[ ! -d "$AGENTARI_CODE_RAW_ROOT" ]]; then
+    printf '%s\n' "The Vault parquet root was not found: $AGENTARI_CODE_RAW_ROOT" >&2
+    exit 1
+fi
+
+exec python3 "$PROJECT_ROOT/tools/extract_the_vault.py" \
+    --input-root "$AGENTARI_CODE_RAW_ROOT" \
+    --output-root "$AGENTARI_CODE_TEXT_ROOT" \
+    "$@"

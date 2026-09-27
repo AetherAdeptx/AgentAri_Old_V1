@@ -16,6 +16,7 @@ TrainingData/
   books/computing/
   other/conversations/
   other/dictionaries/
+  code/the-vault/
   wikipedia/
 ```
 
@@ -34,6 +35,12 @@ For an extension not built in, add it to the project-level
 `agentari-training-formats.txt`, one extension per line. The automated start
 command passes this file to the trainer, and it is reread whenever the corpus
 is rescanned.
+
+The downloaded multilingual code slice is documented in
+[`CODE_CORPUS.md`](CODE_CORPUS.md). Its raw parquet files stay under the
+mechanical-drive corpus archive; `agentari-code-corpus-prepare` creates the
+plain text view used by the sampler and preserves per-record license metadata
+in each record header.
 
 ## Control commands
 
@@ -56,7 +63,8 @@ the model. The default cycle is small and inspectable; optional arguments can
 be passed through the start command:
 
 ```bash
-agentari-train-start --sample-bytes 65536 --updates-per-cycle 10
+agentari-train-start --sample-bytes 65536 --updates-per-cycle 25 \
+  --workers 0 --max-cpu-usage 85
 agentari-train-status
 ```
 
