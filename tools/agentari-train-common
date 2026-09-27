@@ -20,7 +20,12 @@ else
     # checkout until a larger corpus is attached.
     AGENTARI_TRAIN_CORPUS_ROOT="$AGENTARI_PROJECT_ROOT/examples"
 fi
-AGENTARI_TRAIN_RUN_ROOT="${AGENTARI_TRAIN_RUN_ROOT:-$AGENTARI_STORAGE_ROOT/TrainingRuns/automated}"
+# The current default experiment is the balanced 512-token model. Its run
+# directory incorporates the profile so a shape-incompatible legacy checkpoint
+# can never be resumed accidentally. Set both variables explicitly to run an
+# older or larger profile.
+AGENTARI_TRAIN_PROFILE="${AGENTARI_TRAIN_PROFILE:-context-512}"
+AGENTARI_TRAIN_RUN_ROOT="${AGENTARI_TRAIN_RUN_ROOT:-$AGENTARI_STORAGE_ROOT/TrainingRuns/$AGENTARI_TRAIN_PROFILE}"
 AGENTARI_TRAIN_PID_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.pid"
 AGENTARI_TRAIN_STATUS_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.status"
 AGENTARI_TRAIN_LOG_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.log"

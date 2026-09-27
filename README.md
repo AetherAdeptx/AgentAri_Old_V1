@@ -154,6 +154,10 @@ the mechanical drive.
 For an offline start/stop/chat workflow, see
 [`docs/OFFLINE_RUNBOOK.md`](docs/OFFLINE_RUNBOOK.md).
 
+The active consolidated roadmap is
+[`docs/MASTER_TODO.md`](docs/MASTER_TODO.md). Historical design notes remain
+available, but new work should be prioritized and checked off there.
+
 Plain text is treated as `/chat` and uses the newest discovered byte-model
 checkpoint. Training creates the default model when no checkpoint exists and
 automatically reloads the existing checkpoint for `/train` and `/train-timed`.

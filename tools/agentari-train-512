@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+# Keep this experiment separate from every other checkpoint shape. Callers can
+# still override either path when deliberately resuming a compatible run.
+export AGENTARI_TRAIN_PROFILE="${AGENTARI_TRAIN_PROFILE:-context-512}"
+export AGENTARI_TRAIN_RUN_ROOT="${AGENTARI_TRAIN_RUN_ROOT:-/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/context-512}"
+
+exec "$SCRIPT_DIRECTORY/agentari-train-start" "$@"

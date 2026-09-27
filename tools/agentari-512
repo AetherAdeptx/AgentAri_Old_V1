@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+export AGENTARI_TRAINING_ROOT="${AGENTARI_TRAINING_ROOT:-/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/context-512}"
+export AGENTARI_TRANSFORMER_PROFILE="${AGENTARI_TRANSFORMER_PROFILE:-context-512}"
+exec "$SCRIPT_DIRECTORY/agentari" "$@"

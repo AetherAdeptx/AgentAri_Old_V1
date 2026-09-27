@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -70,6 +71,7 @@ struct ConsoleOptions {
     std::filesystem::path config_path{};
     std::filesystem::path transformer_data_directory{};
     std::filesystem::path transformer_checkpoint_path{};
+    std::string transformer_profile{"legacy"};
     std::string workspace{"default"};
     std::string chat_name{};
     std::size_t reasoning_level{1U};
@@ -301,6 +303,7 @@ void print_usage(const char* program) {
               << "  --data-directory PATH          Workspace/state root\n"
               << "  --transformer-data-directory PATH  Byte-model source directory\n"
               << "  --transformer-checkpoint PATH      Byte-model checkpoint\n"
+              << "  --transformer-profile NAME         legacy, context-512, long-context, or ambitious\n"
               << "  --transformer-updates N             Default bounded updates\n"
               << "  --transformer-bytes-per-file N     Source bytes per file\n"
               << "  --transformer-windows-per-file N   Windows sampled per file\n"
@@ -340,6 +343,11 @@ void print_usage(const char* program) {
               << "  /train-timed SECONDS [BYTES] Train until a graceful wall-clock limit\n"
               << "  /train-resume [UPDATES] [BYTES] Load its checkpoint, then continue training\n"
               << "  /train-status                 Show byte-model/checkpoint status\n"
+              << "  /ingest-file PATH             Store source and index lossless program chunks\n"
+              << "  /program-memory [QUERY]       Inspect source-memory retrieval\n"
+              << "  /agent GOAL                   Run a bounded plan-act-observe agent turn\n"
+              << "  /agent-reflect NOTE           Attach outcome feedback to the latest agent task\n"
+              << "  /agent-status                 Show the current agent-task state\n"
               << "  /chat TEXT                    Chat using the trained byte-model continuation\n"
               << "  /state                        Show network, tokenizer, and layer state\n"
               << "  /context                      Show the current recent-word context\n"
@@ -475,6 +483,15 @@ bool apply_config_setting(ConsoleOptions& options,
     if (key == "transformer_checkpoint" || key == "transformer_checkpoint_path") {
         options.transformer_checkpoint_path = resolve_path(value, config_directory);
         options.transformer_checkpoint_explicit = true;
+        return true;
+    }
+    if (key == "transformer_profile") {
+        if (value != "legacy" && value != "context-512" &&
+            value != "long-context" && value != "ambitious") {
+            error = "transformer_profile must be legacy, context-512, long-context, or ambitious";
+            return false;
+        }
+        options.transformer_profile = std::string(value);
         return true;
     }
 
@@ -1231,6 +1248,174 @@ private:
     std::streambuf* previous_{nullptr};
 };
 
+// Keeps an exact local copy of ingested source while exposing only a bounded,
+// query-selected slice to the byte model. It is deliberately lexical for now:
+// no lossy summary replaces the original program text.
+class ProgramMemory final {
+public:
+    explicit ProgramMemory(std::filesystem::path storage_root)
+        : storage_root_(std::move(storage_root)) {}
+
+    bool ingest(const std::filesystem::path& path, std::string& error) {
+        std::error_code filesystem_error;
+        if (!std::filesystem::is_regular_file(path, filesystem_error) || filesystem_error) {
+            error = "source file is not readable";
+            return false;
+        }
+        const std::uintmax_t size = std::filesystem::file_size(path, filesystem_error);
+        if (filesystem_error || size > maximum_source_bytes) {
+            error = "source file must be at most " + std::to_string(maximum_source_bytes) + " bytes";
+            return false;
+        }
+        std::ifstream input(path, std::ios::binary);
+        std::string source((std::istreambuf_iterator<char>(input)), {});
+        if (!input.good() && !input.eof()) {
+            error = "could not read source file";
+            return false;
+        }
+        std::filesystem::create_directories(storage_root_, filesystem_error);
+        if (filesystem_error) {
+            error = "could not create program-memory directory";
+            return false;
+        }
+        const std::filesystem::path stored = storage_root_ /
+            ("source-" + std::to_string(++source_serial_) + ".txt");
+        std::ofstream output(stored, std::ios::binary | std::ios::trunc);
+        output.write(source.data(), static_cast<std::streamsize>(source.size()));
+        output.close();
+        if (!output) {
+            error = "could not persist source copy";
+            return false;
+        }
+
+        chunks_.erase(std::remove_if(chunks_.begin(), chunks_.end(),
+                                     [&path](const Chunk& chunk) { return chunk.path == path; }),
+                      chunks_.end());
+        const std::size_t order = ++ingest_order_;
+        for (std::size_t begin = 0U; begin < source.size(); begin += chunk_stride) {
+            const std::size_t count = std::min(chunk_bytes, source.size() - begin);
+            chunks_.push_back(Chunk{path, begin, order, source.substr(begin, count)});
+            if (count == source.size() - begin) {
+                break;
+            }
+        }
+        latest_source_ = path;
+        return true;
+    }
+
+    [[nodiscard]] std::string retrieve(const std::string_view query,
+                                       const std::size_t byte_budget) const {
+        if (chunks_.empty() || byte_budget == 0U) {
+            return {};
+        }
+        const std::vector<std::string> terms = words(query);
+        struct Candidate { std::size_t index; std::size_t score; };
+        std::vector<Candidate> candidates;
+        candidates.reserve(chunks_.size());
+        for (std::size_t index = 0U; index < chunks_.size(); ++index) {
+            const Chunk& chunk = chunks_[index];
+            const std::string normalized = lowercase(chunk.text);
+            std::size_t score = 0U;
+            for (const std::string& term : terms) {
+                std::size_t position = normalized.find(term);
+                while (position != std::string::npos) {
+                    ++score;
+                    position = normalized.find(term, position + term.size());
+                }
+            }
+            candidates.push_back(Candidate{index, score});
+        }
+        const bool has_match = std::any_of(candidates.begin(), candidates.end(),
+                                           [](const Candidate value) { return value.score > 0U; });
+        std::sort(candidates.begin(), candidates.end(), [this, has_match](const Candidate left,
+                                                                            const Candidate right) {
+            if (left.score != right.score) {
+                return left.score > right.score;
+            }
+            const Chunk& a = chunks_[left.index];
+            const Chunk& b = chunks_[right.index];
+            if (!has_match && a.path == latest_source_ && b.path != latest_source_) {
+                return true;
+            }
+            if (!has_match && b.path == latest_source_ && a.path != latest_source_) {
+                return false;
+            }
+            return a.offset < b.offset;
+        });
+
+        std::string result;
+        for (const Candidate candidate : candidates) {
+            if (candidate.score == 0U && has_match) {
+                break;
+            }
+            const Chunk& chunk = chunks_[candidate.index];
+            const std::string header = "[source " + chunk.path.filename().string() +
+                                       " offset=" + std::to_string(chunk.offset) + "]\n";
+            if (result.size() + header.size() >= byte_budget) {
+                break;
+            }
+            const std::size_t available = byte_budget - result.size() - header.size();
+            result.append(header);
+            result.append(chunk.text, 0U, std::min(available, chunk.text.size()));
+            result.push_back('\n');
+            if (result.size() >= byte_budget || result.size() > byte_budget / 2U) {
+                break;
+            }
+        }
+        return result;
+    }
+
+    [[nodiscard]] std::size_t source_count() const noexcept { return source_serial_; }
+    [[nodiscard]] std::size_t chunk_count() const noexcept { return chunks_.size(); }
+
+private:
+    struct Chunk final {
+        std::filesystem::path path;
+        std::size_t offset;
+        std::size_t order;
+        std::string text;
+    };
+
+    static constexpr std::size_t maximum_source_bytes = 8U * 1024U * 1024U;
+    static constexpr std::size_t chunk_bytes = 1024U;
+    static constexpr std::size_t chunk_stride = 768U;
+
+    static std::string lowercase(const std::string_view text) {
+        std::string result(text);
+        std::transform(result.begin(), result.end(), result.begin(), [](const unsigned char value) {
+            return static_cast<char>(std::tolower(value));
+        });
+        return result;
+    }
+
+    static std::vector<std::string> words(const std::string_view text) {
+        std::vector<std::string> result;
+        std::string word;
+        for (const unsigned char value : text) {
+            if (std::isalnum(value) || value == '_') {
+                word.push_back(static_cast<char>(std::tolower(value)));
+            } else if (word.size() >= 2U) {
+                result.push_back(std::move(word));
+                word.clear();
+            } else {
+                word.clear();
+            }
+        }
+        if (word.size() >= 2U) {
+            result.push_back(std::move(word));
+        }
+        std::sort(result.begin(), result.end());
+        result.erase(std::unique(result.begin(), result.end()), result.end());
+        return result;
+    }
+
+    std::filesystem::path storage_root_;
+    std::filesystem::path latest_source_;
+    std::vector<Chunk> chunks_;
+    std::size_t source_serial_{0U};
+    std::size_t ingest_order_{0U};
+};
+
 class ConsoleSession final {
     enum class InputReadResult : std::uint8_t {
         line,
@@ -1245,7 +1430,12 @@ public:
                  options_.color_scheme),
           tokenizer_(make_tokenizer()),
           network_(make_network(options_.neurons, options_.tokenizer_neurons)),
-          byte_model_(),
+          byte_model_(agentari::nn::ByteLanguageModel::model_config_for_profile(
+                          options_.transformer_profile),
+                      agentari::nn::ByteLanguageModel::trainer_config_for_profile(
+                          options_.transformer_profile)),
+          program_memory_(options_.data_directory / "workspaces" / options_.workspace /
+                          "program-memory"),
           log_(options_.log_path),
           interactive_(options_.prompt && stdout_is_terminal() && stdin_is_terminal()) {}
 
@@ -1329,6 +1519,7 @@ private:
     HierarchicalTokenizer tokenizer_;
     HierarchicalPredictionNetwork network_;
     agentari::nn::ByteLanguageModel byte_model_;
+    ProgramMemory program_memory_;
     RunLog log_;
     std::ofstream state_stream_;
     std::ofstream output_dump_stream_;
@@ -1345,6 +1536,17 @@ private:
     std::deque<std::pair<std::string, std::string>> chat_history_{};
     std::size_t command_count_{0U};
     bool byte_checkpoint_loaded_{false};
+
+    struct AgentTask final {
+        std::size_t id{0U};
+        std::string goal;
+        std::string plan;
+        std::string observation;
+        std::string reflection;
+        bool completed{false};
+    };
+    std::optional<AgentTask> latest_agent_task_{};
+    std::size_t next_agent_task_id_{1U};
 
     static constexpr std::size_t maximum_chat_history_turns = 8U;
 
@@ -1992,6 +2194,90 @@ private:
         return state_healthy_;
     }
 
+    bool write_agent_trace(const AgentTask& task) const {
+        const std::filesystem::path trace_directory = options_.data_directory / "workspaces" /
+                                                      options_.workspace / "agent-traces";
+        std::error_code error;
+        std::filesystem::create_directories(trace_directory, error);
+        if (error) {
+            return false;
+        }
+        const std::filesystem::path trace_path =
+            trace_directory / ("task-" + std::to_string(task.id) + ".txt");
+        std::ofstream output(trace_path, std::ios::out | std::ios::trunc);
+        if (!output) {
+            return false;
+        }
+        output << "AGENTARI_AGENT_TRACE_V1\n"
+               << "task=" << task.id << "\nstatus=" << (task.completed ? "completed" : "active")
+               << "\ngoal=" << task.goal << "\n\nPLAN\n" << task.plan
+               << "\n\nOBSERVATION\n" << task.observation
+               << "\n\nREFLECTION\n" << task.reflection << '\n';
+        return output.good();
+    }
+
+    bool run_agent_task(const std::string_view goal) {
+        if (goal.empty()) {
+            std::cout << "Usage: /agent GOAL\n";
+            return true;
+        }
+        AgentTask task;
+        task.id = next_agent_task_id_++;
+        task.goal = std::string(goal);
+        const std::string evidence = program_memory_.retrieve(goal, 1024U);
+        task.plan = "1. Retrieve bounded, lossless source evidence.\n"
+                    "2. Form a tentative answer using the current model.\n"
+                    "3. Record the observation and wait for explicit reflection.\n"
+                    "Allowed tools: source.retrieve, source.inspect.\n"
+                    "Denied tools: shell execution, network access, file writes.";
+        task.observation = evidence.empty() ? "No indexed source evidence matched this goal."
+                                            : evidence;
+        latest_agent_task_ = task;
+        std::cout << theme_.paint("agent plan:", ConsoleColor::cyan) << " task=" << task.id
+                  << "\n" << task.plan << "\n"
+                  << theme_.paint("agent observation:", ConsoleColor::cyan) << "\n"
+                  << task.observation << '\n';
+        if (!write_agent_trace(*latest_agent_task_)) {
+            std::cout << theme_.paint("warning:", ConsoleColor::yellow)
+                      << " could not persist the agent trace\n";
+        }
+        return chat_with_byte_model("[AGENT TASK]\nGoal: " + task.goal +
+                                    "\nUse only the provided source evidence. State uncertainty.\n"
+                                    "Answer:");
+    }
+
+    bool reflect_on_agent_task(const std::string_view reflection) {
+        if (!latest_agent_task_.has_value()) {
+            std::cout << "agent reflection unavailable: run /agent first\n";
+            return true;
+        }
+        if (reflection.empty()) {
+            std::cout << "Usage: /agent-reflect NOTE\n";
+            return true;
+        }
+        latest_agent_task_->reflection = std::string(reflection);
+        latest_agent_task_->completed = true;
+        if (!write_agent_trace(*latest_agent_task_)) {
+            std::cout << theme_.paint("warning:", ConsoleColor::yellow)
+                      << " could not persist the agent reflection\n";
+            return true;
+        }
+        std::cout << theme_.paint("agent reflection recorded", ConsoleColor::green)
+                  << " task=" << latest_agent_task_->id << '\n';
+        return true;
+    }
+
+    void print_agent_status() const {
+        if (!latest_agent_task_.has_value()) {
+            std::cout << "agent status: no task has run in this session\n";
+            return;
+        }
+        const AgentTask& task = *latest_agent_task_;
+        std::cout << "agent status: task=" << task.id
+                  << " state=" << (task.completed ? "completed" : "awaiting reflection")
+                  << " evidence=" << (task.observation.empty() ? "none" : "captured") << '\n';
+    }
+
     void remember_chat_turn(const std::string_view user_text,
                             const std::string_view response) {
         chat_history_.emplace_back(user_text, response);
@@ -2000,9 +2286,50 @@ private:
         }
     }
 
+    bool ingest_program_file(const std::string_view text) {
+        if (text.empty()) {
+            std::cout << "Usage: /ingest-file PATH\n";
+            return true;
+        }
+        const std::filesystem::path path = resolve_path(text, options_.program_directory);
+        std::string error;
+        if (!program_memory_.ingest(path, error)) {
+            std::cout << theme_.paint("source ingest failed:", ConsoleColor::red)
+                      << ' ' << error << '\n';
+            return true;
+        }
+        std::cout << theme_.paint("source ingested", ConsoleColor::green)
+                  << " files=" << program_memory_.source_count()
+                  << " chunks=" << program_memory_.chunk_count()
+                  << " path=" << path << '\n';
+        return true;
+    }
+
+    void print_program_memory(const std::string_view query) const {
+        if (program_memory_.chunk_count() == 0U) {
+            std::cout << "program memory: no source files ingested\n";
+            return;
+        }
+        std::cout << theme_.paint("program memory:", ConsoleColor::cyan)
+                  << " files=" << program_memory_.source_count()
+                  << " chunks=" << program_memory_.chunk_count() << '\n';
+        if (!query.empty()) {
+            const std::string result = program_memory_.retrieve(query, 768U);
+            std::cout << (result.empty() ? "  no matching source chunk\n" : result);
+        }
+    }
+
     [[nodiscard]] std::string chat_prompt_with_history(
         const std::string_view current_prompt) const {
         std::string prompt;
+        const std::size_t source_budget = std::min<std::size_t>(
+            1024U, byte_model_.model_config().maximum_sequence_length / 2U);
+        if (const std::string source = program_memory_.retrieve(current_prompt, source_budget);
+            !source.empty()) {
+            prompt.append("Relevant source context:\n");
+            prompt.append(source);
+            prompt.push_back('\n');
+        }
         for (const auto& [user_text, response] : chat_history_) {
             prompt.append("User: ");
             prompt.append(user_text);
@@ -2084,6 +2411,23 @@ private:
         if (line == "/train-status") {
             print_byte_model_status();
             return true;
+        }
+        if (command_is(line, "/ingest-file")) {
+            return ingest_program_file(command_argument(line, "/ingest-file"));
+        }
+        if (command_is(line, "/program-memory")) {
+            print_program_memory(command_argument(line, "/program-memory"));
+            return true;
+        }
+        if (command_is(line, "/agent-reflect")) {
+            return reflect_on_agent_task(command_argument(line, "/agent-reflect"));
+        }
+        if (line == "/agent-status") {
+            print_agent_status();
+            return true;
+        }
+        if (command_is(line, "/agent")) {
+            return run_agent_task(command_argument(line, "/agent"));
         }
         if (command_is(line, "/chat")) {
             return chat_with_byte_model(command_argument(line, "/chat"));
@@ -2371,6 +2715,7 @@ private:
                   << " vocab=" << model_config.vocabulary_size
                   << " batch=" << trainer_config.batch_size
                   << " checkpoint=" << options_.transformer_checkpoint_path << '\n'
+                  << "  profile=" << options_.transformer_profile << '\n'
                   << "  sources=" << options_.transformer_data_directory
                   << " bytes_per_file=" << options_.transformer_bytes_per_file
                   << " windows_per_file=" << options_.transformer_windows_per_file
@@ -2885,6 +3230,7 @@ int main(int argc, char* argv[]) {
             argument == "--chat" || argument == "--chat-name" ||
             argument == "--transformer-data-directory" ||
             argument == "--transformer-checkpoint" ||
+            argument == "--transformer-profile" ||
             argument == "--transformer-updates" ||
             argument == "--transformer-bytes-per-file" ||
             argument == "--transformer-windows-per-file" ||
@@ -2945,6 +3291,8 @@ int main(int argc, char* argv[]) {
             config_key = "transformer_data_directory";
         } else if (argument == "--transformer-checkpoint") {
             config_key = "transformer_checkpoint";
+        } else if (argument == "--transformer-profile") {
+            config_key = "transformer_profile";
         } else if (argument == "--transformer-updates") {
             config_key = "transformer_updates";
         } else if (argument == "--transformer-bytes-per-file") {

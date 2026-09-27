@@ -36,10 +36,14 @@ copied or expanded on disk. Compressed sampling uses a bounded decompressed
 skip window by default; increase it with `--compressed-skip-bytes` if broader
 Wikipedia coverage is worth the extra decompression time.
 
+Run `agentari-doctor` before a long pass. It follows the Wikipedia file link
+and reports the number of compressed Wikipedia sources separately from the
+general corpus count, which makes it easy to catch an unmounted data drive.
+
 For an extension not built in, add it to the project-level
 `agentari-training-formats.txt`, one extension per line. The automated start
-command passes this file to the trainer, and it is reread whenever the corpus
-is rescanned.
+command passes this file to the trainer. Sources are snapshotted at startup,
+so restart the trainer after adding corpus files or extensions.
 
 The downloaded multilingual code slice is documented in
 [`CODE_CORPUS.md`](CODE_CORPUS.md). Its raw parquet files stay under the
@@ -55,8 +59,10 @@ agentari-train-status
 agentari-train-stop
 ```
 
-The start command resumes the newest available checkpoint, samples continuously,
-and writes status/log files under:
+The start command defaults to the balanced `context-512` profile, resumes the
+checkpoint in that profile's own run directory (or an explicit
+`AGENTARI_TRAIN_CHECKPOINT`), samples continuously, and writes
+status/log files under:
 
 ```text
 /var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/automated/
@@ -73,6 +79,27 @@ agentari-train-start --sample-bytes 65536 --updates-per-cycle 25 \
 agentari-train-status
 ```
 
+Each run writes `run-manifest.txt`, `training-sources.txt`, and
+`validation-sources.txt`. Paths containing `/validation/`, `/valid/`, `/test/`,
+`/eval/`, or `/evaluation/` are excluded from training and used only for a
+periodic held-out loss measurement. The current `validation_loss` appears in
+`agentari-train-status`; `-1` means no evaluation was performed that cycle.
+For repeatable experiments, pass a seed and keep a profile/run directory pair
+together:
+
+```bash
+AGENTARI_TRAIN_PROFILE=long-context \
+AGENTARI_TRAIN_RUN_ROOT=/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/long-context \
+agentari-train-start --seed 424242 --evaluation-every-cycles 100
+```
+
+The 512-token baseline has dedicated commands and a dedicated checkpoint
+directory. Start it with `agentari-train-512`; open its compatible console with
+`agentari-512`. This profile has four 128-wide Transformer layers and about one
+million parameters. It is a controlled context experiment, not enough on its
+own to guarantee ChatGPT-like capability.
+
 Useful environment overrides are `AGENTARI_TRAIN_CORPUS_ROOT`,
 `AGENTARI_TRAIN_RUN_ROOT`, `AGENTARI_TRAIN_CHECKPOINT`,
-`AGENTARI_STORAGE_ROOT`, and `AGENTARI_PROJECT_ROOT`.
+`AGENTARI_TRAIN_PROFILE`, `AGENTARI_STORAGE_ROOT`, and
+`AGENTARI_PROJECT_ROOT`.

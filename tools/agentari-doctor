@@ -70,10 +70,11 @@ else
     CORPUS_ROOT="$PROJECT_ROOT/examples"
 fi
 if [[ -d "$CORPUS_ROOT" ]]; then
-    SOURCE_COUNT="$(find "$CORPUS_ROOT" -type f \( \
+    SOURCE_COUNT="$(find -L "$CORPUS_ROOT" -type f \( \
         -name '*.txt' -o -name '*.md' -o -name '*.c' -o -name '*.h' -o \
         -name '*.cpp' -o -name '*.hpp' -o -name '*.py' -o -name '*.js' -o \
         -name '*.rs' -o -name '*.go' -o -name '*.java' -o -name '*.json' \
+        -o -name '*.bz2' -o -name '*.gz' -o -name '*.xz' -o -name '*.xml' \
     \) -print 2>/dev/null | wc -l)"
     if [[ "$SOURCE_COUNT" -gt 0 ]]; then
         report corpus "ok ($SOURCE_COUNT supported files under $CORPUS_ROOT)"
@@ -84,6 +85,20 @@ if [[ -d "$CORPUS_ROOT" ]]; then
 else
     report corpus "missing ($CORPUS_ROOT)"
     failures=$((failures + 1))
+fi
+
+WIKIPEDIA_ROOT="$CORPUS_ROOT/wikipedia"
+if [[ -d "$WIKIPEDIA_ROOT" ]]; then
+    WIKIPEDIA_COUNT="$(find -L "$WIKIPEDIA_ROOT" -type f \( \
+        -name '*.bz2' -o -name '*.gz' -o -name '*.xz' -o -name '*.xml' \
+    \) -print 2>/dev/null | wc -l)"
+    if [[ "$WIKIPEDIA_COUNT" -gt 0 ]]; then
+        report wikipedia "ok ($WIKIPEDIA_COUNT compressed source(s) under $WIKIPEDIA_ROOT)"
+    else
+        report wikipedia "optional not found under $WIKIPEDIA_ROOT"
+    fi
+else
+    report wikipedia "optional directory not present under $CORPUS_ROOT"
 fi
 
 if [[ -n "${AGENTARI_TRAINING_ROOT:-}" ]]; then

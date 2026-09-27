@@ -46,6 +46,21 @@ struct ByteTrainingReport {
     bool timed_out{false};
 };
 
+// Evaluation intentionally shares the loss function and window construction
+// with training, while never updating weights, optimizer state, or checkpoints.
+struct ByteEvaluationConfig {
+    std::vector<std::filesystem::path> source_files;
+    std::size_t maximum_bytes_per_file{65536U};
+    std::size_t maximum_windows_per_file{16U};
+};
+
+struct ByteEvaluationReport {
+    std::size_t example_count{0U};
+    std::size_t token_count{0U};
+    std::size_t source_bytes{0U};
+    float mean_loss{0.0F};
+};
+
 class ByteLanguageModel {
 public:
     ByteLanguageModel();
@@ -53,9 +68,15 @@ public:
 
     [[nodiscard]] static TransformerConfig default_model_config();
     [[nodiscard]] static TrainerConfig default_trainer_config();
+    // "legacy" preserves the original 128-token checkpoint configuration.
+    // "context-512", "long-context", and "ambitious" are isolated larger
+    // experiments with incompatible checkpoint shapes.
+    [[nodiscard]] static TransformerConfig model_config_for_profile(std::string_view profile);
+    [[nodiscard]] static TrainerConfig trainer_config_for_profile(std::string_view profile);
 
     [[nodiscard]] ByteTrainingReport train(const ByteTrainingConfig& config,
                                            std::atomic_bool& stop_requested);
+    [[nodiscard]] ByteEvaluationReport evaluate(const ByteEvaluationConfig& config) const;
     void save_checkpoint(const std::string& path) const;
     void load_checkpoint(const std::string& path);
 

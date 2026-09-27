@@ -21,6 +21,10 @@ If the mechanical-drive corpus is not mounted, the trainer and console use
 `AGENTARI_TRAIN_CORPUS_ROOT` and `AGENTARI_TRAIN_RUN_ROOT` to relocate those
 paths without editing the source.
 
+The doctor follows corpus symlinks and reports the compressed Wikipedia dump
+separately. The trainer discovers that dump under `TrainingData/wikipedia/` and
+samples bounded decompressed windows from it; it does not need an expanded copy.
+
 `agentari-train-start` runs in the background, samples random files and byte
 windows from the mechanical-drive corpus, resumes the newest checkpoint, and
 writes an atomic checkpoint after each cycle. The default worker setting (`0`)

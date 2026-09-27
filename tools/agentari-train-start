@@ -18,6 +18,7 @@ Environment overrides:
   AGENTARI_TRAIN_CORPUS_ROOT  Recursive training corpus
   AGENTARI_TRAIN_RUN_ROOT     Checkpoint, status, and log directory
   AGENTARI_TRAIN_CHECKPOINT   Explicit checkpoint to resume/write
+  AGENTARI_TRAIN_PROFILE      Profile; defaults to context-512
 EOF
     exit 0
 fi
@@ -44,10 +45,10 @@ if [[ -z "$AGENTARI_TRAINER" ]]; then
     exit 127
 fi
 
-AGENTARI_CHECKPOINT="${AGENTARI_TRAIN_CHECKPOINT:-$(agentari_latest_checkpoint)}"
-if [[ -z "$AGENTARI_CHECKPOINT" ]]; then
-    AGENTARI_CHECKPOINT="$AGENTARI_TRAIN_RUN_ROOT/byte-transformer-automated.checkpoint"
-fi
+# A profile's checkpoint shape must match exactly. Do not silently choose the
+# newest checkpoint from a different experiment; resume an external one only
+# when the caller explicitly supplies AGENTARI_TRAIN_CHECKPOINT.
+AGENTARI_CHECKPOINT="${AGENTARI_TRAIN_CHECKPOINT:-$AGENTARI_TRAIN_RUN_ROOT/byte-transformer-automated.checkpoint}"
 
 AGENTARI_COMMAND=(
     "$AGENTARI_TRAINER"
@@ -57,6 +58,7 @@ AGENTARI_COMMAND=(
     --status "$AGENTARI_TRAIN_STATUS_FILE"
     --log "$AGENTARI_TRAIN_LOG_FILE"
     --formats "$AGENTARI_PROJECT_ROOT/agentari-training-formats.txt"
+    --model-profile "$AGENTARI_TRAIN_PROFILE"
 )
 AGENTARI_COMMAND+=("$@")
 

@@ -10,10 +10,36 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
 Usage: agentari-train-status
 
 Prints the background trainer process state and the latest structured status
-file. It does not contact a network or modify training data.
+file. While a sampled source is being trained, it also reports the last
+completed cycle from the append-only trainer log. It does not contact a
+network or modify training data.
 EOF
     exit 0
 fi
+
+print_last_completed_cycle() {
+    [[ -r "$AGENTARI_TRAIN_LOG_FILE" ]] || return 0
+    awk '
+        /cycle=[0-9]+ updates=[0-9]+ total_updates=[0-9]+ loss=/ {
+            cycle = updates = total_updates = loss = ""
+            for (field_index = 1; field_index <= NF; ++field_index) {
+                split($field_index, pair, "=")
+                if (pair[1] == "cycle") cycle = pair[2]
+                else if (pair[1] == "updates") updates = pair[2]
+                else if (pair[1] == "total_updates") total_updates = pair[2]
+                else if (pair[1] == "loss") loss = pair[2]
+            }
+        }
+        END {
+            if (cycle != "") {
+                print "last_completed_cycle=" cycle
+                print "last_completed_updates=" updates
+                print "last_completed_total_updates=" total_updates
+                print "last_completed_loss=" loss
+            }
+        }
+    ' "$AGENTARI_TRAIN_LOG_FILE"
+}
 
 AGENTARI_PID="$(agentari_read_pid)"
 if agentari_pid_alive "$AGENTARI_PID"; then
@@ -24,6 +50,9 @@ fi
 if [[ -f "$AGENTARI_TRAIN_STATUS_FILE" ]]; then
     if agentari_pid_alive "$(awk -F= '$1 == "pid" {print $2; exit}' "$AGENTARI_TRAIN_STATUS_FILE")"; then
         sed '/^AGENTARI_TRAINER_STATUS_V1$/d' "$AGENTARI_TRAIN_STATUS_FILE"
+        if [[ "$(awk -F= '$1 == "cycle_updates" {print $2; exit}' "$AGENTARI_TRAIN_STATUS_FILE")" == 0 ]]; then
+            print_last_completed_cycle
+        fi
     else
         sed '/^AGENTARI_TRAINER_STATUS_V1$/d; s/^state=running$/state=stale (process no longer exists)/' \
             "$AGENTARI_TRAIN_STATUS_FILE"

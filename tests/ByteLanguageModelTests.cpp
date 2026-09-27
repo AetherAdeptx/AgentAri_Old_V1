@@ -80,6 +80,19 @@ void byte_model_trains_stops_and_resumes() {
     require(std::isfinite(report.mean_loss), "byte-model loss is not finite");
     require(std::filesystem::exists(checkpoint), "byte-model checkpoint was not written");
 
+    const std::size_t updates_before_evaluation = model.optimizer_update_count();
+    ByteEvaluationConfig evaluation;
+    evaluation.source_files = {source};
+    evaluation.maximum_bytes_per_file = 256U;
+    evaluation.maximum_windows_per_file = 2U;
+    const ByteEvaluationReport evaluation_report = model.evaluate(evaluation);
+    require(evaluation_report.example_count > 0U && evaluation_report.token_count > 0U,
+            "byte-model evaluation did not produce examples");
+    require(std::isfinite(evaluation_report.mean_loss),
+            "byte-model evaluation loss is not finite");
+    require(model.optimizer_update_count() == updates_before_evaluation,
+            "byte-model evaluation unexpectedly changed optimizer state");
+
     ByteLanguageModel restored(tiny_model_config(), tiny_trainer_config());
     restored.load_checkpoint(checkpoint.string());
     require(restored.optimizer_update_count() == report.optimizer_updates,

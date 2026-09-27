@@ -102,8 +102,14 @@ struct TrainerOptions final {
     std::size_t updates_per_cycle{10U};
     std::size_t cycle_delay_milliseconds{100U};
     std::size_t compressed_skip_bytes{16U * 1024U * 1024U};
+    std::size_t evaluation_every_cycles{100U};
+    std::size_t validation_file_count{4U};
+    std::size_t validation_bytes{65536U};
+    std::size_t validation_windows_per_file{16U};
     std::size_t workers{0U};
     std::size_t max_cpu_usage_percent{100U};
+    std::uint64_t random_seed{0U};
+    std::string model_profile{"legacy"};
     bool include_compressed{true};
 };
 
@@ -116,6 +122,7 @@ struct TrainerStatus final {
     std::size_t sample_bytes{0U};
     std::size_t source_offset{0U};
     float loss{0.0F};
+    float validation_loss{-1.0F};
     std::filesystem::path source{};
     std::filesystem::path checkpoint{};
     std::string message{};
@@ -222,7 +229,23 @@ bool is_supported_text(const std::filesystem::path& path,
            std::find(custom.begin(), custom.end(), extension) != custom.end();
 }
 
-std::vector<std::filesystem::path> discover_sources(const TrainerOptions& options) {
+bool is_held_out_path(const std::filesystem::path& path) {
+    std::string normalized = path.generic_string();
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                   [](const unsigned char value) {
+                       return static_cast<char>(std::tolower(value));
+                   });
+    static constexpr std::string_view held_out_segments[] = {
+        "/validation/", "/valid/", "/test/", "/eval/", "/evaluation/",
+    };
+    return std::any_of(std::begin(held_out_segments), std::end(held_out_segments),
+                       [&normalized](const std::string_view segment) {
+                           return normalized.find(segment) != std::string::npos;
+                       });
+}
+
+std::vector<std::filesystem::path> discover_sources(const TrainerOptions& options,
+                                                     const bool held_out) {
     std::vector<std::filesystem::path> sources;
     std::error_code error;
     if (!std::filesystem::is_directory(options.corpus_root, error)) {
@@ -245,12 +268,64 @@ std::vector<std::filesystem::path> discover_sources(const TrainerOptions& option
             error.clear();
             continue;
         }
-        if (is_supported_text(entry.path(), options.include_compressed, custom)) {
+        if (is_supported_text(entry.path(), options.include_compressed, custom) &&
+            is_held_out_path(entry.path()) == held_out) {
             sources.push_back(entry.path());
         }
     }
     std::sort(sources.begin(), sources.end());
     return sources;
+}
+
+bool write_source_manifest(const std::filesystem::path& path,
+                           const std::vector<std::filesystem::path>& sources) {
+    std::ofstream output(path, std::ios::out | std::ios::trunc);
+    if (!output) {
+        return false;
+    }
+    for (const auto& source : sources) {
+        output << source.string() << '\n';
+    }
+    return output.good();
+}
+
+bool write_run_manifest(const std::filesystem::path& path,
+                        const TrainerOptions& options,
+                        const std::uint64_t seed,
+                        const std::size_t training_source_count,
+                        const std::size_t validation_source_count,
+                        const agentari::nn::ByteLanguageModel& model) {
+    std::ofstream output(path, std::ios::out | std::ios::trunc);
+    if (!output) {
+        return false;
+    }
+    const auto& model_config = model.model_config();
+    const auto& trainer_config = model.trainer_config();
+    output << "AGENTARI_RUN_MANIFEST_V1\n"
+           << "profile=" << options.model_profile << '\n'
+           << "seed=" << seed << '\n'
+           << "corpus=" << options.corpus_root.string() << '\n'
+           << "checkpoint=" << options.checkpoint_path.string() << '\n'
+           << "training_source_count=" << training_source_count << '\n'
+           << "validation_source_count=" << validation_source_count << '\n'
+           << "sample_bytes=" << options.sample_bytes << '\n'
+           << "windows_per_sample=" << options.windows_per_sample << '\n'
+           << "updates_per_cycle=" << options.updates_per_cycle << '\n'
+           << "evaluation_every_cycles=" << options.evaluation_every_cycles << '\n'
+           << "validation_file_count=" << options.validation_file_count << '\n'
+           << "validation_bytes=" << options.validation_bytes << '\n'
+           << "validation_windows_per_file=" << options.validation_windows_per_file << '\n'
+           << "vocabulary_size=" << model_config.vocabulary_size << '\n'
+           << "maximum_sequence_length=" << model_config.maximum_sequence_length << '\n'
+           << "model_dimension=" << model_config.model_dimension << '\n'
+           << "layer_count=" << model_config.layer_count << '\n'
+           << "attention_head_count=" << model_config.attention_head_count << '\n'
+           << "key_value_head_count=" << model_config.key_value_head_count << '\n'
+           << "feed_forward_dimension=" << model_config.feed_forward_dimension << '\n'
+           << "batch_size=" << trainer_config.batch_size << '\n'
+           << "learning_rate=" << trainer_config.learning_rate << '\n'
+           << "parameter_count=" << model.parameter_count() << '\n';
+    return output.good();
 }
 
 enum class SourceKind : std::size_t {
@@ -444,6 +519,7 @@ bool write_status(const std::filesystem::path& path, const TrainerStatus& status
            << "sample_bytes=" << status.sample_bytes << '\n'
            << "source_offset=" << status.source_offset << '\n'
            << "loss=" << std::setprecision(8) << status.loss << '\n'
+           << "validation_loss=" << std::setprecision(8) << status.validation_loss << '\n'
            << "source=" << status.source.string() << '\n'
            << "checkpoint=" << status.checkpoint.string() << '\n'
            << "message=" << status.message << '\n';
@@ -483,8 +559,14 @@ void print_usage(const char* program) {
               << "  --updates-per-cycle N         Optimizer updates per cycle\n"
               << "  --cycle-delay-ms N            Pause between cycles\n"
               << "  --compressed-skip-bytes N     Random decompressed skip bound\n"
+              << "  --evaluation-every-cycles N   Held-out evaluation frequency (0 disables)\n"
+              << "  --validation-file-count N     Held-out files per evaluation\n"
+              << "  --validation-bytes N          Prefix bytes per held-out file\n"
+              << "  --validation-windows N        Windows per held-out file\n"
+              << "  --seed N                      Deterministic source-selection seed\n"
               << "  --workers N                  Worker threads (0 = logical CPUs minus two)\n"
               << "  --max-cpu-usage PCT          Cap the worker-thread budget\n"
+              << "  --model-profile NAME         legacy, context-512, long-context, or ambitious\n"
               << "  --no-compressed               Ignore .bz2/.gz/.xz sources\n"
               << "  --help                        Show this help\n";
 }
@@ -506,6 +588,10 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
             }
             if (argument == "--no-compressed") {
                 options.include_compressed = false;
+                continue;
+            }
+            if (argument == "--model-profile") {
+                options.model_profile = std::string(next_value(index, argument));
                 continue;
             }
             if (argument == "--corpus") {
@@ -536,6 +622,16 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                     options.cycle_delay_milliseconds = value;
                 } else if (argument == "--compressed-skip-bytes") {
                     options.compressed_skip_bytes = value;
+                } else if (argument == "--evaluation-every-cycles") {
+                    options.evaluation_every_cycles = value;
+                } else if (argument == "--validation-file-count") {
+                    options.validation_file_count = value;
+                } else if (argument == "--validation-bytes") {
+                    options.validation_bytes = value;
+                } else if (argument == "--validation-windows") {
+                    options.validation_windows_per_file = value;
+                } else if (argument == "--seed") {
+                    options.random_seed = static_cast<std::uint64_t>(value);
                 } else if (argument == "--workers") {
                     options.workers = value;
                 } else if (argument == "--max-cpu-usage") {
@@ -550,8 +646,9 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
         return false;
     }
     if (options.sample_bytes < 2U || options.windows_per_sample == 0U ||
-        options.updates_per_cycle == 0U) {
-        std::cerr << "sample-bytes must be at least 2; windows and updates must be positive\n";
+        options.updates_per_cycle == 0U || options.validation_file_count == 0U ||
+        options.validation_bytes < 2U || options.validation_windows_per_file == 0U) {
+        std::cerr << "sample-bytes and validation-bytes must be at least 2; window, file, and update limits must be positive\n";
         return false;
     }
     if (options.max_cpu_usage_percent == 0U || options.max_cpu_usage_percent > 100U) {
@@ -632,31 +729,55 @@ int main(int argc, char** argv) {
     (void)write_status(options.status_path, status);
     append_log(options.log_path,
                "trainer started corpus=" + options.corpus_root.string() +
+                   " profile=" + options.model_profile +
                    " workers=" + std::to_string(agentari::parallel::default_worker_count()) +
                    " max_cpu_usage=" + std::to_string(options.max_cpu_usage_percent));
 
     try {
-        agentari::nn::ByteLanguageModel model;
+        agentari::nn::ByteLanguageModel model(
+            agentari::nn::ByteLanguageModel::model_config_for_profile(options.model_profile),
+            agentari::nn::ByteLanguageModel::trainer_config_for_profile(options.model_profile));
         if (std::filesystem::is_regular_file(options.checkpoint_path, error)) {
             model.load_checkpoint(options.checkpoint_path.string());
             status.total_updates = model.optimizer_update_count();
             status.message = "checkpoint loaded";
         }
 
+        const std::vector<std::filesystem::path> training_sources = discover_sources(options, false);
+        const std::vector<std::filesystem::path> validation_sources = discover_sources(options, true);
+        if (training_sources.empty()) {
+            throw std::runtime_error("no supported training text sources found under " +
+                                     options.corpus_root.string());
+        }
+        const std::uint64_t effective_seed = options.random_seed != 0U
+                                                 ? options.random_seed
+                                                 : static_cast<std::uint64_t>(
+                                                       std::chrono::steady_clock::now()
+                                                           .time_since_epoch()
+                                                           .count()) ^
+                                                       status.process_id;
+        if (!write_source_manifest(options.run_directory / "training-sources.txt",
+                                   training_sources) ||
+            !write_source_manifest(options.run_directory / "validation-sources.txt",
+                                   validation_sources) ||
+            !write_run_manifest(options.run_directory / "run-manifest.txt", options,
+                                effective_seed, training_sources.size(),
+                                validation_sources.size(), model)) {
+            throw std::runtime_error("could not write trainer provenance manifest");
+        }
+        append_log(options.log_path,
+                   "corpus discovered training_sources=" +
+                       std::to_string(training_sources.size()) +
+                       " validation_sources=" + std::to_string(validation_sources.size()) +
+                       " seed=" + std::to_string(effective_seed));
+
         std::atomic_bool stop_requested{false};
         SignalBridge signal_bridge(stop_requested);
-        std::mt19937_64 random(
-            static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
-            status.process_id);
+        std::mt19937_64 random(effective_seed);
         const std::filesystem::path sample_path = options.run_directory / "sample.bin";
 
         while (!stop_requested.load(std::memory_order_acquire)) {
-            const std::vector<std::filesystem::path> sources = discover_sources(options);
-            if (sources.empty()) {
-                throw std::runtime_error("no supported text sources found under " +
-                                         options.corpus_root.string());
-            }
-            const std::filesystem::path source = choose_source(sources, random);
+            const std::filesystem::path source = choose_source(training_sources, random);
             std::size_t source_offset = 0U;
             const std::vector<std::size_t> sample =
                 sample_source(source, options, random, source_offset);
@@ -686,6 +807,21 @@ int main(int argc, char** argv) {
             status.cycle_updates = report.optimizer_updates;
             status.total_updates = model.optimizer_update_count();
             status.loss = report.mean_loss;
+            status.validation_loss = -1.0F;
+            if (!report.stopped && !validation_sources.empty() &&
+                options.evaluation_every_cycles > 0U &&
+                status.cycle % options.evaluation_every_cycles == 0U) {
+                const std::size_t evaluation_count = std::min(
+                    options.validation_file_count, validation_sources.size());
+                agentari::nn::ByteEvaluationConfig evaluation;
+                evaluation.source_files.assign(validation_sources.begin(),
+                                               validation_sources.begin() +
+                                                   static_cast<std::ptrdiff_t>(evaluation_count));
+                evaluation.maximum_bytes_per_file = options.validation_bytes;
+                evaluation.maximum_windows_per_file = options.validation_windows_per_file;
+                const agentari::nn::ByteEvaluationReport validation = model.evaluate(evaluation);
+                status.validation_loss = validation.mean_loss;
+            }
             status.message = report.stopped ? "stop requested at update boundary" : "cycle complete";
             (void)write_status(options.status_path, status);
             std::ostringstream log_line;
@@ -693,6 +829,10 @@ int main(int argc, char** argv) {
                      << " total_updates=" << status.total_updates << " loss=" << std::fixed
                      << std::setprecision(6) << report.mean_loss << " source=" << source.string()
                      << " offset=" << source_offset;
+            if (status.validation_loss >= 0.0F) {
+                log_line << " validation_loss=" << std::setprecision(6)
+                         << status.validation_loss;
+            }
             append_log(options.log_path, log_line.str());
 
             for (std::size_t delay = 0U;
