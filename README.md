@@ -87,8 +87,9 @@ to force plain output. The screen is redrawn with status and modes at the top
 and a bounded output history below it. In a terminal, `a`/Up and `z`/Down
 followed by Enter scroll older/newer output, `/search TEXT` filters the viewport, and
 `/clear-search` restores the full history. `Ctrl-X` requests cooperative
-cancellation of the current console task, while `Ctrl-C` flushes the readable
-state journal without exiting. `/save` performs the same flush explicitly.
+cancellation of the current console task. Ctrl-P cycles the eight palettes and
+Ctrl-R cycles reasoning levels 0–3. `Ctrl-C` flushes the readable state journal
+without exiting. `/save` performs the same flush explicitly.
 
 Then enter:
 

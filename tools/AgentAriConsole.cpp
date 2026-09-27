@@ -158,6 +158,9 @@ public:
 
     [[nodiscard]] bool enabled() const noexcept { return enabled_; }
     [[nodiscard]] std::size_t scheme() const noexcept { return scheme_; }
+    void set_scheme(const std::size_t scheme) noexcept {
+        scheme_ = std::clamp<std::size_t>(scheme, 1U, 8U);
+    }
 
     [[nodiscard]] std::string_view code(const ConsoleColor color) const noexcept {
         if (!enabled_) {
@@ -266,8 +269,9 @@ void print_usage(const char* program) {
               << "  /save                         Flush the readable state journal\n"
               << "  /quit                         End the session\n\n"
               << "Plain text is treated as /learn TEXT. QUALITY and CONF are clamped by the learner.\n"
-              << "In a terminal, a/z or Up/Down scroll output and /search TEXT filters it. Ctrl-X requests\n"
-              << "cooperative cancellation; Ctrl-C flushes the state journal.\n";
+              << "In a terminal, a/z or Up/Down scroll output, Ctrl-P cycles palettes, Ctrl-R cycles\n"
+              << "reasoning levels, and /search TEXT filters it. Ctrl-X requests cooperative cancellation;\n"
+              << "Ctrl-C flushes the state journal.\n";
 }
 
 bool parse_size(const std::string_view value, std::size_t& result) {
@@ -1064,6 +1068,12 @@ private:
 };
 
 class ConsoleSession final {
+    enum class InputReadResult : std::uint8_t {
+        line,
+        redraw,
+        end_of_input,
+    };
+
 public:
     explicit ConsoleSession(ConsoleOptions options)
         : options_(std::move(options)),
@@ -1106,12 +1116,13 @@ public:
         std::string line;
         while (true) {
             service_pending_controls();
-            if (!std::getline(std::cin, line)) {
+            const InputReadResult input_result = read_input_line(line);
+            if (input_result == InputReadResult::end_of_input) {
                 service_pending_controls();
-                if (std::cin.eof()) {
-                    break;
-                }
-                std::cin.clear();
+                break;
+            }
+            if (input_result == InputReadResult::redraw) {
+                service_pending_controls();
                 if (interactive_) {
                     render_screen();
                 }
@@ -1168,6 +1179,118 @@ private:
     std::size_t command_count_{0U};
 
     static constexpr std::string_view state_header = "AGENTARI_CONSOLE_STATE_V1";
+
+    void cycle_palette() {
+        options_.color_scheme = options_.color_scheme >= 8U
+                                    ? 1U
+                                    : options_.color_scheme + 1U;
+        theme_.set_scheme(options_.color_scheme);
+        append_output("  palette switched to " + std::to_string(options_.color_scheme) +
+                      "\n");
+    }
+
+    void cycle_reasoning_level() {
+        options_.reasoning_level = (options_.reasoning_level + 1U) % 4U;
+        append_output("  reasoning level switched to " +
+                      std::to_string(options_.reasoning_level) + "\n");
+    }
+
+    InputReadResult read_input_line(std::string& line) {
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+        if (!interactive_) {
+            return std::getline(std::cin, line) ? InputReadResult::line
+                                                : InputReadResult::end_of_input;
+        }
+
+        RawTerminal terminal;
+        if (!terminal.activate()) {
+            return std::getline(std::cin, line) ? InputReadResult::line
+                                                : InputReadResult::end_of_input;
+        }
+        line.clear();
+        for (;;) {
+            char value = '\0';
+            const ssize_t count = ::read(STDIN_FILENO, &value, 1U);
+            if (count == 0) {
+                return InputReadResult::end_of_input;
+            }
+            if (count < 0) {
+                if (errno == EINTR && console_save_requested != 0) {
+                    terminal.restore();
+                    return InputReadResult::redraw;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                return InputReadResult::end_of_input;
+            }
+
+            if (value == '\x10' || value == '\x12') {
+                terminal.restore();
+                if (value == '\x10') {
+                    cycle_palette();
+                } else {
+                    cycle_reasoning_level();
+                }
+                render_screen();
+                if (!terminal.activate()) {
+                    return InputReadResult::redraw;
+                }
+                if (!line.empty()) {
+                    std::cout << line << std::flush;
+                }
+                continue;
+            }
+
+            if (value == '\033') {
+                char bracket = '\0';
+                char direction = '\0';
+                if (read_terminal_byte(bracket, 100) && bracket == '[' &&
+                    read_terminal_byte(direction, 100) &&
+                    (direction == 'A' || direction == 'B')) {
+                    terminal.restore();
+                    scroll_output(direction == 'A');
+                    render_screen();
+                    if (!terminal.activate()) {
+                        return InputReadResult::redraw;
+                    }
+                    if (!line.empty()) {
+                        std::cout << line << std::flush;
+                    }
+                }
+                continue;
+            }
+
+            if (value == '\r' || value == '\n') {
+                std::cout << "\r\n" << std::flush;
+                return InputReadResult::line;
+            }
+            if (value == '\b' || static_cast<unsigned char>(value) == 127U) {
+                if (!line.empty()) {
+                    line.pop_back();
+                    std::cout << "\b \b" << std::flush;
+                }
+                continue;
+            }
+            if (value == '\x04' && line.empty()) {
+                return InputReadResult::end_of_input;
+            }
+            if (value == '\x15') {
+                line.clear();
+                std::cout << "\r\033[K" << theme_.paint("agentari> ", ConsoleColor::magenta)
+                          << std::flush;
+                continue;
+            }
+            if (static_cast<unsigned char>(value) >= 32U || value == '\t') {
+                line.push_back(value);
+                std::cout.put(value).flush();
+            }
+        }
+#else
+        return std::getline(std::cin, line) ? InputReadResult::line
+                                            : InputReadResult::end_of_input;
+#endif
+    }
 
     bool open_output_dump() {
         if (!options_.dump_output) {
@@ -1411,7 +1534,8 @@ private:
             }
         }
         std::cout << theme_.paint("  controls", ConsoleColor::cyan)
-                  << " a/Up older, z/Down newer | /help /save /search TEXT /quit | Ctrl-C=save\n"
+                  << " a/Up older, z/Down newer | Ctrl-P palette | Ctrl-R reasoning\n"
+                  << "  /help /save /search TEXT /quit | Ctrl-C=save\n"
                   << theme_.paint("agentari> ", ConsoleColor::magenta) << std::flush;
     }
 

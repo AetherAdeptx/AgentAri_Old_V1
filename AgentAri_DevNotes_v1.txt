@@ -497,9 +497,11 @@ is deliberately not implemented yet.
 The interactive screen redraws a bright ANSI Lite-Brite-style header, status
 bar, runtime modes, and a bounded output viewport. Terminal dimensions are
 queried on each redraw. `a`/Up and `z`/Down followed by Enter scroll the
-viewport, `/search TEXT` filters it, and `/clear-search` resets the filter. Ctrl-X remains
-cooperative cancellation for active work and Ctrl-C requests a normal state
-flush. `--color-scheme 1..8` selects one of eight bright palettes.
+viewport, `/search TEXT` filters it, and `/clear-search` resets the filter. In
+the live TTY input reader Ctrl-P cycles the eight palettes and Ctrl-R cycles
+reasoning levels 0 through 3. Ctrl-X remains cooperative cancellation for
+active work and Ctrl-C requests a normal state flush. `--color-scheme 1..8`
+selects the initial bright palette.
 
 The new reasoning, learning, memory-compression, logging, verbose-diagnostic,
 and output-dump switches are intentionally safe at this stage. Learning level
