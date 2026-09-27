@@ -283,6 +283,18 @@ target_compile_options(agentari-console PRIVATE
     -Wshadow
 )
 
+add_executable(agentari-trainer
+    tools/AgentAriCorpusTrainer.cpp
+)
+target_link_libraries(agentari-trainer PRIVATE agentari-nn)
+target_compile_options(agentari-trainer PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wconversion
+    -Wshadow
+)
+
 add_executable(agentari-teacher-demo
     tools/TeacherFeedbackDemo.cpp
 )

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+
+AGENTARI_PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-/var/home/Ari/Codex/AI/Projects/AgentAri}"
+AGENTARI_STORAGE_ROOT="${AGENTARI_STORAGE_ROOT:-/var/mnt/Storage/AI-Data/AgentAri}"
+AGENTARI_TRAIN_CORPUS_ROOT="${AGENTARI_TRAIN_CORPUS_ROOT:-$AGENTARI_STORAGE_ROOT/TrainingData}"
+AGENTARI_TRAIN_RUN_ROOT="${AGENTARI_TRAIN_RUN_ROOT:-$AGENTARI_STORAGE_ROOT/TrainingRuns/automated}"
+AGENTARI_TRAIN_PID_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.pid"
+AGENTARI_TRAIN_STATUS_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.status"
+AGENTARI_TRAIN_LOG_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.log"
+AGENTARI_TRAIN_STDOUT_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.stdout.log"
+
+agentari_latest_trainer() {
+    find "$AGENTARI_PROJECT_ROOT" -type f -name agentari-trainer -perm -111 \
+        -printf '%T@ %p\n' 2>/dev/null | sort -nr | sed -n '1s/^[^ ]* //p'
+}
+
+agentari_latest_checkpoint() {
+    find "$AGENTARI_STORAGE_ROOT/TrainingRuns" -type f -name '*.checkpoint' \
+        -printf '%T@ %p\n' 2>/dev/null | sort -nr | sed -n '1s/^[^ ]* //p'
+}
+
+agentari_read_pid() {
+    if [[ -f "$AGENTARI_TRAIN_PID_FILE" ]]; then
+        tr -d '[:space:]' < "$AGENTARI_TRAIN_PID_FILE"
+    fi
+}
+
+agentari_pid_alive() {
+    local process_id="$1"
+    [[ "$process_id" =~ ^[0-9]+$ ]] && kill -0 "$process_id" 2>/dev/null
+}

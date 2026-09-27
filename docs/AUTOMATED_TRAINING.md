@@ -1,0 +1,58 @@
+# Automated corpus training
+
+AgentAri has a resumable corpus trainer that samples a new source file and a
+new byte window on every training cycle. The corpus root on this machine is:
+
+```text
+/var/mnt/Storage/AI-Data/AgentAri/TrainingData
+```
+
+It is organized without duplicating the large source files:
+
+```text
+TrainingData/
+  books/fiction/
+  books/science/
+  books/computing/
+  other/conversations/
+  other/dictionaries/
+  wikipedia/
+```
+
+Add new `.txt`, `.text`, `.md`, `.markdown`, `.html`, `.htm`, `.xml`, `.json`,
+`.jsonl`, `.csv`, `.tsv`, `.log`, `.cha`, `.yaml`, or `.yml` files anywhere
+under `TrainingData`. They are discovered on the next cycle; no manifest edit
+is required. `.bz2`, `.gz`, and `.xz` sources are also supported. Wikipedia is
+kept compressed and sampled through its decompressor so the full dump is not
+copied or expanded on disk. Compressed sampling uses a bounded decompressed
+skip window by default; increase it with `--compressed-skip-bytes` if broader
+Wikipedia coverage is worth the extra decompression time.
+
+## Control commands
+
+```bash
+agentari-train-start
+agentari-train-status
+agentari-train-stop
+```
+
+The start command resumes the newest available checkpoint, samples continuously,
+and writes status/log files under:
+
+```text
+/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/automated/
+```
+
+Stopping waits for a safe optimizer-update boundary. The checkpoint is kept,
+so running `agentari-train-start` again resumes training rather than resetting
+the model. The default cycle is small and inspectable; optional arguments can
+be passed through the start command:
+
+```bash
+agentari-train-start --sample-bytes 65536 --updates-per-cycle 10
+agentari-train-status
+```
+
+Useful environment overrides are `AGENTARI_TRAIN_CORPUS_ROOT`,
+`AGENTARI_TRAIN_RUN_ROOT`, `AGENTARI_TRAIN_CHECKPOINT`,
+`AGENTARI_STORAGE_ROOT`, and `AGENTARI_PROJECT_ROOT`.

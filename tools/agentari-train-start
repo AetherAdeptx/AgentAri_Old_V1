@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=agentari-train-common
+source "$SCRIPT_DIRECTORY/agentari-train-common"
+
+if [[ ! -d "$AGENTARI_TRAIN_CORPUS_ROOT" ]]; then
+    printf '%s\n' "Training corpus not found: $AGENTARI_TRAIN_CORPUS_ROOT" >&2
+    exit 1
+fi
+
+mkdir -p "$AGENTARI_TRAIN_RUN_ROOT"
+AGENTARI_EXISTING_PID="$(agentari_read_pid)"
+if agentari_pid_alive "$AGENTARI_EXISTING_PID"; then
+    printf '%s\n' "AgentAri training is already running (pid=$AGENTARI_EXISTING_PID)."
+    exit 0
+fi
+if [[ -f "$AGENTARI_TRAIN_PID_FILE" ]]; then
+    rm -f "$AGENTARI_TRAIN_PID_FILE"
+fi
+
+AGENTARI_TRAINER="$(agentari_latest_trainer)"
+if [[ -z "$AGENTARI_TRAINER" ]]; then
+    printf '%s\n' 'AgentAri trainer build not found.' >&2
+    printf '%s\n' "Build it with: cmake --build $AGENTARI_PROJECT_ROOT/build-agentari --parallel" >&2
+    exit 127
+fi
+
+AGENTARI_CHECKPOINT="${AGENTARI_TRAIN_CHECKPOINT:-$(agentari_latest_checkpoint)}"
+if [[ -z "$AGENTARI_CHECKPOINT" ]]; then
+    AGENTARI_CHECKPOINT="$AGENTARI_TRAIN_RUN_ROOT/byte-transformer-automated.checkpoint"
+fi
+
+AGENTARI_COMMAND=(
+    "$AGENTARI_TRAINER"
+    --corpus "$AGENTARI_TRAIN_CORPUS_ROOT"
+    --run-directory "$AGENTARI_TRAIN_RUN_ROOT"
+    --checkpoint "$AGENTARI_CHECKPOINT"
+    --status "$AGENTARI_TRAIN_STATUS_FILE"
+    --log "$AGENTARI_TRAIN_LOG_FILE"
+)
+AGENTARI_COMMAND+=("$@")
+
+nohup "${AGENTARI_COMMAND[@]}" > "$AGENTARI_TRAIN_STDOUT_FILE" 2>&1 < /dev/null &
+AGENTARI_PID=$!
+printf '%s\n' "$AGENTARI_PID" > "$AGENTARI_TRAIN_PID_FILE"
+sleep 0.2
+
+if ! agentari_pid_alive "$AGENTARI_PID"; then
+    printf '%s\n' 'AgentAri training failed to start.' >&2
+    sed -n '1,80p' "$AGENTARI_TRAIN_STDOUT_FILE" >&2 || true
+    exit 1
+fi
+
+printf '%s\n' "AgentAri training started (pid=$AGENTARI_PID)."
+printf '%s\n' "Corpus: $AGENTARI_TRAIN_CORPUS_ROOT"
+printf '%s\n' "Checkpoint: $AGENTARI_CHECKPOINT"
+printf '%s\n' "Status: $AGENTARI_TRAIN_STATUS_FILE"

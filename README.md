@@ -111,6 +111,24 @@ Then enter:
 /quit
 ```
 
+## Automated training
+
+The resumable trainer samples random files and random byte windows from the
+mechanical-drive corpus. Start, inspect, and stop it with:
+
+```bash
+agentari-train-start
+agentari-train-status
+agentari-train-stop
+```
+
+Add supported text files anywhere under
+`/var/mnt/Storage/AI-Data/AgentAri/TrainingData`; the next cycle discovers them
+automatically. Books, conversations, dictionaries, and the compressed English
+Wikipedia dump are separated there without copying the original data. See
+[`docs/AUTOMATED_TRAINING.md`](docs/AUTOMATED_TRAINING.md) for sampling and
+resume options.
+
 Plain text is treated as `/chat` and uses the newest discovered byte-model
 checkpoint. Use `/learn TEXT` for explicit hierarchical-tokenizer learning.
 `/predict` displays up to 64 candidate words; use Up/Down and Enter to select
