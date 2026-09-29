@@ -89,6 +89,27 @@ void normalization_and_attention() {
     require(input.has_grad(), "attention and normalization did not produce gradients");
 }
 
+void memory_efficient_attention_is_exact() {
+    using namespace agentari::nn;
+    Tensor query({1U, 1U, 3U, 2U}, 0.0F, true);
+    Tensor key({1U, 1U, 3U, 2U}, 0.0F, true);
+    Tensor value({1U, 1U, 3U, 1U}, std::vector<float>{1.0F, 3.0F, 5.0F}, true);
+    const Tensor attended = scaled_dot_product_attention(query, key, value, true);
+    require_near(attended.values()[0U], 1.0F, 1.0e-6F,
+                 "causal attention first row mismatch");
+    require_near(attended.values()[1U], 2.0F, 1.0e-6F,
+                 "causal attention second row mismatch");
+    require_near(attended.values()[2U], 3.0F, 1.0e-6F,
+                 "causal attention third row mismatch");
+    sum(attended).backward();
+    require_near(value.grad_values()[0U], 1.0F + 0.5F + 1.0F / 3.0F, 1.0e-5F,
+                 "recomputed attention first value gradient mismatch");
+    require_near(value.grad_values()[1U], 0.5F + 1.0F / 3.0F, 1.0e-5F,
+                 "recomputed attention second value gradient mismatch");
+    require_near(value.grad_values()[2U], 1.0F / 3.0F, 1.0e-5F,
+                 "recomputed attention third value gradient mismatch");
+}
+
 void transformer_forward_backward_and_generation() {
     using namespace agentari::nn;
     TransformerConfig config;
@@ -99,6 +120,7 @@ void transformer_forward_backward_and_generation() {
     config.attention_head_count = 4U;
     config.key_value_head_count = 2U;
     config.feed_forward_dimension = 32U;
+    config.qk_normalization = true;
     config.seed = 123U;
 
     TransformerModel model(config);
@@ -139,7 +161,19 @@ void transformer_forward_backward_and_generation() {
         .seed = 9U,
     });
     require(generated.size() == 7U, "generation length mismatch");
-    require(model.parameter_count() == 2736U, "parameter count mismatch");
+    const auto branches = model.generate_branches(input, MultiBranchGenerationConfig{
+        .generation = GenerationConfig{
+            .maximum_new_tokens = 2U,
+            .temperature = 0.8F,
+            .top_k = 4U,
+            .seed = 19U,
+        },
+        .branch_count = 3U,
+    });
+    require(branches.size() == 3U && branches[0U].tokens.size() == 6U &&
+                branches[0U].log_probability >= branches[1U].log_probability,
+            "multi-branch generation did not return ranked candidates");
+    require(model.parameter_count() == 2744U, "QK-normalized parameter count mismatch");
 }
 
 void rejects_non_finite_cross_entropy_input() {
@@ -271,6 +305,7 @@ int main() {
         tensor_math_and_autograd();
         policy_matrix_components();
         normalization_and_attention();
+        memory_efficient_attention_is_exact();
         transformer_forward_backward_and_generation();
         rejects_non_finite_cross_entropy_input();
         rejects_invalid_generation_sampling_settings();

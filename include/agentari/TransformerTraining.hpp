@@ -101,6 +101,11 @@ public:
     void save_checkpoint(const std::string& path) const;
     void load_checkpoint(const std::string& path);
 
+    // Loads exact model weights without allocating AdamW state. Optimizer
+    // vectors are validated and discarded one tensor at a time.
+    [[nodiscard]] static std::size_t load_model_weights(TransformerModel& model,
+                                                        const std::string& path);
+
 private:
     TransformerModel* model_;
     TrainerConfig config_;

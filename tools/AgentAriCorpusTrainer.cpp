@@ -1,4 +1,5 @@
 #include "agentari/ByteLanguageModel.hpp"
+#include "agentari/LosslessRag.hpp"
 #include "agentari/Parallel.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -23,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
@@ -92,6 +95,8 @@ std::filesystem::path default_run_root() {
 
 struct TrainerOptions final {
     std::filesystem::path corpus_root{default_corpus_root()};
+    std::vector<std::filesystem::path> extra_corpus_roots{};
+    std::vector<std::filesystem::path> extra_source_files{};
     std::filesystem::path run_directory{default_run_root()};
     std::filesystem::path checkpoint_path{};
     std::filesystem::path status_path{};
@@ -101,16 +106,21 @@ struct TrainerOptions final {
     std::size_t windows_per_sample{64U};
     std::size_t updates_per_cycle{10U};
     std::size_t cycle_delay_milliseconds{100U};
-    std::size_t compressed_skip_bytes{16U * 1024U * 1024U};
+    std::size_t checkpoint_every_cycles{100U};
     std::size_t evaluation_every_cycles{100U};
     std::size_t validation_file_count{4U};
     std::size_t validation_bytes{65536U};
     std::size_t validation_windows_per_file{16U};
+    std::size_t training_sequence_length{0U};
+    std::size_t training_batch_size{0U};
+    std::size_t training_window_stride{0U};
     std::size_t workers{0U};
     std::size_t max_cpu_usage_percent{100U};
     std::uint64_t random_seed{0U};
     std::string model_profile{"legacy"};
     bool include_compressed{true};
+    bool checkpoint_enabled{true};
+    bool prefetch_enabled{true};
 };
 
 struct TrainerStatus final {
@@ -176,6 +186,28 @@ bool is_compressed(const std::filesystem::path& path) {
     return extension == ".bz2" || extension == ".gz" || extension == ".xz";
 }
 
+bool is_wikipedia_source(const std::filesystem::path& path) {
+    std::string normalized = path.generic_string();
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                   [](const unsigned char value) {
+                       return static_cast<char>(std::tolower(value));
+                   });
+    return normalized.find("wikipedia") != std::string::npos ||
+           normalized.find("enwiki") != std::string::npos;
+}
+
+std::string exact_bytes(const std::vector<std::size_t>& bytes) {
+    std::string result;
+    result.reserve(bytes.size());
+    for (const std::size_t value : bytes) {
+        if (value > 255U) {
+            throw std::invalid_argument("sample byte exceeds the byte vocabulary");
+        }
+        result.push_back(static_cast<char>(static_cast<unsigned char>(value)));
+    }
+    return result;
+}
+
 std::vector<std::string> custom_extensions(const std::filesystem::path& path) {
     std::vector<std::string> extensions;
     std::ifstream input(path);
@@ -208,6 +240,11 @@ std::vector<std::string> custom_extensions(const std::filesystem::path& path) {
 bool is_supported_text(const std::filesystem::path& path,
                        const bool include_compressed,
                        const std::vector<std::string>& custom) {
+    const std::string filename = path.filename().string();
+    if (filename == "manifest.jsonl" || filename == "summary.json" ||
+        filename == "labels.jsonl") {
+        return false;
+    }
     const std::string extension = lower_extension(path);
     if (include_compressed && is_compressed(path)) {
         return true;
@@ -247,33 +284,49 @@ bool is_held_out_path(const std::filesystem::path& path) {
 std::vector<std::filesystem::path> discover_sources(const TrainerOptions& options,
                                                      const bool held_out) {
     std::vector<std::filesystem::path> sources;
-    std::error_code error;
-    if (!std::filesystem::is_directory(options.corpus_root, error)) {
-        return sources;
-    }
     const std::vector<std::string> custom = custom_extensions(options.formats_path);
     const auto iterator_options = std::filesystem::directory_options::skip_permission_denied |
                                   std::filesystem::directory_options::follow_directory_symlink;
-    for (std::filesystem::recursive_directory_iterator iterator(options.corpus_root,
-                                                                 iterator_options,
-                                                                 error),
-         end;
-         iterator != end; iterator.increment(error)) {
-        if (error) {
-            error.clear();
-            continue;
+    const auto discover_root = [&](const std::filesystem::path& root) {
+        std::error_code error;
+        if (!std::filesystem::is_directory(root, error)) {
+            return;
         }
-        const auto& entry = *iterator;
-        if (!entry.is_regular_file(error)) {
-            error.clear();
-            continue;
+        for (std::filesystem::recursive_directory_iterator iterator(root,
+                                                                     iterator_options,
+                                                                     error),
+             end;
+             iterator != end; iterator.increment(error)) {
+            if (error) {
+                error.clear();
+                continue;
+            }
+            const auto& entry = *iterator;
+            if (!entry.is_regular_file(error)) {
+                error.clear();
+                continue;
+            }
+            if (is_supported_text(entry.path(), options.include_compressed, custom) &&
+                is_held_out_path(entry.path()) == held_out) {
+                sources.push_back(entry.path());
+            }
         }
-        if (is_supported_text(entry.path(), options.include_compressed, custom) &&
-            is_held_out_path(entry.path()) == held_out) {
-            sources.push_back(entry.path());
+    };
+    discover_root(options.corpus_root);
+    for (const auto& root : options.extra_corpus_roots) {
+        discover_root(root);
+    }
+    if (!held_out) {
+        for (const auto& source : options.extra_source_files) {
+            std::error_code error;
+            if (std::filesystem::is_regular_file(source, error) &&
+                is_supported_text(source, options.include_compressed, custom)) {
+                sources.push_back(source);
+            }
         }
     }
     std::sort(sources.begin(), sources.end());
+    sources.erase(std::unique(sources.begin(), sources.end()), sources.end());
     return sources;
 }
 
@@ -305,16 +358,24 @@ bool write_run_manifest(const std::filesystem::path& path,
            << "profile=" << options.model_profile << '\n'
            << "seed=" << seed << '\n'
            << "corpus=" << options.corpus_root.string() << '\n'
+           << "extra_corpus_count=" << options.extra_corpus_roots.size() << '\n'
+           << "extra_source_count=" << options.extra_source_files.size() << '\n'
            << "checkpoint=" << options.checkpoint_path.string() << '\n'
            << "training_source_count=" << training_source_count << '\n'
            << "validation_source_count=" << validation_source_count << '\n'
            << "sample_bytes=" << options.sample_bytes << '\n'
            << "windows_per_sample=" << options.windows_per_sample << '\n'
            << "updates_per_cycle=" << options.updates_per_cycle << '\n'
+           << "checkpoint_every_cycles=" << options.checkpoint_every_cycles << '\n'
+           << "prefetch=" << (options.prefetch_enabled ? "enabled" : "disabled") << '\n'
            << "evaluation_every_cycles=" << options.evaluation_every_cycles << '\n'
            << "validation_file_count=" << options.validation_file_count << '\n'
            << "validation_bytes=" << options.validation_bytes << '\n'
            << "validation_windows_per_file=" << options.validation_windows_per_file << '\n'
+           << "source_mix=agentic:8,conversation:10,compressed:4,code:2,prose:2\n"
+           << "compressed_sampling=sequential-resumable\n"
+           << "wikipedia_rag_store="
+           << (options.run_directory / "wikipedia-rag.bin").string() << '\n'
            << "vocabulary_size=" << model_config.vocabulary_size << '\n'
            << "maximum_sequence_length=" << model_config.maximum_sequence_length << '\n'
            << "model_dimension=" << model_config.model_dimension << '\n'
@@ -322,6 +383,9 @@ bool write_run_manifest(const std::filesystem::path& path,
            << "attention_head_count=" << model_config.attention_head_count << '\n'
            << "key_value_head_count=" << model_config.key_value_head_count << '\n'
            << "feed_forward_dimension=" << model_config.feed_forward_dimension << '\n'
+           << "qk_normalization=" << (model_config.qk_normalization ? "enabled" : "disabled") << '\n'
+           << "activation_checkpointing="
+           << (model_config.activation_checkpointing ? "enabled" : "disabled") << '\n'
            << "batch_size=" << trainer_config.batch_size << '\n'
            << "learning_rate=" << trainer_config.learning_rate << '\n'
            << "parameter_count=" << model.parameter_count() << '\n';
@@ -333,18 +397,29 @@ enum class SourceKind : std::size_t {
     prose = 1U,
     conversation = 2U,
     compressed = 3U,
+    agentic = 4U,
 };
 
 SourceKind source_kind(const std::filesystem::path& path) {
     if (is_compressed(path)) {
         return SourceKind::compressed;
     }
-    const std::string normalized = path.generic_string();
+    std::string normalized = path.generic_string();
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                   [](const unsigned char value) {
+                       return static_cast<char>(std::tolower(value));
+                   });
+    if (normalized.find("/agenticdata/") != std::string::npos ||
+        path.filename() == "agentic-train.txt") {
+        return SourceKind::agentic;
+    }
     if (normalized.find("/code/") != std::string::npos ||
         normalized.find("/the-vault/") != std::string::npos) {
         return SourceKind::code;
     }
-    if (lower_extension(path) == ".cha") {
+    if (lower_extension(path) == ".cha" ||
+        normalized.find("/chat/") != std::string::npos ||
+        normalized.find("/conversation/") != std::string::npos) {
         return SourceKind::conversation;
     }
     static constexpr std::string_view code_extensions[] = {
@@ -364,14 +439,14 @@ SourceKind source_kind(const std::filesystem::path& path) {
 
 std::filesystem::path choose_source(const std::vector<std::filesystem::path>& sources,
                                     std::mt19937_64& random) {
-    std::array<std::vector<std::size_t>, 4U> buckets;
+    std::array<std::vector<std::size_t>, 5U> buckets;
     for (std::size_t index = 0U; index < sources.size(); ++index) {
         buckets[static_cast<std::size_t>(source_kind(sources[index]))].push_back(index);
     }
-    // Code gets a strong share without starving prose or conversation. The
-    // compressed dump is intentionally sampled less often because each window
-    // requires a decompressor pass.
-    static constexpr std::array<std::size_t, 4U> weights{4U, 3U, 2U, 1U};
+    // Conversation is deliberately dominant so a conversational interface is
+    // trained mostly on turn-like text. Compressed sources (notably English
+    // Wikipedia) retain a meaningful share and are traversed sequentially.
+    static constexpr std::array<std::size_t, 5U> weights{2U, 2U, 10U, 4U, 8U};
     std::size_t total_weight = 0U;
     for (std::size_t bucket = 0U; bucket < buckets.size(); ++bucket) {
         if (!buckets[bucket].empty()) {
@@ -408,40 +483,148 @@ std::string shell_quote(const std::filesystem::path& path) {
     return result;
 }
 
-std::string decompressor_command(const std::filesystem::path& path,
-                                 const std::size_t offset,
-                                 const std::size_t maximum_bytes) {
+std::string decompressor_command(const std::filesystem::path& path) {
     const std::string extension = lower_extension(path);
     const char* program = extension == ".bz2" ? "bzip2 -dc" :
                           extension == ".gz" ? "gzip -dc" : "xz -dc";
-    return std::string(program) + " -- " + shell_quote(path) + " | tail -c +" +
-           std::to_string(offset + 1U) + " | head -c " + std::to_string(maximum_bytes);
+    return std::string(program) + " -- " + shell_quote(path);
 }
 
-std::vector<std::size_t> read_compressed_sample(const std::filesystem::path& path,
-                                                const std::size_t offset,
-                                                const std::size_t maximum_bytes) {
-    const std::string command = decompressor_command(path, offset, maximum_bytes);
-    FILE* stream = ::popen(command.c_str(), "r");
-    if (stream == nullptr) {
-        throw std::runtime_error("could not start decompressor for " + path.string());
-    }
-    std::vector<std::size_t> result;
-    result.reserve(maximum_bytes);
-    std::array<unsigned char, 8192U> buffer{};
-    while (result.size() < maximum_bytes) {
-        const std::size_t requested = std::min(buffer.size(), maximum_bytes - result.size());
-        const std::size_t count = std::fread(buffer.data(), sizeof(unsigned char), requested,
-                                              stream);
-        for (std::size_t index = 0U; index < count; ++index) {
-            result.push_back(static_cast<std::size_t>(buffer[index]));
+class SequentialCompressedSampler final {
+public:
+    SequentialCompressedSampler() = default;
+    ~SequentialCompressedSampler() { close(); }
+
+    SequentialCompressedSampler(const SequentialCompressedSampler&) = delete;
+    SequentialCompressedSampler& operator=(const SequentialCompressedSampler&) = delete;
+
+    std::vector<std::size_t> sample(const std::filesystem::path& path,
+                                    const std::size_t maximum_bytes,
+                                    const std::uint64_t resume_offset,
+                                    std::size_t& offset) {
+        if (stream_ == nullptr || path != path_) {
+            open(path, resume_offset);
         }
-        if (count < requested) {
-            break;
+        offset = static_cast<std::size_t>(offset_);
+        std::vector<std::size_t> result = read(maximum_bytes);
+        if (result.empty()) {
+            // The final partial block has already been delivered. Wrap only
+            // after the complete compressed source has been traversed.
+            open(path, 0U);
+            offset = 0U;
+            result = read(maximum_bytes);
         }
+        if (offset_ > std::numeric_limits<std::uint64_t>::max() - result.size()) {
+            throw std::overflow_error("compressed source offset overflow");
+        }
+        offset_ += static_cast<std::uint64_t>(result.size());
+        return result;
     }
-    (void)::pclose(stream);
-    return result;
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+    [[nodiscard]] std::uint64_t next_offset() const noexcept { return offset_; }
+
+private:
+    FILE* stream_{nullptr};
+    std::filesystem::path path_{};
+    std::uint64_t offset_{0U};
+
+    void close() noexcept {
+        if (stream_ != nullptr) {
+            (void)::pclose(stream_);
+            stream_ = nullptr;
+        }
+        path_.clear();
+        offset_ = 0U;
+    }
+
+    void open(const std::filesystem::path& path, const std::uint64_t resume_offset) {
+        close();
+        const std::string command = decompressor_command(path);
+        stream_ = ::popen(command.c_str(), "r");
+        if (stream_ == nullptr) {
+            throw std::runtime_error("could not start decompressor for " + path.string());
+        }
+        path_ = path;
+        discard(resume_offset);
+    }
+
+    void discard(const std::uint64_t bytes) {
+        std::array<unsigned char, 8192U> buffer{};
+        std::uint64_t remaining = bytes;
+        while (remaining > 0U) {
+            const std::size_t requested = static_cast<std::size_t>(std::min<std::uint64_t>(
+                remaining, static_cast<std::uint64_t>(buffer.size())));
+            const std::size_t count = std::fread(buffer.data(), sizeof(unsigned char), requested,
+                                                  stream_);
+            if (count == 0U) {
+                if (std::ferror(stream_) != 0) {
+                    throw std::runtime_error("could not resume compressed source " +
+                                             path_.string());
+                }
+                // The file changed or a stale cursor exceeded its end.
+                offset_ = 0U;
+                return;
+            }
+            remaining -= static_cast<std::uint64_t>(count);
+        }
+        offset_ = bytes;
+    }
+
+    std::vector<std::size_t> read(const std::size_t maximum_bytes) {
+        std::vector<std::size_t> result;
+        result.reserve(maximum_bytes);
+        std::array<unsigned char, 8192U> buffer{};
+        while (result.size() < maximum_bytes) {
+            const std::size_t requested = std::min(buffer.size(), maximum_bytes - result.size());
+            const std::size_t count = std::fread(buffer.data(), sizeof(unsigned char), requested,
+                                                  stream_);
+            for (std::size_t index = 0U; index < count; ++index) {
+                result.push_back(static_cast<std::size_t>(buffer[index]));
+            }
+            if (count < requested) {
+                break;
+            }
+        }
+        return result;
+    }
+};
+
+struct CompressedCursorState final {
+    std::filesystem::path path{};
+    std::uint64_t next_offset{0U};
+};
+
+CompressedCursorState read_compressed_cursor_state(const std::filesystem::path& path) {
+    std::ifstream input(path);
+    CompressedCursorState state;
+    std::string source;
+    if (!(input >> std::quoted(source) >> state.next_offset)) {
+        return {};
+    }
+    state.path = source;
+    return state;
+}
+
+bool write_compressed_cursor_state(const std::filesystem::path& path,
+                                   const CompressedCursorState& state) {
+    const std::filesystem::path temporary = path.string() + ".tmp";
+    std::ofstream output(temporary, std::ios::out | std::ios::trunc);
+    if (!output) {
+        return false;
+    }
+    output << std::quoted(state.path.string()) << ' ' << state.next_offset << '\n';
+    output.flush();
+    if (!output.good()) {
+        return false;
+    }
+    std::error_code error;
+    std::filesystem::rename(temporary, path, error);
+    if (error) {
+        std::filesystem::remove(temporary, error);
+        return false;
+    }
+    return true;
 }
 
 std::vector<std::size_t> read_plain_sample(const std::filesystem::path& path,
@@ -464,27 +647,99 @@ std::vector<std::size_t> read_plain_sample(const std::filesystem::path& path,
     return result;
 }
 
+std::size_t align_plain_sample_offset(const std::filesystem::path& path,
+                                      const SourceKind kind,
+                                      const std::size_t proposed_offset,
+                                      const std::uintmax_t file_size) {
+    if (proposed_offset == 0U || proposed_offset >= file_size) {
+        return 0U;
+    }
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return proposed_offset;
+    }
+    input.seekg(static_cast<std::streamoff>(proposed_offset));
+    if (!input) {
+        return proposed_offset;
+    }
+    constexpr std::size_t maximum_alignment_scan = 64U * 1024U;
+    const std::size_t available = static_cast<std::size_t>(
+        std::min<std::uintmax_t>(file_size - proposed_offset,
+                                 maximum_alignment_scan));
+    std::string scan(available, '\0');
+    input.read(scan.data(), static_cast<std::streamsize>(scan.size()));
+    scan.resize(static_cast<std::size_t>(input.gcount()));
+    if (kind == SourceKind::agentic) {
+        static constexpr std::string_view marker = "<|im_start|>";
+        const std::size_t marker_offset = scan.find(marker);
+        if (marker_offset != std::string::npos) {
+            return proposed_offset + marker_offset;
+        }
+    } else {
+        const std::size_t newline = scan.find('\n');
+        if (newline != std::string::npos && newline + 1U < scan.size()) {
+            return proposed_offset + newline + 1U;
+        }
+    }
+    // A random point in the final unterminated record is less useful than the
+    // beginning of a complete document or trajectory.
+    return 0U;
+}
+
 std::vector<std::size_t> sample_source(const std::filesystem::path& path,
                                        const TrainerOptions& options,
                                        std::mt19937_64& random,
+                                       SequentialCompressedSampler& compressed_sampler,
+                                       const std::uint64_t compressed_resume_offset,
                                        std::size_t& offset) {
+    if (is_compressed(path)) {
+        return compressed_sampler.sample(path, options.sample_bytes,
+                                         compressed_resume_offset, offset);
+    }
     std::error_code error;
     const std::uintmax_t file_size = std::filesystem::file_size(path, error);
     if (error) {
         throw std::runtime_error("could not stat corpus source: " + path.string());
     }
-    const std::size_t maximum_offset = is_compressed(path)
-                                           ? options.compressed_skip_bytes
-                                           : file_size > options.sample_bytes
-                                                 ? static_cast<std::size_t>(file_size -
-                                                                            options.sample_bytes)
-                                                 : 0U;
+    const std::size_t maximum_offset = file_size > options.sample_bytes
+                                           ? static_cast<std::size_t>(file_size -
+                                                                      options.sample_bytes)
+                                           : 0U;
     std::uniform_int_distribution<std::size_t> offset_distribution(0U, maximum_offset);
-    offset = offset_distribution(random);
-    if (is_compressed(path)) {
-        return read_compressed_sample(path, offset, options.sample_bytes);
-    }
+    offset = align_plain_sample_offset(path, source_kind(path),
+                                       offset_distribution(random), file_size);
     return read_plain_sample(path, offset, options.sample_bytes);
+}
+
+struct PrefetchedSample final {
+    std::filesystem::path source;
+    std::vector<std::size_t> bytes;
+    std::size_t source_offset{0U};
+    CompressedCursorState compressed_cursor{};
+    bool advances_compressed_cursor{false};
+};
+
+PrefetchedSample prepare_sample(
+    const std::vector<std::filesystem::path>& training_sources,
+    const TrainerOptions& options,
+    std::mt19937_64& random,
+    SequentialCompressedSampler& compressed_sampler,
+    const CompressedCursorState& compressed_cursor) {
+    PrefetchedSample prepared;
+    prepared.source = choose_source(training_sources, random);
+    const std::uint64_t resume_offset =
+        is_compressed(prepared.source) && compressed_cursor.path == prepared.source
+            ? compressed_cursor.next_offset
+            : 0U;
+    prepared.bytes = sample_source(prepared.source, options, random,
+                                   compressed_sampler, resume_offset,
+                                   prepared.source_offset);
+    if (is_compressed(prepared.source)) {
+        prepared.advances_compressed_cursor = true;
+        prepared.compressed_cursor.path = compressed_sampler.path();
+        prepared.compressed_cursor.next_offset = compressed_sampler.next_offset();
+    }
+    return prepared;
 }
 
 bool write_sample(const std::filesystem::path& path,
@@ -549,24 +804,32 @@ void append_log(const std::filesystem::path& path, const std::string_view messag
 void print_usage(const char* program) {
     std::cout << "Usage: " << program << " [options]\n"
               << "  --corpus PATH                 One recursive corpus root\n"
+              << "  --extra-corpus PATH           Additional recursive corpus root; repeatable\n"
+              << "  --extra-source PATH           Additional prepared source file; repeatable\n"
               << "  --run-directory PATH          Checkpoint, status, and temporary files\n"
               << "  --checkpoint PATH             Model checkpoint to load/save\n"
+              << "  --no-checkpoint               Probe without loading or saving model state\n"
               << "  --status PATH                 Status file\n"
               << "  --log PATH                    Training log\n"
               << "  --formats PATH               Extra file extensions, one per line\n"
-              << "  --sample-bytes N              Random bytes per cycle (default 65536)\n"
+              << "  --sample-bytes N              Bytes per selected source block (default 65536)\n"
               << "  --windows-per-sample N       Windows per sampled file\n"
               << "  --updates-per-cycle N         Optimizer updates per cycle\n"
+              << "  --checkpoint-every-cycles N   Save periodically and on graceful stop\n"
               << "  --cycle-delay-ms N            Pause between cycles\n"
-              << "  --compressed-skip-bytes N     Random decompressed skip bound\n"
+              << "  --no-prefetch                 Disable one-sample asynchronous read-ahead\n"
+              << "  Compressed sources are streamed sequentially and resume from a cursor.\n"
               << "  --evaluation-every-cycles N   Held-out evaluation frequency (0 disables)\n"
               << "  --validation-file-count N     Held-out files per evaluation\n"
               << "  --validation-bytes N          Prefix bytes per held-out file\n"
               << "  --validation-windows N        Windows per held-out file\n"
+              << "  --training-sequence-length N  Override profile training window\n"
+              << "  --batch-size N                Override sequential gradient micro-batch count\n"
+              << "  --window-stride N             Override training-window stride\n"
               << "  --seed N                      Deterministic source-selection seed\n"
               << "  --workers N                  Worker threads (0 = logical CPUs minus two)\n"
               << "  --max-cpu-usage PCT          Cap the worker-thread budget\n"
-              << "  --model-profile NAME         legacy, context-512, long-context, or ambitious\n"
+              << "  --model-profile NAME         legacy, context-512, long-context, ambitious, dense-500m-12k, dense-500m-16k, dense-700m-24k, or dense-1b-24k\n"
               << "  --no-compressed               Ignore .bz2/.gz/.xz sources\n"
               << "  --help                        Show this help\n";
 }
@@ -590,8 +853,27 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                 options.include_compressed = false;
                 continue;
             }
+            if (argument == "--no-prefetch") {
+                options.prefetch_enabled = false;
+                continue;
+            }
+            if (argument == "--no-checkpoint") {
+                options.checkpoint_enabled = false;
+                options.checkpoint_path.clear();
+                continue;
+            }
             if (argument == "--model-profile") {
                 options.model_profile = std::string(next_value(index, argument));
+                continue;
+            }
+            if (argument == "--extra-corpus") {
+                options.extra_corpus_roots.push_back(
+                    absolute_path(next_value(index, argument)));
+                continue;
+            }
+            if (argument == "--extra-source") {
+                options.extra_source_files.push_back(
+                    absolute_path(next_value(index, argument)));
                 continue;
             }
             if (argument == "--corpus") {
@@ -618,10 +900,10 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                     options.windows_per_sample = value;
                 } else if (argument == "--updates-per-cycle") {
                     options.updates_per_cycle = value;
+                } else if (argument == "--checkpoint-every-cycles") {
+                    options.checkpoint_every_cycles = value;
                 } else if (argument == "--cycle-delay-ms") {
                     options.cycle_delay_milliseconds = value;
-                } else if (argument == "--compressed-skip-bytes") {
-                    options.compressed_skip_bytes = value;
                 } else if (argument == "--evaluation-every-cycles") {
                     options.evaluation_every_cycles = value;
                 } else if (argument == "--validation-file-count") {
@@ -630,6 +912,12 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                     options.validation_bytes = value;
                 } else if (argument == "--validation-windows") {
                     options.validation_windows_per_file = value;
+                } else if (argument == "--training-sequence-length") {
+                    options.training_sequence_length = value;
+                } else if (argument == "--batch-size") {
+                    options.training_batch_size = value;
+                } else if (argument == "--window-stride") {
+                    options.training_window_stride = value;
                 } else if (argument == "--seed") {
                     options.random_seed = static_cast<std::uint64_t>(value);
                 } else if (argument == "--workers") {
@@ -655,7 +943,7 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
         std::cerr << "max-cpu-usage must be between 1 and 100\n";
         return false;
     }
-    if (options.checkpoint_path.empty()) {
+    if (options.checkpoint_enabled && options.checkpoint_path.empty()) {
         options.checkpoint_path = options.run_directory / "byte-transformer-automated.checkpoint";
     }
     if (options.status_path.empty()) {
@@ -734,10 +1022,23 @@ int main(int argc, char** argv) {
                    " max_cpu_usage=" + std::to_string(options.max_cpu_usage_percent));
 
     try {
-        agentari::nn::ByteLanguageModel model(
-            agentari::nn::ByteLanguageModel::model_config_for_profile(options.model_profile),
-            agentari::nn::ByteLanguageModel::trainer_config_for_profile(options.model_profile));
-        if (std::filesystem::is_regular_file(options.checkpoint_path, error)) {
+        agentari::nn::TransformerConfig model_config =
+            agentari::nn::ByteLanguageModel::model_config_for_profile(options.model_profile);
+        agentari::nn::TrainerConfig trainer_config =
+            agentari::nn::ByteLanguageModel::trainer_config_for_profile(options.model_profile);
+        if (options.training_sequence_length > 0U) {
+            trainer_config.maximum_sequence_length = options.training_sequence_length;
+        }
+        if (options.training_batch_size > 0U) {
+            trainer_config.batch_size = options.training_batch_size;
+        }
+        if (options.training_window_stride > 0U) {
+            trainer_config.window_stride = options.training_window_stride;
+        }
+        agentari::nn::ByteLanguageModel model(std::move(model_config),
+                                               std::move(trainer_config));
+        if (options.checkpoint_enabled &&
+            std::filesystem::is_regular_file(options.checkpoint_path, error)) {
             model.load_checkpoint(options.checkpoint_path.string());
             status.total_updates = model.optimizer_update_count();
             status.message = "checkpoint loaded";
@@ -775,21 +1076,69 @@ int main(int argc, char** argv) {
         SignalBridge signal_bridge(stop_requested);
         std::mt19937_64 random(effective_seed);
         const std::filesystem::path sample_path = options.run_directory / "sample.bin";
+        const std::filesystem::path compressed_cursor_path =
+            options.run_directory / "compressed-cursor.state";
+        CompressedCursorState compressed_cursor =
+            read_compressed_cursor_state(compressed_cursor_path);
+        SequentialCompressedSampler compressed_sampler;
+        agentari::retrieval::LosslessRagStore wikipedia_rag(
+            options.run_directory / "wikipedia-rag.bin");
+        if (!wikipedia_rag.healthy()) {
+            append_log(options.log_path,
+                       "wikipedia RAG disabled: " + wikipedia_rag.error());
+        }
+        bool checkpoint_dirty = false;
+
+        std::future<PrefetchedSample> prefetched_sample;
+        const auto launch_prefetch = [&]() {
+            const CompressedCursorState cursor_snapshot = compressed_cursor;
+            return std::async(std::launch::async,
+                              [&training_sources, &options, &random,
+                               &compressed_sampler, cursor_snapshot]() {
+                return prepare_sample(training_sources, options, random,
+                                      compressed_sampler, cursor_snapshot);
+            });
+        };
+        if (options.prefetch_enabled) {
+            prefetched_sample = launch_prefetch();
+        }
 
         while (!stop_requested.load(std::memory_order_acquire)) {
-            const std::filesystem::path source = choose_source(training_sources, random);
-            std::size_t source_offset = 0U;
-            const std::vector<std::size_t> sample =
-                sample_source(source, options, random, source_offset);
-            if (sample.size() < 2U || !write_sample(sample_path, sample)) {
-                append_log(options.log_path, "sample failed source=" + source.string());
+            PrefetchedSample prepared = options.prefetch_enabled
+                                            ? prefetched_sample.get()
+                                            : prepare_sample(training_sources, options, random,
+                                                             compressed_sampler,
+                                                             compressed_cursor);
+            if (prepared.advances_compressed_cursor) {
+                compressed_cursor = prepared.compressed_cursor;
+                if (!write_compressed_cursor_state(compressed_cursor_path, compressed_cursor)) {
+                    throw std::runtime_error("could not save compressed source cursor");
+                }
+            }
+            if (options.prefetch_enabled &&
+                !stop_requested.load(std::memory_order_acquire)) {
+                // Read/decompress the next bounded sample while this one is
+                // using CPU for forward/backward computation.
+                prefetched_sample = launch_prefetch();
+            }
+            if (prepared.bytes.size() < 2U ||
+                !write_sample(sample_path, prepared.bytes)) {
+                append_log(options.log_path,
+                           "sample failed source=" + prepared.source.string());
                 continue;
+            }
+            if (wikipedia_rag.healthy() && is_wikipedia_source(prepared.source) &&
+                !wikipedia_rag.append(prepared.source.string(),
+                                      static_cast<std::uint64_t>(prepared.source_offset),
+                                      exact_bytes(prepared.bytes))) {
+                append_log(options.log_path,
+                           "wikipedia RAG append failed: " + wikipedia_rag.error());
             }
 
             status.cycle += 1U;
-            status.source = source;
-            status.source_offset = source_offset;
-            status.sample_bytes = sample.size();
+            status.source = prepared.source;
+            status.source_offset = prepared.source_offset;
+            status.sample_bytes = prepared.bytes.size();
             status.cycle_updates = 0U;
             status.loss = 0.0F;
             status.message = "training sampled source";
@@ -797,15 +1146,22 @@ int main(int argc, char** argv) {
 
             agentari::nn::ByteTrainingConfig training;
             training.source_files = {sample_path};
-            training.maximum_bytes_per_file = sample.size();
+            training.maximum_bytes_per_file = prepared.bytes.size();
             training.maximum_windows_per_file = options.windows_per_sample;
             training.maximum_updates = options.updates_per_cycle;
             training.epochs = options.updates_per_cycle + 1U;
-            training.checkpoint_every_updates = options.updates_per_cycle;
-            training.checkpoint_path = options.checkpoint_path.string();
+            // The outer loop owns checkpoint cadence. This prevents large
+            // models from rewriting multi-gigabyte state after every sample.
+            training.checkpoint_every_updates = 0U;
+            training.checkpoint_path.clear();
+            // The outer sampler already chooses the corpus position. Keeping
+            // this false makes the recorded source offset faithful and lets a
+            // sequential Wikipedia cursor eventually expose every block.
+            training.randomize_source_offsets = false;
             const agentari::nn::ByteTrainingReport report = model.train(training, stop_requested);
             status.cycle_updates = report.optimizer_updates;
             status.total_updates = model.optimizer_update_count();
+            checkpoint_dirty = checkpoint_dirty || report.optimizer_updates > 0U;
             status.loss = report.mean_loss;
             status.validation_loss = -1.0F;
             if (!report.stopped && !validation_sources.empty() &&
@@ -822,13 +1178,23 @@ int main(int argc, char** argv) {
                 const agentari::nn::ByteEvaluationReport validation = model.evaluate(evaluation);
                 status.validation_loss = validation.mean_loss;
             }
+            if (options.checkpoint_enabled && checkpoint_dirty &&
+                options.checkpoint_every_cycles > 0U &&
+                status.cycle % options.checkpoint_every_cycles == 0U) {
+                status.message = "saving periodic checkpoint";
+                (void)write_status(options.status_path, status);
+                model.save_checkpoint(options.checkpoint_path.string());
+                checkpoint_dirty = false;
+                append_log(options.log_path,
+                           "checkpoint saved cycle=" + std::to_string(status.cycle));
+            }
             status.message = report.stopped ? "stop requested at update boundary" : "cycle complete";
             (void)write_status(options.status_path, status);
             std::ostringstream log_line;
             log_line << "cycle=" << status.cycle << " updates=" << report.optimizer_updates
                      << " total_updates=" << status.total_updates << " loss=" << std::fixed
-                     << std::setprecision(6) << report.mean_loss << " source=" << source.string()
-                     << " offset=" << source_offset;
+                     << std::setprecision(6) << report.mean_loss << " source="
+                     << prepared.source.string() << " offset=" << prepared.source_offset;
             if (status.validation_loss >= 0.0F) {
                 log_line << " validation_loss=" << std::setprecision(6)
                          << status.validation_loss;
@@ -842,8 +1208,17 @@ int main(int argc, char** argv) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }
         }
+        if (options.checkpoint_enabled && checkpoint_dirty) {
+            status.message = "saving final checkpoint";
+            (void)write_status(options.status_path, status);
+            model.save_checkpoint(options.checkpoint_path.string());
+            checkpoint_dirty = false;
+            append_log(options.log_path, "final checkpoint saved");
+        }
         status.state = "stopped";
-        status.message = "stop requested; checkpoint is safe to resume";
+        status.message = options.checkpoint_enabled
+                             ? "stop requested; checkpoint is safe to resume"
+                             : "stop requested; checkpointing was disabled";
         (void)write_status(options.status_path, status);
         append_log(options.log_path, "trainer stopped total_updates=" +
                                       std::to_string(status.total_updates));

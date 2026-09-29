@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -14,11 +16,99 @@
 #include <string_view>
 #include <utility>
 
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace agentari::nn {
 namespace {
 
-constexpr std::string_view checkpoint_magic = "AGENTARI_TRAINER_V1";
+constexpr std::string_view checkpoint_magic_v1 = "AGENTARI_TRAINER_V1";
+constexpr std::string_view checkpoint_magic_v2 = "AGENTARI_TRAINER_V2";
 constexpr std::uint64_t maximum_checkpoint_elements = 1ULL << 34U;
+constexpr std::size_t checkpoint_sync_interval = 64U * 1024U * 1024U;
+
+// Large FP32 checkpoints can otherwise occupy several gigabytes of Linux's
+// dirty page cache at once. That evicts or swaps live model state and can make
+// an external SSD appear hung in balance_dirty_pages(). Commit bounded chunks
+// before advising the kernel that the clean cache pages are no longer needed.
+class CheckpointWriter final {
+public:
+    explicit CheckpointWriter(const std::filesystem::path& path)
+        : output_(std::fopen(path.c_str(), "wb")) {
+        if (output_ == nullptr) {
+            throw std::runtime_error("could not open temporary trainer checkpoint: " +
+                                     std::string(std::strerror(errno)));
+        }
+    }
+
+    CheckpointWriter(const CheckpointWriter&) = delete;
+    CheckpointWriter& operator=(const CheckpointWriter&) = delete;
+
+    ~CheckpointWriter() noexcept {
+        if (output_ != nullptr) {
+            std::fclose(output_);
+        }
+    }
+
+    void write(const char* data, std::size_t count) {
+        while (count > 0U) {
+            const std::size_t written = std::fwrite(data, 1U, count, output_);
+            if (written == 0U) {
+                throw std::runtime_error("failed to write checkpoint: " +
+                                         std::string(std::strerror(errno)));
+            }
+            data += written;
+            count -= written;
+            bytes_written_ += written;
+            if (bytes_written_ - bytes_released_ >= checkpoint_sync_interval) {
+                sync_and_release();
+            }
+        }
+    }
+
+    void finish() {
+        sync_and_release();
+        if (std::fclose(output_) != 0) {
+            output_ = nullptr;
+            throw std::runtime_error("failed to close trainer checkpoint: " +
+                                     std::string(std::strerror(errno)));
+        }
+        output_ = nullptr;
+    }
+
+private:
+    std::FILE* output_{nullptr};
+    std::size_t bytes_written_{0U};
+    std::size_t bytes_released_{0U};
+
+    void sync_and_release() {
+        if (output_ == nullptr || bytes_released_ == bytes_written_) {
+            return;
+        }
+        if (std::fflush(output_) != 0) {
+            throw std::runtime_error("failed to flush trainer checkpoint: " +
+                                     std::string(std::strerror(errno)));
+        }
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+        const int descriptor = ::fileno(output_);
+        if (descriptor < 0 || ::fsync(descriptor) != 0) {
+            throw std::runtime_error("failed to sync trainer checkpoint: " +
+                                     std::string(std::strerror(errno)));
+        }
+#if defined(POSIX_FADV_DONTNEED)
+        const auto release_begin = static_cast<off_t>(bytes_released_);
+        const auto release_length = static_cast<off_t>(bytes_written_ - bytes_released_);
+        // This is a cache-pressure hint. A filesystem may legally decline it;
+        // durability was already established by fsync(), so ignore hint errors.
+        (void)::posix_fadvise(descriptor, release_begin, release_length,
+                             POSIX_FADV_DONTNEED);
+#endif
+#endif
+        bytes_released_ = bytes_written_;
+    }
+};
 
 void require_finite(const float value, const char* name) {
     if (!std::isfinite(value)) {
@@ -61,15 +151,15 @@ std::uint64_t model_fingerprint(const TransformerConfig& config) {
     hash = mix_hash(hash, to_u64(config.rotary_dimension, "rotary dimension"));
     hash = mix_hash(hash, float_bits(config.rope_theta));
     hash = mix_hash(hash, float_bits(config.rms_epsilon));
+    if (config.qk_normalization) {
+        hash = mix_hash(hash, 0x514B'4E4F'524D'0001ULL);
+    }
     hash = mix_hash(hash, config.seed);
     return hash;
 }
 
-void write_bytes(std::ostream& output, const char* data, const std::size_t count) {
-    output.write(data, static_cast<std::streamsize>(count));
-    if (!output) {
-        throw std::runtime_error("failed to write checkpoint");
-    }
+void write_bytes(CheckpointWriter& output, const char* data, const std::size_t count) {
+    output.write(data, count);
 }
 
 void read_bytes(std::istream& input, char* data, const std::size_t count) {
@@ -79,7 +169,7 @@ void read_bytes(std::istream& input, char* data, const std::size_t count) {
     }
 }
 
-void write_u64(std::ostream& output, const std::uint64_t value) {
+void write_u64(CheckpointWriter& output, const std::uint64_t value) {
     std::array<char, sizeof(value)> bytes{};
     for (std::size_t index = 0U; index < bytes.size(); ++index) {
         bytes[index] = static_cast<char>((value >> (index * 8U)) & 0xFFU);
@@ -101,14 +191,7 @@ std::uint64_t read_u64(std::istream& input) {
     return value;
 }
 
-void write_float(std::ostream& output, const float value) {
-    if (!std::isfinite(value)) {
-        throw std::runtime_error("cannot checkpoint a non-finite float");
-    }
-    write_u64(output, float_bits(value));
-}
-
-float read_float(std::istream& input) {
+float read_float_v1(std::istream& input) {
     const std::uint64_t bits = read_u64(input);
     if (bits > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
         throw std::runtime_error("checkpoint contains an invalid float representation");
@@ -116,15 +199,33 @@ float read_float(std::istream& input) {
     return std::bit_cast<float>(static_cast<std::uint32_t>(bits));
 }
 
-void write_float_vector(std::ostream& output, const std::vector<float>& values) {
+void write_float_vector_v2(CheckpointWriter& output, const std::vector<float>& values) {
     write_u64(output, to_u64(values.size(), "checkpoint vector size"));
     for (const float value : values) {
-        write_float(output, value);
+        if (!std::isfinite(value)) {
+            throw std::runtime_error("cannot checkpoint a non-finite float");
+        }
+    }
+    if constexpr (std::endian::native == std::endian::little) {
+        if (!values.empty()) {
+            write_bytes(output, reinterpret_cast<const char*>(values.data()),
+                        values.size() * sizeof(float));
+        }
+    } else {
+        for (const float value : values) {
+            const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
+            std::array<char, sizeof(bits)> bytes{};
+            for (std::size_t index = 0U; index < bytes.size(); ++index) {
+                bytes[index] = static_cast<char>((bits >> (index * 8U)) & 0xFFU);
+            }
+            write_bytes(output, bytes.data(), bytes.size());
+        }
     }
 }
 
 std::vector<float> read_float_vector(std::istream& input,
-                                     const std::optional<std::size_t> expected_size = {}) {
+                                     const std::optional<std::size_t> expected_size,
+                                     const bool legacy_v1) {
     const std::uint64_t encoded_size = read_u64(input);
     if (encoded_size > maximum_checkpoint_elements) {
         throw std::runtime_error("checkpoint vector is unreasonably large");
@@ -134,8 +235,27 @@ std::vector<float> read_float_vector(std::istream& input,
         throw std::runtime_error("checkpoint vector shape does not match model");
     }
     std::vector<float> values(size, 0.0F);
-    for (float& value : values) {
-        value = read_float(input);
+    if (legacy_v1) {
+        for (float& value : values) {
+            value = read_float_v1(input);
+        }
+    } else if constexpr (std::endian::native == std::endian::little) {
+        if (!values.empty()) {
+            read_bytes(input, reinterpret_cast<char*>(values.data()),
+                       values.size() * sizeof(float));
+        }
+    } else {
+        for (float& value : values) {
+            std::array<unsigned char, sizeof(std::uint32_t)> bytes{};
+            read_bytes(input, reinterpret_cast<char*>(bytes.data()), bytes.size());
+            std::uint32_t bits = 0U;
+            for (std::size_t index = 0U; index < bytes.size(); ++index) {
+                bits |= static_cast<std::uint32_t>(bytes[index]) << (index * 8U);
+            }
+            value = std::bit_cast<float>(bits);
+        }
+    }
+    for (const float value : values) {
         if (!std::isfinite(value)) {
             throw std::runtime_error("checkpoint contains a non-finite parameter");
         }
@@ -375,19 +495,24 @@ TrainingMetrics TransformerTrainer::train_batch(
     std::size_t token_total = 0U;
     for (const TrainingExample& example : examples) {
         validate_example(example);
+        if (token_total > std::numeric_limits<std::size_t>::max() - example.input_ids.size()) {
+            optimizer_.zero_grad();
+            throw std::overflow_error("training token count overflow");
+        }
+        token_total += example.input_ids.size();
+    }
+    for (const TrainingExample& example : examples) {
         const Tensor loss = example_loss(example);
         const float scalar_loss = loss.values().at(0U);
         if (!std::isfinite(scalar_loss)) {
             optimizer_.zero_grad();
             throw std::runtime_error("training produced a non-finite loss");
         }
-        loss_total += static_cast<double>(scalar_loss);
-        if (token_total > std::numeric_limits<std::size_t>::max() - example.input_ids.size()) {
-            optimizer_.zero_grad();
-            throw std::overflow_error("training token count overflow");
-        }
-        token_total += example.input_ids.size();
-        (loss / static_cast<float>(examples.size())).backward();
+        const float token_weight = static_cast<float>(example.input_ids.size()) /
+                                   static_cast<float>(token_total);
+        loss_total += static_cast<double>(scalar_loss) *
+                      static_cast<double>(example.input_ids.size());
+        (loss * token_weight).backward();
     }
 
     const auto parameters = model_->parameters();
@@ -406,7 +531,7 @@ TrainingMetrics TransformerTrainer::train_batch(
         .optimizer_update = optimizer_.update_count(),
         .example_count = examples.size(),
         .token_count = token_total,
-        .mean_loss = static_cast<float>(loss_total / static_cast<double>(examples.size())),
+        .mean_loss = static_cast<float>(loss_total / static_cast<double>(token_total)),
         .gradient_norm = std::min(unclipped_gradient_norm, config_.gradient_clip_norm),
         .learning_rate = next_learning_rate,
     };
@@ -438,13 +563,13 @@ TrainingSummary TransformerTrainer::train_dataset(const TokenDataset& dataset,
             summary.example_count += metrics.example_count;
             summary.token_count += metrics.token_count;
             loss_total += static_cast<double>(metrics.mean_loss) *
-                          static_cast<double>(metrics.example_count);
+                          static_cast<double>(metrics.token_count);
             summary.last_learning_rate = metrics.learning_rate;
             begin = end;
         }
     }
     summary.mean_loss = static_cast<float>(loss_total /
-                                           static_cast<double>(summary.example_count));
+                                           static_cast<double>(summary.token_count));
     return summary;
 }
 
@@ -454,6 +579,7 @@ float TransformerTrainer::evaluate(const std::span<const TrainingExample> exampl
     }
     NoGradGuard no_grad;
     double loss_total = 0.0;
+    std::size_t token_total = 0U;
     for (const TrainingExample& example : examples) {
         validate_example(example);
         const Tensor loss = example_loss(example);
@@ -461,9 +587,15 @@ float TransformerTrainer::evaluate(const std::span<const TrainingExample> exampl
         if (!std::isfinite(scalar_loss)) {
             throw std::runtime_error("evaluation produced a non-finite loss");
         }
-        loss_total += static_cast<double>(scalar_loss);
+        if (token_total > std::numeric_limits<std::size_t>::max() -
+                              example.input_ids.size()) {
+            throw std::overflow_error("evaluation token count overflow");
+        }
+        token_total += example.input_ids.size();
+        loss_total += static_cast<double>(scalar_loss) *
+                      static_cast<double>(example.input_ids.size());
     }
-    return static_cast<float>(loss_total / static_cast<double>(examples.size()));
+    return static_cast<float>(loss_total / static_cast<double>(token_total));
 }
 
 float TransformerTrainer::evaluate_dataset(const TokenDataset& dataset) const {
@@ -504,11 +636,8 @@ void TransformerTrainer::save_checkpoint(const std::string& path) const {
     }
     const std::filesystem::path temporary = destination.string() + ".tmp";
     const TemporaryCheckpointCleanup cleanup{temporary};
-    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-    if (!output) {
-        throw std::runtime_error("could not open temporary trainer checkpoint");
-    }
-    write_bytes(output, checkpoint_magic.data(), checkpoint_magic.size());
+    CheckpointWriter output(temporary);
+    write_bytes(output, checkpoint_magic_v2.data(), checkpoint_magic_v2.size());
     write_u64(output, model_fingerprint(model_->config()));
     const auto parameters = model_->parameters();
     write_u64(output, to_u64(parameters.size(), "parameter tensor count"));
@@ -516,26 +645,20 @@ void TransformerTrainer::save_checkpoint(const std::string& path) const {
         if (parameter == nullptr) {
             throw std::runtime_error("model exposed a null parameter");
         }
-        write_float_vector(output, parameter->values());
+        write_float_vector_v2(output, parameter->values());
     }
-    const AdamW::State state = optimizer_.state();
-    write_u64(output, to_u64(state.update_count, "optimizer update count"));
-    write_u64(output, to_u64(state.first_moment.size(), "first moment count"));
-    for (const auto& values : state.first_moment) {
-        write_float_vector(output, values);
+    const auto& first_moments = optimizer_.first_moments();
+    const auto& second_moments = optimizer_.second_moments();
+    if (first_moments.size() != second_moments.size()) {
+        throw std::runtime_error("AdamW moment banks disagree during checkpoint save");
     }
-    write_u64(output, to_u64(state.second_moment.size(), "second moment count"));
-    for (const auto& values : state.second_moment) {
-        write_float_vector(output, values);
+    write_u64(output, to_u64(optimizer_.update_count(), "optimizer update count"));
+    write_u64(output, to_u64(first_moments.size(), "optimizer moment count"));
+    for (std::size_t index = 0U; index < first_moments.size(); ++index) {
+        write_float_vector_v2(output, first_moments[index]);
+        write_float_vector_v2(output, second_moments[index]);
     }
-    output.flush();
-    if (!output) {
-        throw std::runtime_error("failed to flush trainer checkpoint");
-    }
-    output.close();
-    if (!output) {
-        throw std::runtime_error("failed to close trainer checkpoint");
-    }
+    output.finish();
     std::error_code error;
     std::filesystem::rename(temporary, destination, error);
     if (error) {
@@ -562,9 +685,10 @@ void TransformerTrainer::load_checkpoint(const std::string& path) {
     if (!input) {
         throw std::runtime_error("could not open trainer checkpoint");
     }
-    std::string magic(checkpoint_magic.size(), '\0');
+    std::string magic(checkpoint_magic_v2.size(), '\0');
     read_bytes(input, magic.data(), magic.size());
-    if (magic != checkpoint_magic) {
+    const bool legacy_v1 = magic == checkpoint_magic_v1;
+    if (!legacy_v1 && magic != checkpoint_magic_v2) {
         throw std::runtime_error("trainer checkpoint magic does not match");
     }
     if (read_u64(input) != model_fingerprint(model_->config())) {
@@ -575,45 +699,113 @@ void TransformerTrainer::load_checkpoint(const std::string& path) {
     if (parameter_count != parameters.size()) {
         throw std::runtime_error("trainer checkpoint parameter count does not match model");
     }
-    std::vector<std::vector<float>> parameter_values;
-    parameter_values.reserve(parameter_count);
-    for (const Tensor* parameter : parameters) {
+    for (Tensor* parameter : parameters) {
         if (parameter == nullptr) {
             throw std::runtime_error("model exposed a null parameter");
         }
-        parameter_values.push_back(read_float_vector(input, parameter->numel()));
+        parameter->mutable_values() =
+            read_float_vector(input, parameter->numel(), legacy_v1);
+        parameter->zero_grad();
     }
 
-    AdamW::State state;
-    state.update_count = from_u64(read_u64(input), "optimizer update count");
-    const std::size_t first_count = from_u64(read_u64(input), "first moment count");
-    if (first_count != parameters.size()) {
-        throw std::runtime_error("trainer checkpoint first moment count does not match model");
+    const std::size_t update_count =
+        from_u64(read_u64(input), "optimizer update count");
+    if (legacy_v1) {
+        AdamW::State state;
+        state.update_count = update_count;
+        const std::size_t first_count = from_u64(read_u64(input), "first moment count");
+        if (first_count != parameters.size()) {
+            throw std::runtime_error("trainer checkpoint first moment count does not match model");
+        }
+        state.first_moment.reserve(first_count);
+        for (const Tensor* parameter : parameters) {
+            state.first_moment.push_back(
+                read_float_vector(input, parameter->numel(), true));
+        }
+        const std::size_t second_count = from_u64(read_u64(input), "second moment count");
+        if (second_count != parameters.size()) {
+            throw std::runtime_error("trainer checkpoint second moment count does not match model");
+        }
+        state.second_moment.reserve(second_count);
+        for (const Tensor* parameter : parameters) {
+            state.second_moment.push_back(
+                read_float_vector(input, parameter->numel(), true));
+        }
+        optimizer_.load_state(std::move(state));
+    } else {
+        const std::size_t moment_count =
+            from_u64(read_u64(input), "optimizer moment count");
+        if (moment_count != parameters.size()) {
+            throw std::runtime_error("trainer checkpoint moment count does not match model");
+        }
+        for (std::size_t index = 0U; index < parameters.size(); ++index) {
+            std::vector<float> first =
+                read_float_vector(input, parameters[index]->numel(), false);
+            std::vector<float> second =
+                read_float_vector(input, parameters[index]->numel(), false);
+            optimizer_.load_moment_pair(index, std::move(first), std::move(second));
+        }
+        optimizer_.set_update_count(update_count);
     }
-    state.first_moment.reserve(first_count);
-    for (const Tensor* parameter : parameters) {
+}
+
+std::size_t TransformerTrainer::load_model_weights(TransformerModel& model,
+                                                   const std::string& path) {
+    if (path.empty()) {
+        throw std::invalid_argument("checkpoint path must not be empty");
+    }
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw std::runtime_error("could not open trainer checkpoint");
+    }
+    std::string magic(checkpoint_magic_v2.size(), '\0');
+    read_bytes(input, magic.data(), magic.size());
+    const bool legacy_v1 = magic == checkpoint_magic_v1;
+    if (!legacy_v1 && magic != checkpoint_magic_v2) {
+        throw std::runtime_error("trainer checkpoint magic does not match");
+    }
+    if (read_u64(input) != model_fingerprint(model.config())) {
+        throw std::runtime_error("trainer checkpoint model configuration does not match model");
+    }
+    const auto parameters = model.parameters();
+    const std::size_t parameter_count = from_u64(read_u64(input), "parameter tensor count");
+    if (parameter_count != parameters.size()) {
+        throw std::runtime_error("trainer checkpoint parameter count does not match model");
+    }
+    for (Tensor* parameter : parameters) {
         if (parameter == nullptr) {
             throw std::runtime_error("model exposed a null parameter");
         }
-        state.first_moment.push_back(read_float_vector(input, parameter->numel()));
-    }
-    const std::size_t second_count = from_u64(read_u64(input), "second moment count");
-    if (second_count != parameters.size()) {
-        throw std::runtime_error("trainer checkpoint second moment count does not match model");
-    }
-    state.second_moment.reserve(second_count);
-    for (const Tensor* parameter : parameters) {
-        if (parameter == nullptr) {
-            throw std::runtime_error("model exposed a null parameter");
-        }
-        state.second_moment.push_back(read_float_vector(input, parameter->numel()));
+        parameter->mutable_values() = read_float_vector(input, parameter->numel(), legacy_v1);
+        parameter->zero_grad();
     }
 
-    optimizer_.load_state(std::move(state));
-    for (std::size_t index = 0U; index < parameters.size(); ++index) {
-        parameters[index]->mutable_values() = std::move(parameter_values[index]);
-        parameters[index]->zero_grad();
+    const std::size_t update_count =
+        from_u64(read_u64(input), "optimizer update count");
+    const std::size_t moment_count =
+        from_u64(read_u64(input), legacy_v1 ? "first moment count" : "optimizer moment count");
+    if (moment_count != parameters.size()) {
+        throw std::runtime_error("trainer checkpoint optimizer moment count does not match model");
     }
+    if (legacy_v1) {
+        for (const Tensor* parameter : parameters) {
+            (void)read_float_vector(input, parameter->numel(), true);
+        }
+        const std::size_t second_count =
+            from_u64(read_u64(input), "second moment count");
+        if (second_count != parameters.size()) {
+            throw std::runtime_error("trainer checkpoint second moment count does not match model");
+        }
+        for (const Tensor* parameter : parameters) {
+            (void)read_float_vector(input, parameter->numel(), true);
+        }
+    } else {
+        for (const Tensor* parameter : parameters) {
+            (void)read_float_vector(input, parameter->numel(), false);
+            (void)read_float_vector(input, parameter->numel(), false);
+        }
+    }
+    return update_count;
 }
 
 }  // namespace agentari::nn

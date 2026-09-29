@@ -25,6 +25,7 @@ kill -TERM "$AGENTARI_PID"
 printf '%s\n' "Stop requested for AgentAri training (pid=$AGENTARI_PID)."
 for AGENTARI_WAIT_STEP in {1..40}; do
     if ! agentari_pid_alive "$AGENTARI_PID"; then
+        agentari_clear_active_run
         printf '%s\n' 'Training stopped cleanly; the latest checkpoint is resumable.'
         exit 0
     fi

@@ -135,6 +135,14 @@ private:
 
 [[nodiscard]] bool gradients_enabled() noexcept;
 
+// Runs an exact forward pass without retaining its internal autograd graph,
+// then recomputes that function during backward. This trades additional CPU
+// work for substantially lower activation memory without approximating data
+// or gradients.
+[[nodiscard]] Tensor activation_checkpoint(
+    const Tensor& input,
+    std::function<Tensor(const Tensor&)> function);
+
 [[nodiscard]] Tensor operator+(const Tensor& left, const Tensor& right);
 [[nodiscard]] Tensor operator-(const Tensor& left, const Tensor& right);
 [[nodiscard]] Tensor operator*(const Tensor& left, const Tensor& right);
@@ -172,7 +180,8 @@ private:
                                                   const Tensor& key,
                                                   const Tensor& value,
                                                   bool causal,
-                                                  std::size_t query_position_offset = 0U);
+                                                  std::size_t query_position_offset = 0U,
+                                                  std::size_t active_key_length = 0U);
 
 // Concatenates two [batch, heads, sequence, features] tensors along sequence.
 // This is intentionally inference-oriented and does not build an autograd

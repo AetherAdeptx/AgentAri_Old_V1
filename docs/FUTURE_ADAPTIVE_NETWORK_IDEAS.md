@@ -1,8 +1,10 @@
 # Future adaptive-network ideas
 
-This note records research directions proposed for AgentAri. None of the
-mechanisms below are currently implemented. They must be introduced through
-small, measurable experiments and compared with a fixed-topology baseline.
+This note records research directions proposed for AgentAri. The first bounded
+foundations now exist: five immutable capability-neuron families occupy 0.1%
+of the default spatial mix, and sampled Wikipedia blocks can enter a lossless
+provenance-preserving RAG store. Heat/residency, structural plasticity, and
+learned routing remain future experiments and require measured baselines.
 
 ## 1. Immutable capability neurons
 

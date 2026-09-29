@@ -1,5 +1,6 @@
 #pragma once
 
+#include "agentari/FunctionalNeurons.hpp"
 #include "agentari/Neuron.hpp"
 
 #include <algorithm>
@@ -536,11 +537,19 @@ private:
 
 inline NeuronMixConfig default_neuron_mix() {
     NeuronMixConfig mix;
-    mix.add_percentage(NeuronType::basic, 10.0F);
-    mix.add_percentage(NeuronType::modern_gated, 35.0F);
-    mix.add_percentage(NeuronType::compact_modern, 20.0F);
-    mix.add_percentage(NeuronType::binary_inference, 10.0F);
-    mix.add_percentage(NeuronType::sparse_modern, 25.0F);
+    // Learned families retain 99.9% of the network. Five immutable capability
+    // families share the remaining 0.1% and are deterministically scattered
+    // through layer capacity by the normal symmetric allocator.
+    mix.add_percentage(NeuronType::basic, 9.99F);
+    mix.add_percentage(NeuronType::modern_gated, 34.965F);
+    mix.add_percentage(NeuronType::compact_modern, 19.98F);
+    mix.add_percentage(NeuronType::binary_inference, 9.99F);
+    mix.add_percentage(NeuronType::sparse_modern, 24.975F);
+    mix.add_custom_percentage<CalculatorNeuron>("calculator", 0.02F);
+    mix.add_custom_percentage<LogicGateNeuron>("logic_gate", 0.02F);
+    mix.add_custom_percentage<ColorTransformNeuron>("color_transform", 0.02F);
+    mix.add_custom_percentage<GeometryTransformNeuron>("geometry_transform", 0.02F);
+    mix.add_custom_percentage<AudioProcessingNeuron>("audio_processing", 0.02F);
     return mix;
 }
 

@@ -447,7 +447,10 @@ void Tensor::set_requires_grad(bool enabled) {
     if (enabled) {
         implementation_->grad.assign(implementation_->data.size(), 0.0F);
     } else {
-        implementation_->grad.clear();
+        // clear() leaves vector capacity allocated. Release the backing store
+        // as well because inference-only models use this path specifically to
+        // remove training memory from the resident set.
+        std::vector<float>().swap(implementation_->grad);
     }
 }
 
@@ -516,6 +519,56 @@ void Tensor::backward(const Tensor& gradient) const {
 Tensor Tensor::detach() const {
     require_defined(*this, "detach");
     return Tensor(shape(), values(), false);
+}
+
+Tensor activation_checkpoint(
+    const Tensor& input,
+    std::function<Tensor(const Tensor&)> function) {
+    require_defined(input, "activation_checkpoint");
+    if (!function) {
+        throw std::invalid_argument("activation checkpoint requires a function");
+    }
+    if (!gradients_enabled() || !input.requires_grad()) {
+        return function(input);
+    }
+
+    Shape output_shape;
+    std::vector<float> output_values;
+    {
+        NoGradGuard no_grad;
+        const Tensor detached_output = function(input.detach());
+        if (!detached_output.defined()) {
+            throw std::runtime_error("activation checkpoint function returned no tensor");
+        }
+        output_shape = detached_output.shape();
+        output_values = detached_output.values();
+    }
+
+    Tensor output(output_shape, std::move(output_values), true);
+    const auto input_impl = input.internal();
+    const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
+    attach_node(output, {input_impl},
+                [input_impl, output_impl, function = std::move(function), output_shape]() {
+        const auto result = output_impl.lock();
+        if (result == nullptr) {
+            return;
+        }
+        Tensor replay_input(input_impl->shape, input_impl->data, true);
+        const Tensor replay_output = function(replay_input);
+        if (replay_output.shape() != output_shape) {
+            throw std::runtime_error("activation checkpoint recompute shape changed");
+        }
+        replay_output.backward(Tensor(output_shape, result->grad, false));
+        if (input_impl->requires_grad) {
+            const auto& replay_gradient = replay_input.grad_values();
+            parallel::Config parallel_config;
+            parallel_config.minimum_parallel_work = 2048U;
+            parallel::parallel_for(0U, replay_gradient.size(), [&](std::size_t index) {
+                input_impl->grad[index] += replay_gradient[index];
+            }, parallel_config);
+        }
+    });
+    return output;
 }
 
 Tensor Tensor::reshape(Shape new_shape) const {
@@ -1183,7 +1236,8 @@ Tensor scaled_dot_product_attention(const Tensor& query,
                                     const Tensor& key,
                                     const Tensor& value,
                                     bool causal,
-                                    std::size_t query_position_offset) {
+                                    std::size_t query_position_offset,
+                                    std::size_t active_key_length) {
     require_defined(query, "scaled_dot_product_attention");
     require_defined(key, "scaled_dot_product_attention");
     require_defined(value, "scaled_dot_product_attention");
@@ -1201,7 +1255,13 @@ Tensor scaled_dot_product_attention(const Tensor& query,
     const std::size_t query_heads = query.shape()[1];
     const std::size_t key_value_heads = key.shape()[1];
     const std::size_t query_length = query.shape()[2];
-    const std::size_t key_length = key.shape()[2];
+    const std::size_t key_storage_length = key.shape()[2];
+    const std::size_t key_length = active_key_length == 0U
+                                       ? key_storage_length
+                                       : active_key_length;
+    if (key_length == 0U || key_length > key_storage_length) {
+        throw std::invalid_argument("attention active key length is outside storage");
+    }
     const std::size_t head_dimension = query.shape()[3];
     const std::size_t value_dimension = value.shape()[3];
     const float scale = 1.0F / std::sqrt(static_cast<float>(head_dimension));
@@ -1217,78 +1277,73 @@ Tensor scaled_dot_product_attention(const Tensor& query,
         }
         return left * right;
     };
-    const std::size_t probability_count = checked_product(
-        checked_product(checked_product(batch, query_heads,
-                                        "attention probability shape is too large"),
-                        query_length, "attention probability shape is too large"),
-        key_length, "attention probability shape is too large");
     const std::size_t output_count = checked_product(
         checked_product(checked_product(batch, query_heads,
                                         "attention output shape is too large"),
                         query_length, "attention output shape is too large"),
         value_dimension, "attention output shape is too large");
-    std::vector<float> probabilities(probability_count, 0.0F);
     std::vector<float> output_data(output_count, 0.0F);
 
-    const auto probability_index = [query_heads, query_length, key_length](std::size_t batch_index,
-                                                                             std::size_t head,
-                                                                             std::size_t query_index,
-                                                                             std::size_t key_index) {
-        return ((batch_index * query_heads + head) * query_length + query_index) * key_length + key_index;
-    };
     parallel::Config parallel_config;
     parallel_config.minimum_parallel_work = 16U;
     parallel::parallel_for(0U, batch * query_heads * query_length,
                            [&](std::size_t flat_index) {
-            const std::size_t query_index = flat_index % query_length;
-            const std::size_t head = (flat_index / query_length) % query_heads;
-            const std::size_t batch_index = flat_index / (query_heads * query_length);
-            const std::size_t queries_per_key_value_head = query_heads / key_value_heads;
-            const std::size_t key_value_head = head / queries_per_key_value_head;
-                const std::size_t last_key = causal
-                                                  ? std::min(key_length, query_position_offset + query_index + 1U)
-                                                  : key_length;
-                if (last_key == 0U) {
-                    return;
-                }
-                float maximum = -std::numeric_limits<float>::infinity();
-                for (std::size_t key_index = 0U; key_index < last_key; ++key_index) {
-                    float score = 0.0F;
-                    for (std::size_t dimension = 0U; dimension < head_dimension; ++dimension) {
-                        const std::size_t query_offset =
-                            ((batch_index * query_heads + head) * query_length + query_index) * head_dimension;
-                        const std::size_t key_offset =
-                            ((batch_index * key_value_heads + key_value_head) * key_length + key_index) *
-                            head_dimension;
-                        score += query.values()[query_offset + dimension] * key.values()[key_offset + dimension];
-                    }
-                    const float scaled_score = score * scale;
-                    probabilities[probability_index(batch_index, head, query_index, key_index)] = scaled_score;
-                    maximum = std::max(maximum, scaled_score);
-                }
-                float denominator = 0.0F;
-                for (std::size_t key_index = 0U; key_index < last_key; ++key_index) {
-                    const std::size_t probability_offset =
-                        probability_index(batch_index, head, query_index, key_index);
-                    probabilities[probability_offset] = std::exp(probabilities[probability_offset] - maximum);
-                    denominator += probabilities[probability_offset];
-                }
-                if (!(denominator > 0.0F) || !std::isfinite(denominator)) {
-                    throw std::runtime_error("attention softmax denominator is invalid");
-                }
-                for (std::size_t key_index = 0U; key_index < last_key; ++key_index) {
-                    const std::size_t probability_offset =
-                        probability_index(batch_index, head, query_index, key_index);
-                    probabilities[probability_offset] /= denominator;
-                    const std::size_t value_offset =
-                        ((batch_index * key_value_heads + key_value_head) * key_length + key_index) * value_dimension;
-                    const std::size_t output_offset =
-                        ((batch_index * query_heads + head) * query_length + query_index) * value_dimension;
-                    for (std::size_t dimension = 0U; dimension < value_dimension; ++dimension) {
-                        output_data[output_offset + dimension] += probabilities[probability_offset] *
-                                                                  value.values()[value_offset + dimension];
-                    }
-                }
+        const std::size_t query_index = flat_index % query_length;
+        const std::size_t head = (flat_index / query_length) % query_heads;
+        const std::size_t batch_index = flat_index / (query_heads * query_length);
+        const std::size_t queries_per_key_value_head = query_heads / key_value_heads;
+        const std::size_t key_value_head = head / queries_per_key_value_head;
+        const std::size_t last_key = causal
+                                         ? std::min(key_length,
+                                                    query_position_offset + query_index + 1U)
+                                         : key_length;
+        if (last_key == 0U) {
+            return;
+        }
+        const std::size_t query_offset =
+            ((batch_index * query_heads + head) * query_length + query_index) *
+            head_dimension;
+        const std::size_t output_offset =
+            ((batch_index * query_heads + head) * query_length + query_index) *
+            value_dimension;
+
+        // Exact online softmax: maintain a rescaled numerator and denominator
+        // for one query row. This avoids retaining O(sequence^2) attention
+        // probabilities while producing the same causal attention result.
+        float running_maximum = -std::numeric_limits<float>::infinity();
+        float denominator = 0.0F;
+        for (std::size_t key_index = 0U; key_index < last_key; ++key_index) {
+            const std::size_t key_offset =
+                ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
+                head_dimension;
+            float score = 0.0F;
+            for (std::size_t dimension = 0U; dimension < head_dimension; ++dimension) {
+                score += query.values()[query_offset + dimension] *
+                         key.values()[key_offset + dimension];
+            }
+            score *= scale;
+            const float next_maximum = std::max(running_maximum, score);
+            const float previous_scale = std::isfinite(running_maximum)
+                                             ? std::exp(running_maximum - next_maximum)
+                                             : 0.0F;
+            const float current_weight = std::exp(score - next_maximum);
+            denominator = denominator * previous_scale + current_weight;
+            const std::size_t value_offset =
+                ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
+                value_dimension;
+            for (std::size_t dimension = 0U; dimension < value_dimension; ++dimension) {
+                output_data[output_offset + dimension] =
+                    output_data[output_offset + dimension] * previous_scale +
+                    current_weight * value.values()[value_offset + dimension];
+            }
+            running_maximum = next_maximum;
+        }
+        if (!(denominator > 0.0F) || !std::isfinite(denominator)) {
+            throw std::runtime_error("attention softmax denominator is invalid");
+        }
+        for (std::size_t dimension = 0U; dimension < value_dimension; ++dimension) {
+            output_data[output_offset + dimension] /= denominator;
+        }
                            }, parallel_config);
 
     Tensor output(Shape{batch, query_heads, query_length, value_dimension},
@@ -1298,21 +1353,14 @@ Tensor scaled_dot_product_attention(const Tensor& query,
     const auto value_impl = value.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {query_impl, key_impl, value_impl},
-                [query_impl, key_impl, value_impl, output_impl, probabilities = std::move(probabilities),
-                 causal, query_position_offset, batch, query_heads, key_value_heads, query_length, key_length,
-                 head_dimension, value_dimension, scale]() {
+                [query_impl, key_impl, value_impl, output_impl, causal,
+                 query_position_offset, batch, query_heads, key_value_heads,
+                 query_length, key_length, key_storage_length, head_dimension,
+                 value_dimension, scale]() {
                     const auto result = output_impl.lock();
                     if (result == nullptr) {
                         return;
                     }
-                    const auto gradient_probability_index =
-                        [query_heads, query_length, key_length](std::size_t batch_index,
-                                                                std::size_t head,
-                                                                std::size_t query_index,
-                                                                std::size_t key_index) {
-                        return ((batch_index * query_heads + head) * query_length + query_index) * key_length +
-                               key_index;
-                    };
                     for (std::size_t batch_index = 0U; batch_index < batch; ++batch_index) {
                         for (std::size_t head = 0U; head < query_heads; ++head) {
                             const std::size_t queries_per_key_value_head = query_heads / key_value_heads;
@@ -1322,37 +1370,73 @@ Tensor scaled_dot_product_attention(const Tensor& query,
                                                                   ? std::min(key_length,
                                                                              query_position_offset + query_index + 1U)
                                                                   : key_length;
+                                const std::size_t query_offset =
+                                    ((batch_index * query_heads + head) * query_length + query_index) *
+                                    head_dimension;
+                                const std::size_t output_offset =
+                                    ((batch_index * query_heads + head) * query_length + query_index) *
+                                    value_dimension;
+
+                                float maximum = -std::numeric_limits<float>::infinity();
+                                for (std::size_t key_index = 0U; key_index < last_key; ++key_index) {
+                                    const std::size_t key_offset =
+                                        ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
+                                        head_dimension;
+                                    float score = 0.0F;
+                                    for (std::size_t dimension = 0U; dimension < head_dimension; ++dimension) {
+                                        score += query_impl->data[query_offset + dimension] *
+                                                 key_impl->data[key_offset + dimension];
+                                    }
+                                    maximum = std::max(maximum, score * scale);
+                                }
+                                float denominator = 0.0F;
+                                for (std::size_t key_index = 0U; key_index < last_key; ++key_index) {
+                                    const std::size_t key_offset =
+                                        ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
+                                        head_dimension;
+                                    float score = 0.0F;
+                                    for (std::size_t dimension = 0U; dimension < head_dimension; ++dimension) {
+                                        score += query_impl->data[query_offset + dimension] *
+                                                 key_impl->data[key_offset + dimension];
+                                    }
+                                    denominator += std::exp(score * scale - maximum);
+                                }
+                                if (!(denominator > 0.0F) || !std::isfinite(denominator)) {
+                                    throw std::runtime_error("attention backward softmax denominator is invalid");
+                                }
+                                const auto probability_for = [&](const std::size_t key_index) {
+                                    const std::size_t key_offset =
+                                        ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
+                                        head_dimension;
+                                    float score = 0.0F;
+                                    for (std::size_t dimension = 0U; dimension < head_dimension; ++dimension) {
+                                        score += query_impl->data[query_offset + dimension] *
+                                                 key_impl->data[key_offset + dimension];
+                                    }
+                                    return std::exp(score * scale - maximum) / denominator;
+                                };
                                 float weighted_gradient = 0.0F;
                                 for (std::size_t key_index = 0U; key_index < last_key; ++key_index) {
-                                    const std::size_t probability_offset =
-                                        gradient_probability_index(batch_index, head, query_index, key_index);
-                                    const std::size_t output_offset =
-                                        ((batch_index * query_heads + head) * query_length + query_index) *
-                                        value_dimension;
                                     const std::size_t value_offset =
-                                        ((batch_index * key_value_heads + key_value_head) * key_length + key_index) *
+                                        ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
                                         value_dimension;
+                                    const float probability = probability_for(key_index);
                                     float probability_gradient = 0.0F;
                                     for (std::size_t dimension = 0U; dimension < value_dimension; ++dimension) {
                                         const float output_gradient = result->grad[output_offset + dimension];
                                         if (value_impl->requires_grad) {
                                             value_impl->grad[value_offset + dimension] +=
-                                                probabilities[probability_offset] * output_gradient;
+                                                probability * output_gradient;
                                         }
                                         probability_gradient += output_gradient * value_impl->data[value_offset + dimension];
                                     }
-                                    weighted_gradient += probability_gradient * probabilities[probability_offset];
+                                    weighted_gradient += probability_gradient * probability;
                                 }
                                 for (std::size_t key_index = 0U; key_index < last_key; ++key_index) {
-                                    const std::size_t probability_offset =
-                                        gradient_probability_index(batch_index, head, query_index, key_index);
                                     const float probability_gradient = [&]() {
                                         float dot_product = 0.0F;
-                                        const std::size_t output_offset =
-                                            ((batch_index * query_heads + head) * query_length + query_index) *
-                                            value_dimension;
                                         const std::size_t value_offset =
-                                            ((batch_index * key_value_heads + key_value_head) * key_length + key_index) *
+                                            ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
                                             value_dimension;
                                         for (std::size_t dimension = 0U; dimension < value_dimension; ++dimension) {
                                             dot_product += result->grad[output_offset + dimension] *
@@ -1360,13 +1444,10 @@ Tensor scaled_dot_product_attention(const Tensor& query,
                                         }
                                         return dot_product;
                                     }();
-                                    const float score_gradient = probabilities[probability_offset] *
+                                    const float score_gradient = probability_for(key_index) *
                                                                  (probability_gradient - weighted_gradient);
-                                    const std::size_t query_offset =
-                                        ((batch_index * query_heads + head) * query_length + query_index) *
-                                        head_dimension;
                                     const std::size_t key_offset =
-                                        ((batch_index * key_value_heads + key_value_head) * key_length + key_index) *
+                                        ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
                                         head_dimension;
                                     if (query_impl->requires_grad) {
                                         for (std::size_t dimension = 0U; dimension < head_dimension; ++dimension) {

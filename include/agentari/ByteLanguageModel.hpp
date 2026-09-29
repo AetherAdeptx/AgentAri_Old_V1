@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <random>
 #include <string>
 #include <string_view>
@@ -23,7 +24,7 @@ struct ByteTrainingConfig {
     std::size_t maximum_windows_per_file{64U};
     std::size_t maximum_updates{100U};
     std::size_t epochs{1U};
-    std::size_t checkpoint_every_updates{10U};
+    std::size_t checkpoint_every_updates{100U};
     std::size_t maximum_duration_seconds{0U}; // zero means no wall-clock limit.
     std::string checkpoint_path{};
     // Randomized byte windows expose the trainer to the middle and end of
@@ -64,13 +65,16 @@ struct ByteEvaluationReport {
 class ByteLanguageModel {
 public:
     ByteLanguageModel();
-    ByteLanguageModel(TransformerConfig model_config, TrainerConfig trainer_config);
+    ByteLanguageModel(TransformerConfig model_config,
+                      TrainerConfig trainer_config,
+                      bool lazy_training = false);
 
     [[nodiscard]] static TransformerConfig default_model_config();
     [[nodiscard]] static TrainerConfig default_trainer_config();
     // "legacy" preserves the original 128-token checkpoint configuration.
-    // "context-512", "long-context", and "ambitious" are isolated larger
-    // experiments with incompatible checkpoint shapes.
+    // "context-512", "long-context", "ambitious", "dense-500m-12k",
+    // "dense-500m-16k", "dense-700m-24k", and "dense-1b-24k" are isolated
+    // larger experiments with incompatible checkpoint shapes.
     [[nodiscard]] static TransformerConfig model_config_for_profile(std::string_view profile);
     [[nodiscard]] static TrainerConfig trainer_config_for_profile(std::string_view profile);
 
@@ -89,6 +93,15 @@ public:
                                    std::uint64_t seed = 0xC0FFEEULL,
                                    float top_p = 0.92F,
                                    float repetition_penalty = 1.08F) const;
+    [[nodiscard]] std::vector<std::string> chat_branches(
+        std::string_view prompt,
+        std::size_t branch_count = 4U,
+        std::size_t maximum_new_tokens = 96U,
+        float temperature = 0.8F,
+        std::size_t top_k = 40U,
+        std::uint64_t seed = 0xC0FFEEULL,
+        float top_p = 0.92F,
+        float repetition_penalty = 1.08F) const;
 
     [[nodiscard]] std::size_t optimizer_update_count() const noexcept;
     [[nodiscard]] std::size_t parameter_count() const noexcept;
@@ -97,9 +110,15 @@ public:
 
 private:
     TransformerModel model_;
-    TransformerTrainer trainer_;
+    TrainerConfig trainer_config_;
+    std::unique_ptr<TransformerTrainer> trainer_;
+    bool lazy_training_{false};
+    std::size_t loaded_checkpoint_updates_{0U};
+    std::string loaded_checkpoint_path_;
 
-    [[nodiscard]] static std::vector<std::size_t> read_bytes(
+    TransformerTrainer& ensure_trainer();
+
+    [[nodiscard]] static std::vector<std::uint8_t> read_bytes(
         const std::filesystem::path& path,
         std::size_t maximum_bytes,
         std::size_t& bytes_read,

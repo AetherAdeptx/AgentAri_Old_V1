@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# Compatibility name: the active console is the single dense 12K model.
 SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-
-export AGENTARI_TRAINING_ROOT="${AGENTARI_TRAINING_ROOT:-/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/context-512}"
-export AGENTARI_TRANSFORMER_PROFILE="${AGENTARI_TRANSFORMER_PROFILE:-context-512}"
 exec "$SCRIPT_DIRECTORY/agentari" "$@"

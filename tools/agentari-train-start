@@ -18,8 +18,36 @@ Environment overrides:
   AGENTARI_TRAIN_CORPUS_ROOT  Recursive training corpus
   AGENTARI_TRAIN_RUN_ROOT     Checkpoint, status, and log directory
   AGENTARI_TRAIN_CHECKPOINT   Explicit checkpoint to resume/write
-  AGENTARI_TRAIN_PROFILE      Profile; defaults to context-512
+  AGENTARI_TRAIN_PROFILE      Profile; defaults to dense-500m-12k
+  AGENTARI_TRAIN_REQUIRE_T7   1 refuses internal-storage fallback (default: 0)
+  AGENTARI_TRAIN_NICE         Process niceness; defaults to 19 (lowest CPU priority)
+  AGENTARI_TRAIN_IONICE_CLASS I/O class; defaults to 3 (idle I/O)
+  AGENTARI_TRAIN_APPLY_GENTLE_DEFAULTS 0 disables gentle trainer defaults
+  AGENTARI_TRAIN_DEFAULT_WORKERS       Defaults to 0 (automatic, minus two cores)
+  AGENTARI_TRAIN_DEFAULT_MAX_CPU_USAGE Defaults to 50
+  AGENTARI_TRAIN_DEFAULT_SAMPLE_BYTES      Defaults to 2049
+  AGENTARI_TRAIN_DEFAULT_WINDOWS_PER_SAMPLE Defaults to 4
+  AGENTARI_TRAIN_DEFAULT_TRAINING_SEQUENCE Defaults to 256
+  AGENTARI_TRAIN_DEFAULT_WINDOW_STRIDE     Defaults to 256
+  AGENTARI_TRAIN_DEFAULT_BATCH_SIZE        Defaults to 4
+  AGENTARI_TRAIN_DEFAULT_UPDATES_PER_CYCLE Defaults to 1
+  AGENTARI_TRAIN_DEFAULT_CHECKPOINT_CYCLES Defaults to 100
+  AGENTARI_TRAIN_DEFAULT_CYCLE_DELAY_MS Defaults to 1000
+  AGENTARI_TRAIN_INCLUDE_CURATED  1 includes the T7 curated chat view (default)
+  AGENTARI_TRAIN_INCLUDE_AGENTIC  1 includes prepared Hermes trajectories (default)
+
+The default launcher is deliberately gentle for background use: it runs at
+the lowest normal CPU priority, idle disk priority, an automatic worker count,
+a 50 percent worker budget, one bounded update per sample, asynchronous sample
+prefetch, periodic checkpoints, and a one-second pause between cycles.
+Pass trainer options explicitly to override those defaults.
 EOF
+    exit 0
+fi
+
+AGENTARI_EXISTING_PID="$(agentari_read_pid)"
+if agentari_pid_alive "$AGENTARI_EXISTING_PID"; then
+    printf '%s\n' "AgentAri training is already running (pid=$AGENTARI_EXISTING_PID)."
     exit 0
 fi
 
@@ -28,12 +56,13 @@ if [[ ! -d "$AGENTARI_TRAIN_CORPUS_ROOT" ]]; then
     exit 1
 fi
 
-mkdir -p "$AGENTARI_TRAIN_RUN_ROOT"
-AGENTARI_EXISTING_PID="$(agentari_read_pid)"
-if agentari_pid_alive "$AGENTARI_EXISTING_PID"; then
-    printf '%s\n' "AgentAri training is already running (pid=$AGENTARI_EXISTING_PID)."
-    exit 0
+if [[ "${AGENTARI_TRAIN_REQUIRE_T7:-0}" == "1" && "$AGENTARI_STORAGE_ROOT" != /var/mnt/T7-AI/* ]]; then
+    printf '%s\n' "T7-required training refused: active storage is $AGENTARI_STORAGE_ROOT" >&2
+    printf '%s\n' 'Unset AGENTARI_TRAIN_REQUIRE_T7 or set it to 0 to allow fallback storage.' >&2
+    exit 1
 fi
+
+mkdir -p "$AGENTARI_TRAIN_RUN_ROOT"
 if [[ -f "$AGENTARI_TRAIN_PID_FILE" ]]; then
     rm -f "$AGENTARI_TRAIN_PID_FILE"
 fi
@@ -60,18 +89,123 @@ AGENTARI_COMMAND=(
     --formats "$AGENTARI_PROJECT_ROOT/agentari-training-formats.txt"
     --model-profile "$AGENTARI_TRAIN_PROFILE"
 )
-AGENTARI_COMMAND+=("$@")
+
+# Train on the clean derived chat view and prepared tool-use trajectories when
+# present. Original source data remains untouched, and every selected file is
+# recorded in training-sources.txt for reproducibility.
+if [[ "${AGENTARI_TRAIN_INCLUDE_CURATED:-1}" != "0" &&
+      -d "$AGENTARI_STORAGE_ROOT/CuratedData/chat" ]]; then
+    AGENTARI_COMMAND+=(--extra-corpus "$AGENTARI_STORAGE_ROOT/CuratedData/chat")
+fi
+if [[ "${AGENTARI_TRAIN_INCLUDE_AGENTIC:-1}" != "0" &&
+      -d "$AGENTARI_STORAGE_ROOT/AgenticData" ]]; then
+    while IFS= read -r -d '' AGENTARI_AGENTIC_SOURCE; do
+        AGENTARI_COMMAND+=(--extra-source "$AGENTARI_AGENTIC_SOURCE")
+    done < <(find "$AGENTARI_STORAGE_ROOT/AgenticData" -type f \
+                 -name agentic-train.txt -print0 2>/dev/null | sort -z)
+fi
+
+# Keep background training from competing aggressively with interactive work.
+# These are scheduling and worker-budget controls rather than a hard power or
+# temperature limit. Explicit command-line options always win.
+AGENTARI_HAS_WORKERS=0
+AGENTARI_HAS_MAX_CPU_USAGE=0
+AGENTARI_HAS_UPDATES_PER_CYCLE=0
+AGENTARI_HAS_CYCLE_DELAY_MS=0
+AGENTARI_HAS_SAMPLE_BYTES=0
+AGENTARI_HAS_WINDOWS_PER_SAMPLE=0
+AGENTARI_HAS_CHECKPOINT_CYCLES=0
+AGENTARI_HAS_TRAINING_SEQUENCE=0
+AGENTARI_HAS_WINDOW_STRIDE=0
+AGENTARI_HAS_BATCH_SIZE=0
+for AGENTARI_ARGUMENT in "$@"; do
+    case "$AGENTARI_ARGUMENT" in
+    --workers|--workers=*) AGENTARI_HAS_WORKERS=1 ;;
+    --max-cpu-usage|--max-cpu-usage=*) AGENTARI_HAS_MAX_CPU_USAGE=1 ;;
+    --updates-per-cycle|--updates-per-cycle=*) AGENTARI_HAS_UPDATES_PER_CYCLE=1 ;;
+    --cycle-delay-ms|--cycle-delay-ms=*) AGENTARI_HAS_CYCLE_DELAY_MS=1 ;;
+    --sample-bytes|--sample-bytes=*) AGENTARI_HAS_SAMPLE_BYTES=1 ;;
+    --windows-per-sample|--windows-per-sample=*) AGENTARI_HAS_WINDOWS_PER_SAMPLE=1 ;;
+    --checkpoint-every-cycles|--checkpoint-every-cycles=*) AGENTARI_HAS_CHECKPOINT_CYCLES=1 ;;
+    --training-sequence-length|--training-sequence-length=*) AGENTARI_HAS_TRAINING_SEQUENCE=1 ;;
+    --window-stride|--window-stride=*) AGENTARI_HAS_WINDOW_STRIDE=1 ;;
+    --batch-size|--batch-size=*) AGENTARI_HAS_BATCH_SIZE=1 ;;
+    esac
+done
+
+AGENTARI_DEFAULT_TRAIN_ARGS=()
+if [[ "${AGENTARI_TRAIN_APPLY_GENTLE_DEFAULTS:-1}" != "0" ]]; then
+    if ((AGENTARI_HAS_WORKERS == 0)) && [[ -n "${AGENTARI_TRAIN_DEFAULT_WORKERS:-0}" ]]; then
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--workers "${AGENTARI_TRAIN_DEFAULT_WORKERS:-0}")
+    fi
+    if ((AGENTARI_HAS_MAX_CPU_USAGE == 0)) && [[ -n "${AGENTARI_TRAIN_DEFAULT_MAX_CPU_USAGE:-50}" ]]; then
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--max-cpu-usage "${AGENTARI_TRAIN_DEFAULT_MAX_CPU_USAGE:-50}")
+    fi
+    if ((AGENTARI_HAS_SAMPLE_BYTES == 0)); then
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--sample-bytes "${AGENTARI_TRAIN_DEFAULT_SAMPLE_BYTES:-2049}")
+    fi
+    if ((AGENTARI_HAS_WINDOWS_PER_SAMPLE == 0)); then
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--windows-per-sample "${AGENTARI_TRAIN_DEFAULT_WINDOWS_PER_SAMPLE:-4}")
+    fi
+    if ((AGENTARI_HAS_TRAINING_SEQUENCE == 0)); then
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--training-sequence-length "${AGENTARI_TRAIN_DEFAULT_TRAINING_SEQUENCE:-256}")
+    fi
+    if ((AGENTARI_HAS_WINDOW_STRIDE == 0)); then
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--window-stride "${AGENTARI_TRAIN_DEFAULT_WINDOW_STRIDE:-256}")
+    fi
+    if ((AGENTARI_HAS_BATCH_SIZE == 0)); then
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--batch-size "${AGENTARI_TRAIN_DEFAULT_BATCH_SIZE:-4}")
+    fi
+    if ((AGENTARI_HAS_UPDATES_PER_CYCLE == 0)) && [[ -n "${AGENTARI_TRAIN_DEFAULT_UPDATES_PER_CYCLE:-1}" ]]; then
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--updates-per-cycle "${AGENTARI_TRAIN_DEFAULT_UPDATES_PER_CYCLE:-1}")
+    fi
+    if ((AGENTARI_HAS_CHECKPOINT_CYCLES == 0)); then
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--checkpoint-every-cycles "${AGENTARI_TRAIN_DEFAULT_CHECKPOINT_CYCLES:-100}")
+    fi
+    if ((AGENTARI_HAS_CYCLE_DELAY_MS == 0)) && [[ -n "${AGENTARI_TRAIN_DEFAULT_CYCLE_DELAY_MS:-1000}" ]]; then
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--cycle-delay-ms "${AGENTARI_TRAIN_DEFAULT_CYCLE_DELAY_MS:-1000}")
+    fi
+fi
+
+if ((${#AGENTARI_DEFAULT_TRAIN_ARGS[@]} > 0)); then
+    # Insert defaults before caller arguments so a caller can still override
+    # them on trainers that accept the last occurrence of an option.
+    AGENTARI_COMMAND=("${AGENTARI_COMMAND[@]}" "${AGENTARI_DEFAULT_TRAIN_ARGS[@]}" "$@")
+else
+    AGENTARI_COMMAND+=("$@")
+fi
+
+AGENTARI_LAUNCH_COMMAND=("${AGENTARI_COMMAND[@]}")
+AGENTARI_TRAIN_NICE="${AGENTARI_TRAIN_NICE:-19}"
+AGENTARI_TRAIN_IONICE_CLASS="${AGENTARI_TRAIN_IONICE_CLASS:-3}"
+if [[ "$AGENTARI_TRAIN_NICE" =~ ^-?[0-9]+$ ]] && command -v nice >/dev/null 2>&1; then
+    AGENTARI_LAUNCH_COMMAND=(nice -n "$AGENTARI_TRAIN_NICE" "${AGENTARI_LAUNCH_COMMAND[@]}")
+fi
+if [[ "$AGENTARI_TRAIN_IONICE_CLASS" =~ ^[1-3]$ ]] && command -v ionice >/dev/null 2>&1; then
+    AGENTARI_LAUNCH_COMMAND=(ionice -c "$AGENTARI_TRAIN_IONICE_CLASS" -- "${AGENTARI_LAUNCH_COMMAND[@]}")
+fi
 
 if command -v setsid >/dev/null 2>&1; then
-    nohup setsid "${AGENTARI_COMMAND[@]}" > "$AGENTARI_TRAIN_STDOUT_FILE" 2>&1 < /dev/null &
+    nohup setsid "${AGENTARI_LAUNCH_COMMAND[@]}" > "$AGENTARI_TRAIN_STDOUT_FILE" 2>&1 < /dev/null &
 else
-    nohup "${AGENTARI_COMMAND[@]}" > "$AGENTARI_TRAIN_STDOUT_FILE" 2>&1 < /dev/null &
+    nohup "${AGENTARI_LAUNCH_COMMAND[@]}" > "$AGENTARI_TRAIN_STDOUT_FILE" 2>&1 < /dev/null &
 fi
 AGENTARI_PID=$!
 printf '%s\n' "$AGENTARI_PID" > "$AGENTARI_TRAIN_PID_FILE"
-sleep 0.2
+if ! agentari_write_active_run "$AGENTARI_PID"; then
+    printf '%s\n' 'Warning: could not write the local active-run control record.' >&2
+fi
 
-if ! agentari_pid_alive "$AGENTARI_PID"; then
+AGENTARI_STARTED=0
+for AGENTARI_START_WAIT in {1..20}; do
+    if agentari_pid_alive "$AGENTARI_PID"; then
+        AGENTARI_STARTED=1
+        break
+    fi
+    sleep 0.25
+done
+
+if ((AGENTARI_STARTED == 0)); then
     printf '%s\n' 'AgentAri training failed to start.' >&2
     sed -n '1,80p' "$AGENTARI_TRAIN_STDOUT_FILE" >&2 || true
     exit 1
@@ -81,3 +215,4 @@ printf '%s\n' "AgentAri training started (pid=$AGENTARI_PID)."
 printf '%s\n' "Corpus: $AGENTARI_TRAIN_CORPUS_ROOT"
 printf '%s\n' "Checkpoint: $AGENTARI_CHECKPOINT"
 printf '%s\n' "Status: $AGENTARI_TRAIN_STATUS_FILE"
+printf '%s\n' "Scheduling: nice=$AGENTARI_TRAIN_NICE ionice_class=$AGENTARI_TRAIN_IONICE_CLASS"

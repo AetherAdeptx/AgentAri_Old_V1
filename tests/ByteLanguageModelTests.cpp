@@ -44,6 +44,29 @@ agentari::nn::TrainerConfig tiny_trainer_config() {
     return config;
 }
 
+void high_intelligence_profile_is_memory_bounded() {
+    using namespace agentari::nn;
+    const TransformerConfig model =
+        ByteLanguageModel::model_config_for_profile("dense-500m-12k");
+    const TrainerConfig trainer =
+        ByteLanguageModel::trainer_config_for_profile("dense-500m-12k");
+    require(model.maximum_sequence_length == 12U * 1024U,
+            "12K profile model context mismatch");
+    require(model.model_dimension == 1536U && model.layer_count == 25U &&
+                model.attention_head_count == 24U && model.key_value_head_count == 6U,
+            "12K profile architecture mismatch");
+    require(model.qk_normalization,
+            "12K profile did not enable QK normalization");
+    require(model.activation_checkpointing,
+            "12K profile did not enable activation checkpointing");
+    require(trainer.maximum_sequence_length == 256U &&
+                trainer.window_stride == 256U && trainer.batch_size == 4U,
+            "12K profile micro-batch training policy mismatch");
+    require(trainer.warmup_updates == 100U &&
+                std::fabs(trainer.learning_rate - 1.0e-4F) < 1.0e-9F,
+            "12K profile learning schedule mismatch");
+}
+
 void byte_model_trains_stops_and_resumes() {
     using namespace agentari::nn;
     const std::filesystem::path source =
@@ -103,6 +126,13 @@ void byte_model_trains_stops_and_resumes() {
         require(byte == '\n' || byte == '\r' || byte == '\t' || byte >= 32U,
                 "byte-model chat returned a raw terminal control byte");
     }
+
+    ByteLanguageModel inference_only(tiny_model_config(), tiny_trainer_config(), true);
+    inference_only.load_checkpoint(checkpoint.string());
+    require(inference_only.optimizer_update_count() == report.optimizer_updates,
+            "inference-only checkpoint did not retain the update count");
+    require(inference_only.chat("hello", 8U, 0.0F, 0U) == response,
+            "inference-only weights-only load changed deterministic output");
 
     std::filesystem::remove(source, error);
     std::filesystem::remove(checkpoint, error);
@@ -189,6 +219,7 @@ void byte_model_honors_pre_requested_stop() {
 
 int main() {
     try {
+        high_intelligence_profile_is_memory_bounded();
         byte_model_trains_stops_and_resumes();
         randomized_source_windows_are_seeded();
         byte_model_honors_pre_requested_stop();

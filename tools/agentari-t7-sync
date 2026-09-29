@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
+SOURCE_ROOT="${AGENTARI_SOURCE_STORAGE_ROOT:-/var/mnt/Storage/AI-Data/AgentAri}"
+T7_MOUNT_ROOT="${AGENTARI_T7_MOUNT_ROOT:-/var/mnt/T7-AI}"
+T7_STORAGE_ROOT="${AGENTARI_T7_STORAGE_ROOT:-$T7_MOUNT_ROOT/GGUF/AgentAri-Data}"
+INVENTORY_ROOT="${AGENTARI_INVENTORY_ROOT:-$SOURCE_ROOT/Logs}"
+
+usage() {
+    cat <<'EOF'
+Usage: agentari-t7-sync [--inventory | --sync]
+
+  --inventory  Write a read-only inventory of the mounted T7 and its existing
+               AgentAri/FirstAgent trees to the internal AgentAri Logs folder.
+  --sync       Resume the low-priority copy of training data and run artifacts,
+               then create the T7 ready marker only after verification.
+
+The command never deletes source data, never recursively changes ownership,
+and refuses to sync unless the T7 mount is currently accessible. Repair an
+unhealthy filesystem first with the drive unmounted.
+EOF
+}
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" || "$#" -eq 0 ]]; then
+    usage
+    exit 0
+fi
+
+if [[ "${1:-}" != "--inventory" && "${1:-}" != "--sync" ]]; then
+    usage >&2
+    exit 2
+fi
+
+if ! findmnt -T "$T7_MOUNT_ROOT" >/dev/null 2>&1; then
+    printf '%s\n' "T7 mount is not available: $T7_MOUNT_ROOT" >&2
+    exit 1
+fi
+
+T7_SOURCE="$(findmnt -n -T "$T7_MOUNT_ROOT" -o SOURCE 2>/dev/null || true)"
+T7_FS="$(findmnt -n -T "$T7_MOUNT_ROOT" -o FSTYPE 2>/dev/null || true)"
+if [[ -z "$T7_SOURCE" || -z "$T7_FS" ]]; then
+    printf '%s\n' "Unable to identify the T7 mount: $T7_MOUNT_ROOT" >&2
+    exit 1
+fi
+
+TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$INVENTORY_ROOT"
+INVENTORY_FILE="$INVENTORY_ROOT/t7-inventory-$TIMESTAMP.txt"
+
+write_inventory() {
+    {
+        printf 'AgentAri T7 inventory\n'
+        printf 'timestamp=%s\nmount=%s\nsource=%s\nfilesystem=%s\n' \
+            "$TIMESTAMP" "$T7_MOUNT_ROOT" "$T7_SOURCE" "$T7_FS"
+        printf '\nTop-level entries:\n'
+        find "$T7_MOUNT_ROOT" -mindepth 1 -maxdepth 1 -printf '%M %u:%g %s %p\n' 2>&1 || true
+        printf '\nAgentAri-related directories:\n'
+        find "$T7_MOUNT_ROOT" -maxdepth 5 -type d \( \
+            -iname '*agentari*' -o -iname '*firstagent*' -o -iname '*training*' \
+            -o -iname '*corpus*' -o -iname '*wikipedia*' -o -iname '*data*' \
+        \) -printf '%M %u:%g %s %p\n' 2>&1 || true
+        printf '\nTop-level sizes:\n'
+        du -sh "$T7_MOUNT_ROOT"/* 2>&1 || true
+        printf '\nLargest regular files (top 100):\n'
+        find "$T7_MOUNT_ROOT" -type f -printf '%s\t%p\n' 2>/dev/null | sort -nr | head -100 || true
+    } > "$INVENTORY_FILE"
+    printf 'inventory=%s\n' "$INVENTORY_FILE"
+}
+
+if [[ "$1" == "--inventory" ]]; then
+    write_inventory
+    exit 0
+fi
+
+if [[ ! -d "$SOURCE_ROOT/TrainingData" ]]; then
+    printf '%s\n' "Source training data not found: $SOURCE_ROOT/TrainingData" >&2
+    exit 1
+fi
+T7_STORAGE_PARENT="$(dirname -- "$T7_STORAGE_ROOT")"
+if [[ ! -d "$T7_STORAGE_PARENT" || ! -w "$T7_STORAGE_PARENT" ]]; then
+    printf '%s\n' "T7 path is not writable or is unhealthy: $T7_STORAGE_ROOT" >&2
+    printf '%s\n' 'Repair/check the filesystem while unmounted, then rerun this command.' >&2
+    exit 1
+fi
+
+mkdir -p "$T7_STORAGE_ROOT/TrainingData" "$T7_STORAGE_ROOT/TrainingRuns" \
+    "$T7_STORAGE_ROOT/CuratedData" "$T7_STORAGE_ROOT/AgenticData"
+rm -f "$T7_STORAGE_ROOT/.agentari-storage-ready"
+
+run_low_priority() {
+    if command -v ionice >/dev/null 2>&1 && command -v nice >/dev/null 2>&1; then
+        ionice -c 3 -- nice -n 19 "$@"
+    elif command -v nice >/dev/null 2>&1; then
+        nice -n 19 "$@"
+    else
+        "$@"
+    fi
+}
+
+run_low_priority rsync -aL --partial --append-verify --info=progress2 \
+    "$SOURCE_ROOT/TrainingData/" "$T7_STORAGE_ROOT/TrainingData/"
+run_low_priority rsync -a --partial --append-verify --info=progress2 \
+    "$SOURCE_ROOT/TrainingRuns/" "$T7_STORAGE_ROOT/TrainingRuns/"
+run_low_priority rsync -a --partial --append-verify --info=progress2 \
+    "$SOURCE_ROOT/CuratedData/" "$T7_STORAGE_ROOT/CuratedData/"
+run_low_priority rsync -a --partial --append-verify --info=progress2 \
+    "$SOURCE_ROOT/AgenticData/" "$T7_STORAGE_ROOT/AgenticData/"
+
+SOURCE_FILE_COUNT="$(find -L "$SOURCE_ROOT/TrainingData" -type f -printf '%p\n' 2>/dev/null | wc -l)"
+TARGET_FILE_COUNT="$(find "$T7_STORAGE_ROOT/TrainingData" -type f -printf '%p\n' 2>/dev/null | wc -l)"
+if [[ "$SOURCE_FILE_COUNT" != "$TARGET_FILE_COUNT" ]]; then
+    printf 'verification_failed=training_file_count source=%s target=%s\n' \
+        "$SOURCE_FILE_COUNT" "$TARGET_FILE_COUNT" >&2
+    exit 1
+fi
+
+printf 'source_training_files=%s\n' "$SOURCE_FILE_COUNT"
+printf 'target_training_files=%s\n' "$TARGET_FILE_COUNT"
+printf 'storage_root=%s\n' "$T7_STORAGE_ROOT"
+printf 'ready_marker=%s\n' "$T7_STORAGE_ROOT/.agentari-storage-ready"
+touch "$T7_STORAGE_ROOT/.agentari-storage-ready"
+write_inventory

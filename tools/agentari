@@ -3,10 +3,56 @@ set -Eeuo pipefail
 
 SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
+AGENTARI_T7_STORAGE_ROOT="${AGENTARI_T7_STORAGE_ROOT:-/var/mnt/T7-AI/GGUF/AgentAri-Data}"
+AGENTARI_T7_PRIMARY_ROOT="${AGENTARI_T7_PRIMARY_ROOT:-/var/mnt/T7-AI/AgentAri}"
+AGENTARI_TRAIN_CONTROL_ROOT="${AGENTARI_TRAIN_CONTROL_ROOT:-$PROJECT_ROOT/data/training-control}"
+AGENTARI_ACTIVE_RUN_FILE="$AGENTARI_TRAIN_CONTROL_ROOT/active-run.env"
+
+active_training_root() {
+    [[ -r "$AGENTARI_ACTIVE_RUN_FILE" ]] || return 0
+    local active_pid command_line active_root
+    active_pid="$(sed -n 's/^pid=//p' "$AGENTARI_ACTIVE_RUN_FILE" | sed -n '1p')"
+    [[ "$active_pid" =~ ^[0-9]+$ ]] || return 0
+    kill -0 "$active_pid" 2>/dev/null || return 0
+    if [[ -r "/proc/$active_pid/cmdline" ]]; then
+        command_line="$(tr '\0' ' ' < "/proc/$active_pid/cmdline")"
+    else
+        command_line="$(ps -p "$active_pid" -o command= 2>/dev/null || true)"
+    fi
+    [[ "$command_line" == *agentari-trainer* ]] || return 0
+    active_root="$(sed -n 's/^run_root=//p' "$AGENTARI_ACTIVE_RUN_FILE" | sed -n '1p')"
+    [[ -n "$active_root" ]] && printf '%s\n' "$active_root"
+}
+
+path_is_mounted_t7() {
+    local candidate="${1:-}"
+    [[ -d "$candidate" ]] || return 1
+    if command -v findmnt >/dev/null 2>&1; then
+        local mount_target
+        mount_target="$(findmnt -T "$candidate" -n -o TARGET 2>/dev/null || true)"
+        [[ "$mount_target" == /var/mnt/T7-AI || "$mount_target" == /var/mnt/T7-AI/* ]]
+        return
+    fi
+    [[ -d /var/mnt/T7-AI ]]
+}
+
+AGENTARI_ACTIVE_TRAINING_ROOT="$(active_training_root)"
 if [[ -n "${AGENTARI_TRAINING_ROOT:-}" ]]; then
     TRAINING_ROOT="$AGENTARI_TRAINING_ROOT"
+elif [[ -n "$AGENTARI_ACTIVE_TRAINING_ROOT" ]]; then
+    # Follow the live trainer even if its removable storage is temporarily
+    # unavailable; status/stop remain paired with the correct process.
+    TRAINING_ROOT="$AGENTARI_ACTIVE_TRAINING_ROOT"
+elif path_is_mounted_t7 "$AGENTARI_T7_PRIMARY_ROOT"; then
+    # Keep the console paired with the T7-backed default trainer when it is
+    # connected. The internal copy remains a fallback.
+    TRAINING_ROOT="$AGENTARI_T7_PRIMARY_ROOT/TrainingRuns/dense-500m-12k"
+elif path_is_mounted_t7 "$AGENTARI_T7_STORAGE_ROOT"; then
+    TRAINING_ROOT="$AGENTARI_T7_STORAGE_ROOT/TrainingRuns/dense-500m-12k"
 elif [[ -d /var/mnt/Storage/AI-Data/AgentAri/TrainingRuns ]]; then
-    TRAINING_ROOT=/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns
+    # Keep the regular console paired with the current default training
+    # profile. Searching every run can select a shape-incompatible checkpoint.
+    TRAINING_ROOT=/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/dense-500m-12k
 else
     TRAINING_ROOT="$PROJECT_ROOT/data/offline-storage/TrainingRuns"
 fi
@@ -48,10 +94,15 @@ fi
 AGENTARI_CHECKPOINT="${AGENTARI_CHECKPOINT:-$(latest_checkpoint)}"
 AGENTARI_SOURCE_DIRECTORY="${AGENTARI_SOURCE_DIRECTORY:-$(latest_source_directory)}"
 AGENTARI_DATA_DIRECTORY="${AGENTARI_DATA_DIRECTORY:-}"
-AGENTARI_TRANSFORMER_PROFILE="${AGENTARI_TRANSFORMER_PROFILE:-legacy}"
+AGENTARI_TRANSFORMER_PROFILE="${AGENTARI_TRANSFORMER_PROFILE:-dense-500m-12k}"
 
 if [[ -z "$AGENTARI_DATA_DIRECTORY" && -n "$AGENTARI_CHECKPOINT" ]]; then
     AGENTARI_DATA_DIRECTORY="$(dirname "$AGENTARI_CHECKPOINT")"
+fi
+if [[ -z "$AGENTARI_DATA_DIRECTORY" ]]; then
+    # Keep workspace state and the persistent Wikipedia RAG store beside the
+    # active profile even before its first checkpoint exists.
+    AGENTARI_DATA_DIRECTORY="$TRAINING_ROOT"
 fi
 
 AGENTARI_HAS_CHECKPOINT=0

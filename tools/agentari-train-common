@@ -2,8 +2,31 @@
 
 AGENTARI_SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 AGENTARI_PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$AGENTARI_SCRIPT_DIRECTORY/.." && pwd)}"
+AGENTARI_T7_STORAGE_ROOT="${AGENTARI_T7_STORAGE_ROOT:-/var/mnt/T7-AI/GGUF/AgentAri-Data}"
+AGENTARI_T7_PRIMARY_ROOT="${AGENTARI_T7_PRIMARY_ROOT:-/var/mnt/T7-AI/AgentAri}"
+AGENTARI_TRAIN_CONTROL_ROOT="${AGENTARI_TRAIN_CONTROL_ROOT:-$AGENTARI_PROJECT_ROOT/data/training-control}"
+AGENTARI_ACTIVE_RUN_FILE="$AGENTARI_TRAIN_CONTROL_ROOT/active-run.env"
+
+agentari_path_is_mounted_t7() {
+    local candidate="${1:-}"
+    [[ -d "$candidate" ]] || return 1
+    if command -v findmnt >/dev/null 2>&1; then
+        local mount_target
+        mount_target="$(findmnt -T "$candidate" -n -o TARGET 2>/dev/null || true)"
+        [[ "$mount_target" == /var/mnt/T7-AI || "$mount_target" == /var/mnt/T7-AI/* ]]
+        return
+    fi
+    [[ -d /var/mnt/T7-AI ]]
+}
+
 if [[ -n "${AGENTARI_STORAGE_ROOT:-}" ]]; then
     :
+elif agentari_path_is_mounted_t7 "$AGENTARI_T7_PRIMARY_ROOT"; then
+    # Prefer the mounted T7 for large corpora and checkpoints. A marker file is
+    # useful inventory metadata but is not required for normal operation.
+    AGENTARI_STORAGE_ROOT="$AGENTARI_T7_PRIMARY_ROOT"
+elif agentari_path_is_mounted_t7 "$AGENTARI_T7_STORAGE_ROOT"; then
+    AGENTARI_STORAGE_ROOT="$AGENTARI_T7_STORAGE_ROOT"
 elif [[ -d /var/mnt/Storage/AI-Data/AgentAri ]]; then
     AGENTARI_STORAGE_ROOT=/var/mnt/Storage/AI-Data/AgentAri
 else
@@ -20,16 +43,16 @@ else
     # checkout until a larger corpus is attached.
     AGENTARI_TRAIN_CORPUS_ROOT="$AGENTARI_PROJECT_ROOT/examples"
 fi
-# The current default experiment is the balanced 512-token model. Its run
-# directory incorporates the profile so a shape-incompatible legacy checkpoint
-# can never be resumed accidentally. Set both variables explicitly to run an
-# older or larger profile.
-AGENTARI_TRAIN_PROFILE="${AGENTARI_TRAIN_PROFILE:-context-512}"
+# Keep each incompatible model shape in a separate run directory. The current
+# default is the 502.1M-parameter, 12K-capacity experiment. It has its own run
+# directory because changing context capacity changes the checkpoint shape.
+AGENTARI_TRAIN_PROFILE="${AGENTARI_TRAIN_PROFILE:-dense-500m-12k}"
 AGENTARI_TRAIN_RUN_ROOT="${AGENTARI_TRAIN_RUN_ROOT:-$AGENTARI_STORAGE_ROOT/TrainingRuns/$AGENTARI_TRAIN_PROFILE}"
 AGENTARI_TRAIN_PID_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.pid"
 AGENTARI_TRAIN_STATUS_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.status"
 AGENTARI_TRAIN_LOG_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.log"
 AGENTARI_TRAIN_STDOUT_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.stdout.log"
+AGENTARI_ACTIVE_PID=""
 
 agentari_latest_trainer() {
     [[ -d "$AGENTARI_PROJECT_ROOT" ]] || return 0
@@ -44,6 +67,10 @@ agentari_latest_checkpoint() {
 }
 
 agentari_read_pid() {
+    if [[ -n "$AGENTARI_ACTIVE_PID" ]]; then
+        printf '%s\n' "$AGENTARI_ACTIVE_PID"
+        return 0
+    fi
     if [[ -f "$AGENTARI_TRAIN_PID_FILE" ]]; then
         tr -d '[:space:]' < "$AGENTARI_TRAIN_PID_FILE"
     fi
@@ -61,3 +88,55 @@ agentari_pid_alive() {
     fi
     [[ "$command_line" == *agentari-trainer* ]]
 }
+
+agentari_active_value() {
+    local key="${1:-}"
+    [[ -n "$key" && -r "$AGENTARI_ACTIVE_RUN_FILE" ]] || return 0
+    sed -n "s/^$key=//p" "$AGENTARI_ACTIVE_RUN_FILE" | sed -n '1p'
+}
+
+agentari_load_active_run() {
+    [[ -r "$AGENTARI_ACTIVE_RUN_FILE" ]] || return 0
+    local active_pid
+    active_pid="$(agentari_active_value pid)"
+    if ! agentari_pid_alive "$active_pid"; then
+        rm -f -- "$AGENTARI_ACTIVE_RUN_FILE"
+        return 0
+    fi
+
+    AGENTARI_ACTIVE_PID="$active_pid"
+    local active_storage active_corpus active_run active_profile
+    active_storage="$(agentari_active_value storage_root)"
+    active_corpus="$(agentari_active_value corpus_root)"
+    active_run="$(agentari_active_value run_root)"
+    active_profile="$(agentari_active_value profile)"
+    [[ -n "$active_storage" ]] && AGENTARI_STORAGE_ROOT="$active_storage"
+    [[ -n "$active_corpus" ]] && AGENTARI_TRAIN_CORPUS_ROOT="$active_corpus"
+    [[ -n "$active_run" ]] && AGENTARI_TRAIN_RUN_ROOT="$active_run"
+    [[ -n "$active_profile" ]] && AGENTARI_TRAIN_PROFILE="$active_profile"
+    AGENTARI_TRAIN_PID_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.pid"
+    AGENTARI_TRAIN_STATUS_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.status"
+    AGENTARI_TRAIN_LOG_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.log"
+    AGENTARI_TRAIN_STDOUT_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.stdout.log"
+}
+
+agentari_write_active_run() {
+    local process_id="${1:-}"
+    [[ "$process_id" =~ ^[0-9]+$ ]] || return 1
+    mkdir -p -- "$AGENTARI_TRAIN_CONTROL_ROOT"
+    local temporary="$AGENTARI_ACTIVE_RUN_FILE.tmp.$$"
+    {
+        printf 'pid=%s\n' "$process_id"
+        printf 'storage_root=%s\n' "$AGENTARI_STORAGE_ROOT"
+        printf 'corpus_root=%s\n' "$AGENTARI_TRAIN_CORPUS_ROOT"
+        printf 'run_root=%s\n' "$AGENTARI_TRAIN_RUN_ROOT"
+        printf 'profile=%s\n' "$AGENTARI_TRAIN_PROFILE"
+    } > "$temporary"
+    mv -f -- "$temporary" "$AGENTARI_ACTIVE_RUN_FILE"
+}
+
+agentari_clear_active_run() {
+    rm -f -- "$AGENTARI_ACTIVE_RUN_FILE"
+}
+
+agentari_load_active_run

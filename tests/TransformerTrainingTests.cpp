@@ -1,5 +1,6 @@
 #include "agentari/TransformerTraining.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -140,6 +141,61 @@ void trainer_updates_and_round_trips_losslessly() {
     std::filesystem::remove(checkpoint, error);
 }
 
+void variable_windows_are_weighted_by_tokens() {
+    using namespace agentari::nn;
+    TransformerModel model(tiny_config());
+    TrainerConfig config;
+    config.maximum_sequence_length = 4U;
+    TransformerTrainer trainer(model, config);
+    const TrainingExample short_example{
+        .input_ids = {0U},
+        .target_ids = {1U},
+    };
+    const TrainingExample long_example{
+        .input_ids = {0U, 1U, 2U},
+        .target_ids = {1U, 2U, 3U},
+    };
+    const float short_loss = trainer.evaluate(std::span<const TrainingExample>(&short_example, 1U));
+    const float long_loss = trainer.evaluate(std::span<const TrainingExample>(&long_example, 1U));
+    const std::array<TrainingExample, 2U> combined{short_example, long_example};
+    const float combined_loss = trainer.evaluate(combined);
+    const float expected = (short_loss + 3.0F * long_loss) / 4.0F;
+    require_near(combined_loss, expected, 1.0e-6F,
+                 "variable-length evaluation was not token weighted");
+}
+
+void activation_checkpointing_preserves_exact_gradients() {
+    using namespace agentari::nn;
+    TransformerConfig ordinary_config = tiny_config();
+    ordinary_config.layer_count = 2U;
+    TransformerConfig checkpointed_config = ordinary_config;
+    checkpointed_config.activation_checkpointing = true;
+    TransformerModel ordinary(ordinary_config);
+    TransformerModel checkpointed(checkpointed_config);
+    const std::vector<std::size_t> input{0U, 1U, 2U, 3U};
+    const std::vector<std::size_t> target{1U, 2U, 3U, 4U};
+    const Tensor ordinary_loss = ordinary.loss(input, target);
+    const Tensor checkpointed_loss = checkpointed.loss(input, target);
+    require_near(checkpointed_loss.values()[0U], ordinary_loss.values()[0U],
+                 1.0e-6F, "activation checkpoint changed forward loss");
+    ordinary_loss.backward();
+    checkpointed_loss.backward();
+    const auto ordinary_parameters = ordinary.parameters();
+    const auto checkpointed_parameters = checkpointed.parameters();
+    require(ordinary_parameters.size() == checkpointed_parameters.size(),
+            "activation checkpoint changed the parameter layout");
+    for (std::size_t parameter = 0U; parameter < ordinary_parameters.size(); ++parameter) {
+        const auto& expected = ordinary_parameters[parameter]->grad_values();
+        const auto& actual = checkpointed_parameters[parameter]->grad_values();
+        require(expected.size() == actual.size(),
+                "activation checkpoint changed a gradient shape");
+        for (std::size_t index = 0U; index < expected.size(); ++index) {
+            require_near(actual[index], expected[index], 2.0e-5F,
+                         "activation checkpoint changed a parameter gradient");
+        }
+    }
+}
+
 void custom_neurons_can_guide_without_stealing_gradients() {
     using namespace agentari::nn;
     agentari::neuron::NeuronGuidanceConfig guidance_config;
@@ -169,6 +225,8 @@ int main() {
     try {
         dataset_windowing_is_lossless_and_deterministic();
         trainer_updates_and_round_trips_losslessly();
+        variable_windows_are_weighted_by_tokens();
+        activation_checkpointing_preserves_exact_gradients();
         custom_neurons_can_guide_without_stealing_gradients();
         std::cout << "agentari transformer training tests passed\n";
         return EXIT_SUCCESS;

@@ -5,6 +5,10 @@ set -Eeuo pipefail
 # package manager, curl, git, or any other network-capable command.
 SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
+# Reuse the launcher's removable-storage fallback and active-run resolver.
+# This does not require the T7 marker and performs no writes.
+# shellcheck source=agentari-train-common
+source "$SCRIPT_DIRECTORY/agentari-train-common"
 
 failures=0
 report() {
@@ -60,15 +64,7 @@ else
     failures=$((failures + 1))
 fi
 
-if [[ -n "${AGENTARI_TRAIN_CORPUS_ROOT:-}" ]]; then
-    CORPUS_ROOT="$AGENTARI_TRAIN_CORPUS_ROOT"
-elif [[ -d /var/mnt/Storage/AI-Data/AgentAri/TrainingData ]]; then
-    CORPUS_ROOT=/var/mnt/Storage/AI-Data/AgentAri/TrainingData
-elif [[ -d "$PROJECT_ROOT/data/training" ]]; then
-    CORPUS_ROOT="$PROJECT_ROOT/data/training"
-else
-    CORPUS_ROOT="$PROJECT_ROOT/examples"
-fi
+CORPUS_ROOT="$AGENTARI_TRAIN_CORPUS_ROOT"
 if [[ -d "$CORPUS_ROOT" ]]; then
     SOURCE_COUNT="$(find -L "$CORPUS_ROOT" -type f \( \
         -name '*.txt' -o -name '*.md' -o -name '*.c' -o -name '*.h' -o \
@@ -103,10 +99,8 @@ fi
 
 if [[ -n "${AGENTARI_TRAINING_ROOT:-}" ]]; then
     TRAINING_ROOT="$AGENTARI_TRAINING_ROOT"
-elif [[ -d /var/mnt/Storage/AI-Data/AgentAri/TrainingRuns ]]; then
-    TRAINING_ROOT=/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns
 else
-    TRAINING_ROOT="$PROJECT_ROOT/data/offline-storage/TrainingRuns"
+    TRAINING_ROOT="$AGENTARI_TRAIN_RUN_ROOT"
 fi
 CHECKPOINT="$(find_latest_checkpoint "$TRAINING_ROOT")"
 if [[ -n "$CHECKPOINT" ]]; then

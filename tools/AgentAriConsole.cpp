@@ -1,6 +1,9 @@
 #include "agentari/Hardware.hpp"
 #include "agentari/ByteLanguageModel.hpp"
 #include "agentari/HierarchicalPrediction.hpp"
+#include "agentari/LosslessRag.hpp"
+#include "agentari/MemoryDatabase.hpp"
+#include "agentari/MemoryNeurons.hpp"
 #include "agentari/Parallel.hpp"
 #include "agentari/RunLog.hpp"
 #include "agentari/System.hpp"
@@ -90,6 +93,7 @@ struct ConsoleOptions {
     bool dump_output{false};
     bool persistence{false};
     bool isolation{false};
+    bool memory_neurons{false};
     bool state_path_explicit{false};
     bool log_path_explicit{false};
     bool output_file_explicit{false};
@@ -303,7 +307,7 @@ void print_usage(const char* program) {
               << "  --data-directory PATH          Workspace/state root\n"
               << "  --transformer-data-directory PATH  Byte-model source directory\n"
               << "  --transformer-checkpoint PATH      Byte-model checkpoint\n"
-              << "  --transformer-profile NAME         legacy, context-512, long-context, or ambitious\n"
+              << "  --transformer-profile NAME         legacy, context-512, long-context, ambitious, dense-500m-12k, dense-500m-16k, dense-700m-24k, or dense-1b-24k\n"
               << "  --transformer-updates N             Default bounded updates\n"
               << "  --transformer-bytes-per-file N     Source bytes per file\n"
               << "  --transformer-windows-per-file N   Windows sampled per file\n"
@@ -311,6 +315,7 @@ void print_usage(const char* program) {
               << "  --chat NAME                    Chat name (fresh timestamp if omitted)\n"
               << "  --persistence | --no-persistence\n"
               << "  --isolation | --no-isolation   Keep chat state scoped to this chat\n"
+              << "  --memory-neurons | --no-memory-neurons  Enable opt-in memory capabilities (off)\n"
               << "  --output-file PATH             Output dump destination\n"
               << "  --dump-output                 Enable lossless output dump\n"
               << "  --logging-level 1..3           Output, benchmarks, or verbose diagnostics\n"
@@ -345,12 +350,15 @@ void print_usage(const char* program) {
               << "  /train-status                 Show byte-model/checkpoint status\n"
               << "  /ingest-file PATH             Store source and index lossless program chunks\n"
               << "  /program-memory [QUERY]       Inspect source-memory retrieval\n"
+              << "  /rag [QUERY]                  Inspect persistent offline Wikipedia retrieval\n"
               << "  /agent GOAL                   Run a bounded plan-act-observe agent turn\n"
               << "  /agent-reflect NOTE           Attach outcome feedback to the latest agent task\n"
               << "  /agent-status                 Show the current agent-task state\n"
               << "  /chat TEXT                    Chat using the trained byte-model continuation\n"
+              << "  /chat-branches TEXT           Rank four independently sampled continuations\n"
               << "  /state                        Show network, tokenizer, and layer state\n"
               << "  /context                      Show the current recent-word context\n"
+              << "  /memory-db                   Show the opt-in memory database status\n"
               << "  /save                         Flush the readable state journal\n"
               << "  /quit                         End the session\n\n"
               << "Plain text is treated as /chat TEXT. Use /learn TEXT for explicit tokenizer learning.\n"
@@ -487,8 +495,11 @@ bool apply_config_setting(ConsoleOptions& options,
     }
     if (key == "transformer_profile") {
         if (value != "legacy" && value != "context-512" &&
-            value != "long-context" && value != "ambitious") {
-            error = "transformer_profile must be legacy, context-512, long-context, or ambitious";
+            value != "long-context" && value != "ambitious" &&
+            value != "dense-500m-12k" && value != "dense-500m-16k" &&
+            value != "dense-700m-24k" &&
+            value != "dense-1b-24k") {
+            error = "transformer_profile must be legacy, context-512, long-context, ambitious, dense-500m-12k, dense-500m-16k, dense-700m-24k, or dense-1b-24k";
             return false;
         }
         options.transformer_profile = std::string(value);
@@ -586,8 +597,9 @@ bool apply_config_setting(ConsoleOptions& options,
 
     bool boolean = false;
     if (key == "color" || key == "no_color" || key == "prompt" || key == "no_prompt" ||
-        key == "debug" || key == "verbose_thinking" || key == "dump_output" || key == "persistence" ||
-        key == "isolation") {
+        key == "debug" || key == "verbose_thinking" || key == "dump_output" ||
+        key == "persistence" || key == "isolation" || key == "memory_neurons" ||
+        key == "memory_database") {
         if (!parse_bool(value, boolean)) {
             error = std::string(key) + " must be true/false";
             return false;
@@ -608,6 +620,8 @@ bool apply_config_setting(ConsoleOptions& options,
             options.dump_output = boolean;
         } else if (key == "persistence") {
             options.persistence = boolean;
+        } else if (key == "memory_neurons" || key == "memory_database") {
+            options.memory_neurons = boolean;
         } else {
             options.isolation = boolean;
         }
@@ -1294,7 +1308,7 @@ public:
         const std::size_t order = ++ingest_order_;
         for (std::size_t begin = 0U; begin < source.size(); begin += chunk_stride) {
             const std::size_t count = std::min(chunk_bytes, source.size() - begin);
-            chunks_.push_back(Chunk{path, begin, order, source.substr(begin, count)});
+            chunks_.push_back(Chunk{path, stored, begin, order});
             if (count == source.size() - begin) {
                 break;
             }
@@ -1314,7 +1328,7 @@ public:
         candidates.reserve(chunks_.size());
         for (std::size_t index = 0U; index < chunks_.size(); ++index) {
             const Chunk& chunk = chunks_[index];
-            const std::string normalized = lowercase(chunk.text);
+            const std::string normalized = lowercase(read_chunk(chunk));
             std::size_t score = 0U;
             for (const std::string& term : terms) {
                 std::size_t position = normalized.find(term);
@@ -1356,7 +1370,8 @@ public:
             }
             const std::size_t available = byte_budget - result.size() - header.size();
             result.append(header);
-            result.append(chunk.text, 0U, std::min(available, chunk.text.size()));
+            const std::string text = read_chunk(chunk);
+            result.append(text, 0U, std::min(available, text.size()));
             result.push_back('\n');
             if (result.size() >= byte_budget || result.size() > byte_budget / 2U) {
                 break;
@@ -1371,9 +1386,9 @@ public:
 private:
     struct Chunk final {
         std::filesystem::path path;
+        std::filesystem::path stored_path;
         std::size_t offset;
         std::size_t order;
-        std::string text;
     };
 
     static constexpr std::size_t maximum_source_bytes = 8U * 1024U * 1024U;
@@ -1409,6 +1424,21 @@ private:
         return result;
     }
 
+    [[nodiscard]] static std::string read_chunk(const Chunk& chunk) {
+        std::ifstream input(chunk.stored_path, std::ios::binary);
+        if (!input) {
+            return {};
+        }
+        input.seekg(static_cast<std::streamoff>(chunk.offset), std::ios::beg);
+        if (!input) {
+            return {};
+        }
+        std::string text(chunk_bytes, '\0');
+        input.read(text.data(), static_cast<std::streamsize>(text.size()));
+        text.resize(static_cast<std::size_t>(input.gcount()));
+        return text;
+    }
+
     std::filesystem::path storage_root_;
     std::filesystem::path latest_source_;
     std::vector<Chunk> chunks_;
@@ -1433,9 +1463,20 @@ public:
           byte_model_(agentari::nn::ByteLanguageModel::model_config_for_profile(
                           options_.transformer_profile),
                       agentari::nn::ByteLanguageModel::trainer_config_for_profile(
-                          options_.transformer_profile)),
+                          options_.transformer_profile),
+                      true),
           program_memory_(options_.data_directory / "workspaces" / options_.workspace /
                           "program-memory"),
+          wikipedia_rag_(options_.data_directory / "wikipedia-rag.bin"),
+          memory_database_(
+              options_.data_directory / "workspaces" / options_.workspace / "memory.db",
+              agentari::memory::MemoryDatabaseConfig{.enabled = options_.memory_neurons}),
+          memory_read_neuron_(
+              memory_database_,
+              agentari::memory::MemoryNeuronConfig{.enabled = options_.memory_neurons}),
+          memory_write_neuron_(
+              memory_database_,
+              agentari::memory::MemoryNeuronConfig{.enabled = options_.memory_neurons}),
           log_(options_.log_path),
           interactive_(options_.prompt && stdout_is_terminal() && stdin_is_terminal()) {}
 
@@ -1456,6 +1497,17 @@ public:
         if (!open_output_dump()) {
             std::cerr << "Could not open output file: " << options_.output_file << '\n';
             return 1;
+        }
+        if (options_.memory_neurons) {
+            std::string memory_error;
+            if (!memory_database_.load(memory_error)) {
+                std::cerr << "Memory database unavailable: " << memory_error << '\n';
+                log_.error("record=" + std::to_string(record_number_) +
+                           " memory_database_load_failed=" + memory_error);
+            } else {
+                log_.info("record=" + std::to_string(record_number_) +
+                          " memory_database=" + memory_database_.status_message());
+            }
         }
         terminal_size_ = detect_terminal_size();
         if (interactive_) {
@@ -1520,6 +1572,10 @@ private:
     HierarchicalPredictionNetwork network_;
     agentari::nn::ByteLanguageModel byte_model_;
     ProgramMemory program_memory_;
+    agentari::retrieval::LosslessRagStore wikipedia_rag_;
+    agentari::memory::MemoryDatabase memory_database_;
+    agentari::memory::MemoryReadNeuron memory_read_neuron_;
+    agentari::memory::MemoryWriteNeuron memory_write_neuron_;
     RunLog log_;
     std::ofstream state_stream_;
     std::ofstream output_dump_stream_;
@@ -1842,7 +1898,8 @@ private:
                   << " learning=" << options_.learning_level
                   << " compression=" << options_.memory_compression_level
                   << " logging=" << options_.logging_level
-                  << " colors=" << theme_.scheme() << '\n'
+                  << " colors=" << theme_.scheme()
+                  << " memory_neurons=" << (options_.memory_neurons ? "on" : "off") << '\n'
                   << "  " << theme_.paint("terminal", ConsoleColor::cyan)
                   << " " << terminal_size_.width << 'x' << terminal_size_.height
                   << " matches=" << matches.size()
@@ -2319,27 +2376,103 @@ private:
         }
     }
 
+    void print_wikipedia_rag(const std::string_view query) const {
+        std::cout << theme_.paint("offline RAG:", ConsoleColor::cyan)
+                  << " state=" << (wikipedia_rag_.healthy() ? "ready" : "unavailable")
+                  << " chunks=" << wikipedia_rag_.chunk_count()
+                  << " store=" << wikipedia_rag_.path() << '\n';
+        if (!wikipedia_rag_.healthy()) {
+            std::cout << "  " << wikipedia_rag_.error() << '\n';
+        } else if (!query.empty()) {
+            const std::string result = wikipedia_rag_.context(query, 2048U, 4U);
+            std::cout << (result.empty() ? "  no matching Wikipedia chunk\n" : result);
+        }
+    }
+
+    void print_memory_database() const {
+        std::cout << theme_.paint("memory database:", ConsoleColor::cyan)
+                  << " enabled=" << (options_.memory_neurons ? "yes" : "no")
+                  << " records=" << memory_database_.size()
+                  << " state=" << memory_database_.status_message()
+                  << " path=" << memory_database_.path() << '\n';
+        if (memory_database_.recovered_truncated_tail()) {
+            std::cout << "  recovered complete records and ignored an incomplete or corrupt "
+                         "final append\n";
+        }
+        if (options_.memory_neurons) {
+            std::cout << "  read_neuron=" << (memory_read_neuron_.scalar_state() > 0.0F ? "ready" : "off")
+                      << " write_neuron="
+                      << (memory_write_neuron_.scalar_state() > 0.0F ? "ready" : "off") << '\n';
+        }
+    }
+
     [[nodiscard]] std::string chat_prompt_with_history(
         const std::string_view current_prompt) const {
-        std::string prompt;
-        const std::size_t source_budget = std::min<std::size_t>(
-            1024U, byte_model_.model_config().maximum_sequence_length / 2U);
-        if (const std::string source = program_memory_.retrieve(current_prompt, source_budget);
-            !source.empty()) {
-            prompt.append("Relevant source context:\n");
-            prompt.append(source);
-            prompt.push_back('\n');
+        const std::size_t maximum_context =
+            byte_model_.model_config().maximum_sequence_length;
+        constexpr std::size_t continuation_reserve = 128U;
+        const std::size_t prompt_budget = maximum_context > continuation_reserve
+                                              ? maximum_context - continuation_reserve
+                                              : maximum_context;
+        std::string current = "<|im_start|>user\n" + std::string(current_prompt) +
+                              "<|im_end|>\n<|im_start|>assistant\n";
+        if (current.size() > prompt_budget) {
+            current.erase(0U, current.size() - prompt_budget);
+            return current;
         }
-        for (const auto& [user_text, response] : chat_history_) {
-            prompt.append("User: ");
-            prompt.append(user_text);
-            prompt.append("\nAssistant: ");
-            prompt.append(response);
-            prompt.push_back('\n');
+
+        const std::size_t retrieval_budget = std::min<std::size_t>(
+            2048U, prompt_budget > current.size() ? (prompt_budget - current.size()) / 3U : 0U);
+        std::string evidence;
+        if (retrieval_budget > 0U) {
+            const std::size_t local_budget = retrieval_budget / 2U;
+            const std::string local = program_memory_.retrieve(current_prompt, local_budget);
+            const std::string wikipedia = wikipedia_rag_.context(
+                current_prompt, retrieval_budget - local_budget, 3U);
+            if (!local.empty() || !wikipedia.empty()) {
+                evidence = "<|im_start|>system\nYou are AgentAri. Use relevant "
+                           "source context when it helps; do not invent missing evidence.\n" +
+                           local + wikipedia + "<|im_end|>\n";
+            }
         }
-        prompt.append("User: ");
-        prompt.append(current_prompt);
-        prompt.append("\nAssistant: ");
+
+        std::size_t history_budget = prompt_budget - current.size();
+        history_budget = history_budget > evidence.size() ? history_budget - evidence.size() : 0U;
+        static constexpr std::array<std::size_t, 4U> budget_numerator{4U, 3U, 2U, 1U};
+        history_budget = history_budget *
+                         budget_numerator[std::min<std::size_t>(
+                             options_.memory_compression_level, 3U)] / 4U;
+
+        std::vector<std::string> retained_reversed;
+        std::size_t retained_bytes = 0U;
+        for (auto turn = chat_history_.rbegin(); turn != chat_history_.rend(); ++turn) {
+            std::string encoded = "<|im_start|>user\n" + turn->first +
+                                  "<|im_end|>\n<|im_start|>assistant\n" +
+                                  turn->second + "<|im_end|>\n";
+            if (encoded.size() > history_budget -
+                                     std::min(history_budget, retained_bytes)) {
+                break;
+            }
+            retained_bytes += encoded.size();
+            retained_reversed.push_back(std::move(encoded));
+        }
+
+        const std::size_t omitted_turns =
+            chat_history_.size() - retained_reversed.size();
+        std::string prompt = evidence;
+        if (omitted_turns > 0U) {
+            prompt.append("<|im_start|>system\n[context window omitted ");
+            prompt.append(std::to_string(omitted_turns));
+            prompt.append(" older turn(s); exact turns remain in the chat journal]"
+                          "<|im_end|>\n");
+        }
+        for (auto turn = retained_reversed.rbegin(); turn != retained_reversed.rend(); ++turn) {
+            prompt.append(*turn);
+        }
+        prompt.append(current);
+        if (prompt.size() > prompt_budget) {
+            prompt.erase(0U, prompt.size() - prompt_budget);
+        }
         return prompt;
     }
 
@@ -2375,6 +2508,10 @@ private:
         }
         if (line == "/context") {
             print_context();
+            return true;
+        }
+        if (line == "/memory-db") {
+            print_memory_database();
             return true;
         }
         if (line == "/save") {
@@ -2419,6 +2556,10 @@ private:
             print_program_memory(command_argument(line, "/program-memory"));
             return true;
         }
+        if (command_is(line, "/rag")) {
+            print_wikipedia_rag(command_argument(line, "/rag"));
+            return true;
+        }
         if (command_is(line, "/agent-reflect")) {
             return reflect_on_agent_task(command_argument(line, "/agent-reflect"));
         }
@@ -2428,6 +2569,10 @@ private:
         }
         if (command_is(line, "/agent")) {
             return run_agent_task(command_argument(line, "/agent"));
+        }
+        if (command_is(line, "/chat-branches")) {
+            return chat_with_byte_model_branches(
+                command_argument(line, "/chat-branches"));
         }
         if (command_is(line, "/chat")) {
             return chat_with_byte_model(command_argument(line, "/chat"));
@@ -2894,6 +3039,46 @@ private:
         return true;
     }
 
+    bool chat_with_byte_model_branches(const std::string_view prompt) {
+        if (prompt.empty()) {
+            std::cout << "Usage: /chat-branches TEXT\n";
+            return true;
+        }
+        if (!byte_checkpoint_loaded_ && byte_model_.optimizer_update_count() == 0U) {
+            std::error_code error;
+            if (std::filesystem::is_regular_file(options_.transformer_checkpoint_path, error)) {
+                try {
+                    byte_model_.load_checkpoint(options_.transformer_checkpoint_path.string());
+                    byte_checkpoint_loaded_ = true;
+                } catch (const std::exception& exception) {
+                    std::cout << theme_.paint("branch load failed:", ConsoleColor::red)
+                              << ' ' << exception.what() << '\n';
+                    return true;
+                }
+            }
+        }
+        if (byte_model_.optimizer_update_count() == 0U) {
+            std::cout << theme_.paint("byte model is untrained:", ConsoleColor::yellow)
+                      << " run /train first.\n";
+            return true;
+        }
+        try {
+            const auto branches = byte_model_.chat_branches(
+                chat_prompt_with_history(prompt), 4U, 96U, 0.8F, 50U,
+                command_count_ + 1U);
+            for (std::size_t index = 0U; index < branches.size(); ++index) {
+                std::cout << theme_.paint(index == 0U ? "best branch:" : "alternate:",
+                                          index == 0U ? ConsoleColor::magenta
+                                                      : ConsoleColor::cyan)
+                          << " [" << index + 1U << "] " << branches[index] << '\n';
+            }
+        } catch (const std::exception& exception) {
+            std::cout << theme_.paint("branch generation failed:", ConsoleColor::red)
+                      << ' ' << exception.what() << '\n';
+        }
+        return true;
+    }
+
     void print_predictions(const HierarchicalTokenTrace& trace,
                            const bool allow_picker) const {
         const std::uint32_t current_character = trace.atomic_tokens.empty()
@@ -3198,6 +3383,15 @@ int main(int argc, char* argv[]) {
         }
         if (argument == "--no-isolation") {
             options.isolation = false;
+            continue;
+        }
+        if (argument == "--memory-neurons" || argument == "--enable-memory-neurons" ||
+            argument == "--memory-database") {
+            options.memory_neurons = true;
+            continue;
+        }
+        if (argument == "--no-memory-neurons" || argument == "--no-memory-database") {
+            options.memory_neurons = false;
             continue;
         }
         if (argument == "--verbose-thinking") {

@@ -12,8 +12,14 @@ prototype created with Codex AI—not a pretrained LLM or production system.
 - Online learning for character, part, word, and reverse-context transitions.
 - A configurable neuron network with recurrent state, feedback, SIMD, and
   multithreaded CPU execution.
-- Decoder-style Transformer components, AdamW, RMSNorm, RoPE, attention, and
-  KV-cache experimentation.
+- Immutable calculator, logic, color, geometry, and audio capability neurons;
+  together they occupy 0.1% of the default deterministic spatial mix.
+- Decoder-style Transformer components, AdamW, RMSNorm, RoPE, grouped-query
+  attention, optional per-head QK normalization, and KV-cache experimentation.
+- Ranked multibranch generation, corpus prefetch, bounded context compaction,
+  and a lossless provenance-preserving offline Wikipedia retrieval store.
+- Exact blockwise activation checkpointing and online-softmax attention trade
+  additional computation for bounded training memory without lossy gradients.
 - Optional Vulkan compute backend; CUDA is intentionally not required.
 - SDL3 application shell and an SSH-friendly interactive console.
 - MIT licensed.
@@ -22,13 +28,21 @@ The current word predictor is intentionally simple. It learns from observed
 text and transition evidence, but it does not yet have the contextual depth or
 general language ability of modern open-source language models.
 
-The byte-level Transformer training path now avoids two common small-corpus
+The default byte model is the 502.1M-parameter `dense-500m-12k` experiment.
+It keeps the measured 0.5B architecture while lowering maximum context from
+16K to 12K. The successful feasibility pass used a short sequence; 12K is
+model capacity, not proof that dense full-window training fits in RAM.
+The byte-level Transformer training path avoids two common small-corpus
 failure modes: large files are sampled from seeded random offsets instead of
-only their prefixes, and training windows are shuffled between epochs. Chat
+only their prefixes, and training windows are shuffled between epochs. The
+default 12K-capacity model accumulates four 256-token micro-sequences per
+optimizer update so that training RAM stays bounded while each expensive
+parameter update sees more evidence. Chat
 decoding uses top-k plus nucleus sampling and a repetition penalty, while the
 console can feed a bounded eight-turn persisted conversation back into the
 model. These improve use of the available data and reduce decoding loops; they
-do not turn the 141k-parameter prototype into a modern general-purpose LLM.
+do not turn a newly initialized 502M-parameter model into a modern
+general-purpose LLM without enough high-quality training data and compute.
 
 The first tokenizer-neuron path now covers all four levels: character, semantic
 part, word, and reverse-context transitions route to deterministic neuron
@@ -71,10 +85,9 @@ agentari
 ```
 
 The launcher selects the newest executable `agentari-console` under the
-project's `build*` directories and automatically attaches the newest
-`.checkpoint` found under `/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns`, the
-newest `sources` directory, and the matching training-run directory for chat
-state. Override discovery with `AGENTARI_PROJECT_ROOT`,
+project's `build*` directories and automatically attaches the current
+`dense-500m-12k` checkpoint and matching training-run directory for chat state.
+Override discovery with `AGENTARI_PROJECT_ROOT`,
 `AGENTARI_TRAINING_ROOT`, `AGENTARI_CHECKPOINT`,
 `AGENTARI_SOURCE_DIRECTORY`, or `AGENTARI_DATA_DIRECTORY`. Explicit command
 line options override these defaults.
@@ -153,6 +166,15 @@ the mechanical drive.
 
 For an offline start/stop/chat workflow, see
 [`docs/OFFLINE_RUNBOOK.md`](docs/OFFLINE_RUNBOOK.md).
+
+For reversible local corpus cleanup and optional frozen sub-1B labeling, see
+[`docs/CORPUS_CURATION.md`](docs/CORPUS_CURATION.md). The normalizer preserves
+the raw corpus and writes provenance-tracked copies; it never downloads a
+model automatically.
+
+For Hermes-compatible tool-use trajectory preparation, see
+[`docs/AGENTIC_TRAINING.md`](docs/AGENTIC_TRAINING.md). Tool trajectories are
+kept separate from ordinary chat and prose data.
 
 The active consolidated roadmap is
 [`docs/MASTER_TODO.md`](docs/MASTER_TODO.md). Historical design notes remain

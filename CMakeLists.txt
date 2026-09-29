@@ -102,6 +102,9 @@ add_library(agentari-nn STATIC
     src/ContextTokenizer.cpp
     src/HierarchicalPrediction.cpp
     src/HierarchicalTokenizer.cpp
+    src/LosslessRag.cpp
+    src/MemoryDatabase.cpp
+    src/MemoryNeurons.cpp
     src/SemanticPartLearner.cpp
     src/SpatialNeuronMap.cpp
     src/TeacherFeedback.cpp
@@ -250,6 +253,19 @@ target_compile_options(agentari-system-tests PRIVATE
     -Wshadow
 )
 add_test(NAME agentari-system-tests COMMAND agentari-system-tests)
+
+add_executable(agentari-memory-database-tests
+    tests/MemoryDatabaseTests.cpp
+)
+target_link_libraries(agentari-memory-database-tests PRIVATE agentari-nn)
+target_compile_options(agentari-memory-database-tests PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wconversion
+    -Wshadow
+)
+add_test(NAME agentari-memory-database-tests COMMAND agentari-memory-database-tests)
 
 add_executable(agentari-agent-worker-tests
     tests/AgentWorkerTests.cpp

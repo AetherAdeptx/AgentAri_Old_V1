@@ -107,15 +107,69 @@ std::string display_safe_bytes(const std::vector<std::size_t>& tokens,
     return display;
 }
 
+std::string trim_chat_markers(std::string value) {
+    static constexpr std::string_view stop_markers[] = {
+        "<|im_end|>", "<|im_start|>", "<|trajectory_end|>",
+    };
+    std::size_t first = std::string::npos;
+    for (const std::string_view marker : stop_markers) {
+        first = std::min(first, value.find(marker));
+    }
+    if (first != std::string::npos) {
+        value.resize(first);
+    }
+    return value;
+}
+
+TransformerConfig model_config_for_storage_mode(TransformerConfig config,
+                                                const bool lazy_training) {
+    if (lazy_training) {
+        config.trainable_parameters = false;
+    }
+    return config;
+}
+
 }  // namespace
 
 ByteLanguageModel::ByteLanguageModel()
     : ByteLanguageModel(default_model_config(), default_trainer_config()) {}
 
 ByteLanguageModel::ByteLanguageModel(TransformerConfig model_config,
-                                     TrainerConfig trainer_config)
-    : model_(std::move(model_config)),
-      trainer_(model_, std::move(trainer_config)) {}
+                                     TrainerConfig trainer_config,
+                                     const bool lazy_training)
+    : model_(model_config_for_storage_mode(std::move(model_config), lazy_training)),
+      trainer_config_(std::move(trainer_config)),
+      trainer_(),
+      lazy_training_(lazy_training) {
+    if (trainer_config_.maximum_sequence_length == 0U) {
+        trainer_config_.maximum_sequence_length = model_.config().maximum_sequence_length;
+    }
+    if (lazy_training_) {
+        for (Tensor* parameter : model_.parameters()) {
+            if (parameter != nullptr) {
+                parameter->set_requires_grad(false);
+            }
+        }
+    }
+    if (!lazy_training_) {
+        trainer_ = std::make_unique<TransformerTrainer>(model_, trainer_config_);
+    }
+}
+
+TransformerTrainer& ByteLanguageModel::ensure_trainer() {
+    if (trainer_ == nullptr) {
+        for (Tensor* parameter : model_.parameters()) {
+            if (parameter != nullptr) {
+                parameter->set_requires_grad(true);
+            }
+        }
+        trainer_ = std::make_unique<TransformerTrainer>(model_, trainer_config_);
+        if (!loaded_checkpoint_path_.empty()) {
+            trainer_->load_checkpoint(loaded_checkpoint_path_);
+        }
+    }
+    return *trainer_;
+}
 
 TransformerConfig ByteLanguageModel::default_model_config() {
     TransformerConfig config;
@@ -181,6 +235,56 @@ TransformerConfig ByteLanguageModel::model_config_for_profile(const std::string_
         config.seed = 0xA17E'2026'0000'0801ULL;
         return config;
     }
+    if (profile == "dense-500m-12k") {
+        TransformerConfig config = default_model_config();
+        config.maximum_sequence_length = 12U * 1024U;
+        config.model_dimension = 1536U;
+        config.layer_count = 25U;
+        config.attention_head_count = 24U;
+        config.key_value_head_count = 6U;
+        config.feed_forward_dimension = 3072U;
+        config.rope_theta = 500'000.0F;
+        config.qk_normalization = true;
+        config.activation_checkpointing = true;
+        config.seed = 0xA17E'2026'0000'5120ULL;
+        return config;
+    }
+    if (profile == "dense-500m-16k") {
+        TransformerConfig config = default_model_config();
+        config.maximum_sequence_length = 16U * 1024U;
+        config.model_dimension = 1536U;
+        config.layer_count = 25U;
+        config.attention_head_count = 24U;
+        config.key_value_head_count = 6U;
+        config.feed_forward_dimension = 3072U;
+        config.rope_theta = 500'000.0F;
+        config.seed = 0xA17E'2026'0000'5160ULL;
+        return config;
+    }
+    if (profile == "dense-700m-24k") {
+        TransformerConfig config = default_model_config();
+        config.maximum_sequence_length = 24U * 1024U;
+        config.model_dimension = 1792U;
+        config.layer_count = 26U;
+        config.attention_head_count = 28U;
+        config.key_value_head_count = 7U;
+        config.feed_forward_dimension = 3584U;
+        config.rope_theta = 1'000'000.0F;
+        config.seed = 0xA17E'2026'0000'7240ULL;
+        return config;
+    }
+    if (profile == "dense-1b-24k") {
+        TransformerConfig config = default_model_config();
+        config.maximum_sequence_length = 24U * 1024U;
+        config.model_dimension = 2048U;
+        config.layer_count = 28U;
+        config.attention_head_count = 32U;
+        config.key_value_head_count = 8U;
+        config.feed_forward_dimension = 4096U;
+        config.rope_theta = 1'000'000.0F;
+        config.seed = 0xA17E'2026'0001'2400ULL;
+        return config;
+    }
     throw std::invalid_argument("unknown byte-model profile: " + std::string(profile));
 }
 
@@ -220,10 +324,59 @@ TrainerConfig ByteLanguageModel::trainer_config_for_profile(const std::string_vi
         config.gradient_clip_norm = 0.75F;
         return config;
     }
+    if (profile == "dense-500m-12k") {
+        TrainerConfig config = default_trainer_config();
+        // The model can address 12K tokens, but this from-scratch CPU trainer
+        // accumulates four 256-token micro-sequences per optimizer update.
+        // Examples are backpropagated one at a time, so this improves gradient
+        // quality and amortizes the 0.5B-parameter AdamW pass without holding
+        // four activation graphs in memory simultaneously.
+        config.batch_size = 4U;
+        config.maximum_sequence_length = 256U;
+        config.window_stride = 256U;
+        config.learning_rate = 1.0e-4F;
+        config.minimum_learning_rate = 2.0e-6F;
+        config.warmup_updates = 100U;
+        config.gradient_clip_norm = 0.6F;
+        return config;
+    }
+    if (profile == "dense-500m-16k") {
+        TrainerConfig config = default_trainer_config();
+        config.batch_size = 1U;
+        config.maximum_sequence_length = 16U * 1024U;
+        config.window_stride = 8U * 1024U;
+        config.learning_rate = 5.0e-5F;
+        config.minimum_learning_rate = 1.0e-6F;
+        config.warmup_updates = 1'500U;
+        config.gradient_clip_norm = 0.6F;
+        return config;
+    }
+    if (profile == "dense-700m-24k") {
+        TrainerConfig config = default_trainer_config();
+        config.batch_size = 1U;
+        config.maximum_sequence_length = 24U * 1024U;
+        config.window_stride = 12U * 1024U;
+        config.learning_rate = 4.0e-5F;
+        config.minimum_learning_rate = 1.0e-6F;
+        config.warmup_updates = 2'000U;
+        config.gradient_clip_norm = 0.5F;
+        return config;
+    }
+    if (profile == "dense-1b-24k") {
+        TrainerConfig config = default_trainer_config();
+        config.batch_size = 1U;
+        config.maximum_sequence_length = 24U * 1024U;
+        config.window_stride = 12U * 1024U;
+        config.learning_rate = 3.0e-5F;
+        config.minimum_learning_rate = 1.0e-6F;
+        config.warmup_updates = 2'000U;
+        config.gradient_clip_norm = 0.5F;
+        return config;
+    }
     throw std::invalid_argument("unknown byte-model profile: " + std::string(profile));
 }
 
-std::vector<std::size_t> ByteLanguageModel::read_bytes(
+std::vector<std::uint8_t> ByteLanguageModel::read_bytes(
     const std::filesystem::path& path,
     const std::size_t maximum_bytes,
     std::size_t& bytes_read,
@@ -252,12 +405,11 @@ std::vector<std::size_t> ByteLanguageModel::read_bytes(
     if (!input) {
         throw std::runtime_error("could not seek training source: " + path.string());
     }
-    std::vector<std::size_t> tokens;
+    std::vector<std::uint8_t> tokens;
     tokens.reserve(maximum_bytes);
     char value = '\0';
     while (tokens.size() < maximum_bytes && input.get(value)) {
-        tokens.push_back(static_cast<std::size_t>(
-            static_cast<unsigned char>(value)));
+        tokens.push_back(static_cast<std::uint8_t>(static_cast<unsigned char>(value)));
     }
     bytes_read = tokens.size();
     return tokens;
@@ -265,14 +417,12 @@ std::vector<std::size_t> ByteLanguageModel::read_bytes(
 
 ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
                                             std::atomic_bool& stop_requested) {
+    TransformerTrainer& trainer = ensure_trainer();
     if (config.source_files.empty()) {
         throw std::invalid_argument("byte training requires at least one source file");
     }
     if (config.maximum_updates == 0U || config.epochs == 0U) {
         throw std::invalid_argument("byte training updates and epochs must be non-zero");
-    }
-    if (config.checkpoint_path.empty()) {
-        throw std::invalid_argument("byte training requires a checkpoint path");
     }
     const auto started = std::chrono::steady_clock::now();
     const auto time_limit_reached = [&config, started]() {
@@ -284,7 +434,6 @@ ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
                    .count() >= static_cast<std::int64_t>(config.maximum_duration_seconds);
     };
 
-    TokenDataset dataset;
     ByteTrainingReport report;
     const std::uint64_t seed = config.random_seed == 0U
                                    ? static_cast<std::uint64_t>(
@@ -292,90 +441,148 @@ ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
                                              .time_since_epoch()
                                              .count()) ^
                                          static_cast<std::uint64_t>(
-                                             trainer_.optimizer_update_count() + 1U)
+                                             trainer.optimizer_update_count() + 1U)
                                    : config.random_seed;
     std::mt19937_64 random(seed);
-    std::mt19937_64* random_source = config.randomize_source_offsets ? &random : nullptr;
-    for (const std::filesystem::path& path : config.source_files) {
-        std::size_t bytes_read = 0U;
-        std::vector<std::size_t> tokens = read_bytes(
-            path, config.maximum_bytes_per_file, bytes_read, random_source);
-        if (report.source_bytes > std::numeric_limits<std::size_t>::max() - bytes_read) {
-            throw std::overflow_error("byte training source byte count overflow");
-        }
-        report.source_bytes += bytes_read;
-        if (tokens.size() >= 2U) {
-            dataset.add_record(std::move(tokens));
-        }
-    }
-    if (dataset.record_count() == 0U) {
-        throw std::runtime_error("training sources did not contain enough bytes");
-    }
-
-    std::vector<TrainingExample> examples = dataset.make_windows(
-        trainer_.config().maximum_sequence_length,
-        trainer_.config().window_stride,
-        config.maximum_windows_per_file);
-    if (examples.empty()) {
-        throw std::runtime_error("training sources did not produce any byte windows");
-    }
-
     double loss_total = 0.0;
     std::size_t completed_epochs = 0U;
+    const std::size_t sequence_length = trainer.config().maximum_sequence_length;
+    const std::size_t stride = trainer.config().window_stride == 0U
+                                   ? sequence_length
+                                   : trainer.config().window_stride;
+    const auto window_starts = [&](const std::size_t record_size) {
+        std::vector<std::size_t> starts;
+        if (record_size < 2U) {
+            return starts;
+        }
+        const std::size_t width = sequence_length + 1U;
+        std::size_t start = 0U;
+        std::size_t windows = 0U;
+        std::size_t last_end = 0U;
+        while (start + 1U < record_size &&
+               (config.maximum_windows_per_file == 0U ||
+                windows < config.maximum_windows_per_file)) {
+            const std::size_t available = record_size - start;
+            const std::size_t end = start + std::min(available, width);
+            if (end <= start + 1U) {
+                break;
+            }
+            starts.push_back(start);
+            ++windows;
+            last_end = end;
+            if (end == record_size) {
+                break;
+            }
+            if (stride > std::numeric_limits<std::size_t>::max() - start) {
+                throw std::overflow_error("byte training window stride overflow");
+            }
+            const std::size_t next_start = start + stride;
+            if (next_start <= start) {
+                throw std::overflow_error("byte training window stride overflow");
+            }
+            start = next_start;
+        }
+        if (last_end != record_size &&
+            (config.maximum_windows_per_file == 0U ||
+             windows < config.maximum_windows_per_file)) {
+            const std::size_t final_start = record_size > width ? record_size - width : 0U;
+            if (final_start != start || last_end == 0U) {
+                starts.push_back(final_start);
+            }
+        }
+        return starts;
+    };
+
+    const auto process_batch = [&](std::vector<TrainingExample>& batch) {
+        if (batch.empty()) {
+            return;
+        }
+        const TrainingMetrics metrics = trainer.train_batch(
+            std::span<const TrainingExample>(batch.data(), batch.size()));
+        ++report.optimizer_updates;
+        if (report.example_count > std::numeric_limits<std::size_t>::max() -
+                                       metrics.example_count ||
+            report.token_count > std::numeric_limits<std::size_t>::max() -
+                                      metrics.token_count) {
+            throw std::overflow_error("byte training metric count overflow");
+        }
+        report.example_count += metrics.example_count;
+        report.token_count += metrics.token_count;
+        report.last_learning_rate = metrics.learning_rate;
+        loss_total += static_cast<double>(metrics.mean_loss) *
+                      static_cast<double>(metrics.token_count);
+        if (!std::isfinite(loss_total)) {
+            throw std::runtime_error("byte training loss became non-finite");
+        }
+        if (!config.checkpoint_path.empty() &&
+            config.checkpoint_every_updates > 0U &&
+            report.optimizer_updates % config.checkpoint_every_updates == 0U) {
+            trainer.save_checkpoint(config.checkpoint_path);
+        }
+        batch.clear();
+    };
+
     for (std::size_t epoch = 0U; epoch < config.epochs &&
                                   report.optimizer_updates < config.maximum_updates;
          ++epoch) {
-        if (config.shuffle_training_windows) {
-            std::shuffle(examples.begin(), examples.end(), random);
-        }
-        for (std::size_t begin = 0U;
-             begin < examples.size() && report.optimizer_updates < config.maximum_updates;) {
-            if (stop_requested.load(std::memory_order_acquire)) {
-                report.stopped = true;
+        for (const std::filesystem::path& path : config.source_files) {
+            if (stop_requested.load(std::memory_order_acquire) ||
+                time_limit_reached() ||
+                report.optimizer_updates >= config.maximum_updates) {
+                report.timed_out = time_limit_reached();
+                report.stopped = stop_requested.load(std::memory_order_acquire) ||
+                                 report.timed_out;
                 break;
             }
-            if (time_limit_reached()) {
-                report.stopped = true;
-                report.timed_out = true;
+            std::size_t bytes_read = 0U;
+            std::mt19937_64* random_source = config.randomize_source_offsets ? &random : nullptr;
+            const std::vector<std::uint8_t> bytes = read_bytes(
+                path, config.maximum_bytes_per_file, bytes_read, random_source);
+            if (epoch == 0U) {
+                if (report.source_bytes > std::numeric_limits<std::size_t>::max() - bytes_read) {
+                    throw std::overflow_error("byte training source byte count overflow");
+                }
+                report.source_bytes += bytes_read;
+            }
+            std::vector<std::size_t> starts = window_starts(bytes.size());
+            if (config.shuffle_training_windows) {
+                std::shuffle(starts.begin(), starts.end(), random);
+            }
+            std::vector<TrainingExample> batch;
+            batch.reserve(trainer.config().batch_size);
+            for (const std::size_t start : starts) {
+                if (stop_requested.load(std::memory_order_acquire) ||
+                    time_limit_reached() ||
+                    report.optimizer_updates >= config.maximum_updates) {
+                    report.timed_out = time_limit_reached();
+                    report.stopped = stop_requested.load(std::memory_order_acquire) ||
+                                     report.timed_out;
+                    break;
+                }
+                const std::size_t end = start +
+                    std::min(bytes.size() - start, sequence_length + 1U);
+                if (end <= start + 1U) {
+                    continue;
+                }
+                TrainingExample example;
+                example.input_ids.reserve(end - start - 1U);
+                example.target_ids.reserve(end - start - 1U);
+                for (std::size_t index = start; index + 1U < end; ++index) {
+                    example.input_ids.push_back(static_cast<std::size_t>(bytes[index]));
+                    example.target_ids.push_back(static_cast<std::size_t>(bytes[index + 1U]));
+                }
+                batch.push_back(std::move(example));
+                if (batch.size() == trainer.config().batch_size) {
+                    process_batch(batch);
+                }
+            }
+            if (!batch.empty() && report.optimizer_updates < config.maximum_updates &&
+                !report.stopped) {
+                process_batch(batch);
+            }
+            if (report.stopped) {
                 break;
             }
-            const std::size_t batch_count = std::min(
-                examples.size() - begin, trainer_.config().batch_size);
-            const std::size_t end = begin + batch_count;
-            const TrainingMetrics metrics = trainer_.train_batch(
-                std::span<const TrainingExample>(
-                    examples.data() + static_cast<std::ptrdiff_t>(begin), end - begin));
-            ++report.optimizer_updates;
-            if (report.example_count > std::numeric_limits<std::size_t>::max() -
-                                           metrics.example_count ||
-                report.token_count > std::numeric_limits<std::size_t>::max() -
-                                          metrics.token_count) {
-                throw std::overflow_error("byte training metric count overflow");
-            }
-            report.example_count += metrics.example_count;
-            report.token_count += metrics.token_count;
-            report.last_learning_rate = metrics.learning_rate;
-            loss_total += static_cast<double>(metrics.mean_loss) *
-                          static_cast<double>(metrics.example_count);
-            if (!std::isfinite(loss_total)) {
-                throw std::runtime_error("byte training loss became non-finite");
-            }
-
-            if (!config.checkpoint_path.empty() &&
-                (config.checkpoint_every_updates > 0U &&
-                 report.optimizer_updates % config.checkpoint_every_updates == 0U)) {
-                trainer_.save_checkpoint(config.checkpoint_path);
-            }
-            if (stop_requested.load(std::memory_order_acquire)) {
-                report.stopped = true;
-                break;
-            }
-            if (time_limit_reached()) {
-                report.stopped = true;
-                report.timed_out = true;
-                break;
-            }
-            begin = end;
         }
         if (report.stopped) {
             break;
@@ -383,12 +590,18 @@ ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
         ++completed_epochs;
     }
 
+    if (report.example_count == 0U) {
+        if (report.stopped) {
+            return report;
+        }
+        throw std::runtime_error("training sources did not produce any byte windows");
+    }
     if (!config.checkpoint_path.empty() && report.optimizer_updates > 0U) {
-        trainer_.save_checkpoint(config.checkpoint_path);
+        trainer.save_checkpoint(config.checkpoint_path);
     }
     if (report.example_count > 0U) {
         report.mean_loss = static_cast<float>(
-            loss_total / static_cast<double>(report.example_count));
+            loss_total / static_cast<double>(report.token_count));
     }
     if (completed_epochs < config.epochs && !report.stopped &&
         report.optimizer_updates < config.maximum_updates) {
@@ -405,48 +618,84 @@ ByteEvaluationReport ByteLanguageModel::evaluate(const ByteEvaluationConfig& con
         throw std::invalid_argument("byte evaluation limits must be positive and at least two bytes");
     }
 
-    TokenDataset dataset;
     ByteEvaluationReport report;
+    NoGradGuard no_grad;
+    double loss_total = 0.0;
+    std::size_t token_total = 0U;
     for (const std::filesystem::path& path : config.source_files) {
         std::size_t bytes_read = 0U;
-        std::vector<std::size_t> tokens = read_bytes(
+        const std::vector<std::uint8_t> bytes = read_bytes(
             path, config.maximum_bytes_per_file, bytes_read, nullptr);
         if (report.source_bytes > std::numeric_limits<std::size_t>::max() - bytes_read) {
             throw std::overflow_error("byte evaluation source byte count overflow");
         }
         report.source_bytes += bytes_read;
-        if (tokens.size() >= 2U) {
+        if (bytes.size() >= 2U) {
+            std::vector<std::size_t> tokens;
+            tokens.reserve(bytes.size());
+            for (const std::uint8_t byte : bytes) {
+                tokens.push_back(static_cast<std::size_t>(byte));
+            }
+            TokenDataset dataset;
             dataset.add_record(std::move(tokens));
+            const std::vector<TrainingExample> examples = dataset.make_windows(
+                trainer_config_.maximum_sequence_length,
+                trainer_config_.window_stride,
+                config.maximum_windows_per_file);
+            report.example_count += examples.size();
+            for (const TrainingExample& example : examples) {
+                if (report.token_count >
+                    std::numeric_limits<std::size_t>::max() - example.input_ids.size()) {
+                    throw std::overflow_error("byte evaluation token count overflow");
+                }
+                report.token_count += example.input_ids.size();
+                if (example.input_ids.empty() ||
+                    example.input_ids.size() != example.target_ids.size() ||
+                    example.input_ids.size() > trainer_config_.maximum_sequence_length) {
+                    throw std::invalid_argument(
+                        "evaluation example does not match trainer sequence limits");
+                }
+                const Tensor loss = model_.loss(example.input_ids, example.target_ids);
+                const float scalar_loss = loss.values().at(0U);
+                if (!std::isfinite(scalar_loss)) {
+                    throw std::runtime_error("byte evaluation loss became non-finite");
+                }
+                token_total += example.input_ids.size();
+                loss_total += static_cast<double>(scalar_loss) *
+                              static_cast<double>(example.input_ids.size());
+            }
         }
     }
-    if (dataset.record_count() == 0U) {
-        throw std::runtime_error("evaluation sources did not contain enough bytes");
-    }
-    std::vector<TrainingExample> examples = dataset.make_windows(
-        trainer_.config().maximum_sequence_length,
-        trainer_.config().window_stride,
-        config.maximum_windows_per_file);
-    if (examples.empty()) {
+    if (report.example_count == 0U) {
         throw std::runtime_error("evaluation sources did not produce any byte windows");
     }
-    report.example_count = examples.size();
-    for (const TrainingExample& example : examples) {
-        if (report.token_count >
-            std::numeric_limits<std::size_t>::max() - example.input_ids.size()) {
-            throw std::overflow_error("byte evaluation token count overflow");
-        }
-        report.token_count += example.input_ids.size();
+    if (token_total == 0U) {
+        throw std::runtime_error("evaluation produced no tokens");
     }
-    report.mean_loss = trainer_.evaluate(examples);
+    report.mean_loss = static_cast<float>(loss_total / static_cast<double>(token_total));
     return report;
 }
 
 void ByteLanguageModel::save_checkpoint(const std::string& path) const {
-    trainer_.save_checkpoint(path);
+    if (trainer_ == nullptr) {
+        throw std::runtime_error("training state is not allocated; train before saving");
+    }
+    trainer_->save_checkpoint(path);
 }
 
 void ByteLanguageModel::load_checkpoint(const std::string& path) {
-    trainer_.load_checkpoint(path);
+    if (path.empty()) {
+        throw std::invalid_argument("checkpoint path must not be empty");
+    }
+    if (lazy_training_ && trainer_ == nullptr) {
+        loaded_checkpoint_updates_ = TransformerTrainer::load_model_weights(model_, path);
+        loaded_checkpoint_path_ = path;
+        return;
+    }
+    TransformerTrainer& trainer = ensure_trainer();
+    trainer.load_checkpoint(path);
+    loaded_checkpoint_updates_ = trainer.optimizer_update_count();
+    loaded_checkpoint_path_ = path;
 }
 
 std::string ByteLanguageModel::chat(const std::string_view prompt,
@@ -464,8 +713,8 @@ std::string ByteLanguageModel::chat(const std::string_view prompt,
     // consume the entire model context: doing so leaves generation with only
     // one byte (which looked like a one-letter reply in the console).  Reserve
     // up to half of the context for the continuation while retaining the most
-    // recent prompt/history bytes.  This keeps existing 128-byte checkpoints
-    // usable and makes the policy scale naturally for future larger contexts.
+    // recent prompt/history bytes. This keeps legacy short-context checkpoints
+    // usable and makes the policy scale naturally for larger contexts.
     const std::size_t continuation_reserve = std::min(
         maximum_new_tokens, maximum_context > 1U ? maximum_context / 2U : 1U);
     const std::size_t prompt_limit = maximum_context > continuation_reserve
@@ -490,11 +739,62 @@ std::string ByteLanguageModel::chat(const std::string_view prompt,
         .seed = seed,
     };
     const std::vector<std::size_t> result = model_.generate(prompt_tokens, generation);
-    return display_safe_bytes(result, prompt_tokens.size());
+    return trim_chat_markers(display_safe_bytes(result, prompt_tokens.size()));
+}
+
+std::vector<std::string> ByteLanguageModel::chat_branches(
+    const std::string_view prompt,
+    const std::size_t branch_count,
+    const std::size_t maximum_new_tokens,
+    const float temperature,
+    const std::size_t top_k,
+    const std::uint64_t seed,
+    const float top_p,
+    const float repetition_penalty) const {
+    if (prompt.empty()) {
+        throw std::invalid_argument("byte chat prompt must not be empty");
+    }
+    const std::size_t maximum_context = model_.config().maximum_sequence_length;
+    const std::size_t continuation_reserve = std::min(
+        maximum_new_tokens, maximum_context > 1U ? maximum_context / 2U : 1U);
+    const std::size_t prompt_limit = maximum_context > continuation_reserve
+                                         ? maximum_context - continuation_reserve
+                                         : 1U;
+    const std::size_t begin = prompt.size() > prompt_limit
+                                  ? prompt.size() - prompt_limit
+                                  : 0U;
+    std::vector<std::size_t> prompt_tokens;
+    prompt_tokens.reserve(prompt.size() - begin);
+    for (std::size_t index = begin; index < prompt.size(); ++index) {
+        prompt_tokens.push_back(static_cast<std::size_t>(
+            static_cast<unsigned char>(prompt[index])));
+    }
+    const auto candidates = model_.generate_branches(
+        prompt_tokens,
+        MultiBranchGenerationConfig{
+            .generation = GenerationConfig{
+                .maximum_new_tokens = std::min(maximum_new_tokens,
+                                               maximum_context - prompt_tokens.size()),
+                .temperature = temperature,
+                .top_k = top_k,
+                .top_p = top_p,
+                .repetition_penalty = repetition_penalty,
+                .seed = seed,
+            },
+            .branch_count = branch_count,
+        });
+    std::vector<std::string> result;
+    result.reserve(candidates.size());
+    for (const GenerationBranch& candidate : candidates) {
+        result.push_back(trim_chat_markers(
+            display_safe_bytes(candidate.tokens, prompt_tokens.size())));
+    }
+    return result;
 }
 
 std::size_t ByteLanguageModel::optimizer_update_count() const noexcept {
-    return trainer_.optimizer_update_count();
+    return trainer_ != nullptr ? trainer_->optimizer_update_count()
+                               : loaded_checkpoint_updates_;
 }
 
 std::size_t ByteLanguageModel::parameter_count() const noexcept {
@@ -506,7 +806,7 @@ const TransformerConfig& ByteLanguageModel::model_config() const noexcept {
 }
 
 const TrainerConfig& ByteLanguageModel::trainer_config() const noexcept {
-    return trainer_.config();
+    return trainer_config_;
 }
 
 }  // namespace agentari::nn

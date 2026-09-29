@@ -1,5 +1,7 @@
 #include "agentari/BitPacking.hpp"
+#include "agentari/FunctionalNeurons.hpp"
 #include "agentari/Kernel.hpp"
+#include "agentari/LosslessRag.hpp"
 #include "agentari/HierarchicalPrediction.hpp"
 #include "agentari/Neuron.hpp"
 #include "agentari/NeuronMix.hpp"
@@ -215,7 +217,7 @@ void configurable_neuron_mix() {
 
     const auto complete_allocation =
         agentari::neuron::default_neuron_mix().allocate(1000U);
-    require(complete_allocation.entry_count == 5U &&
+    require(complete_allocation.entry_count == 10U &&
                 complete_allocation.assigned_neurons == 1000U &&
                 complete_allocation.unassigned_neurons == 0U,
             "complete neuron mix allocation did not consume the network budget");
@@ -248,6 +250,55 @@ void configurable_neuron_mix() {
     require(custom_network.instantiated_neuron_count() == 16U &&
                 custom_network.neurons()[0U] != nullptr,
             "custom inherited neuron factory did not construct the neuron bank");
+}
+
+void immutable_functional_neurons() {
+    using namespace agentari::neuron;
+    CalculatorNeuron calculator(0U);
+    const float first = calculator.scalar_forward(2.0F, 3.0F);
+    const float learned = calculator.scalar_learn(2.0F, 999.0F, 1.0F, 3.0F);
+    require(first == 5.0F && learned == first,
+            "calculator capability changed through its learning hook");
+
+    LogicGateNeuron logical_and(0U);
+    require(logical_and.evaluate_gate(true, true) &&
+                !logical_and.evaluate_gate(true, false),
+            "logic capability returned an invalid truth table");
+
+    ColorTransformNeuron color(0U);
+    const auto transformed_color = color.transform({0.25F, 0.5F, 0.75F});
+    require(std::fabs(transformed_color[0U] - 0.25F) < 1.0e-4F,
+            "zero-phase color capability was not identity-like");
+
+    GeometryTransformNeuron geometry(0U);
+    const auto transformed_point = geometry.rotate_z({1.0F, 2.0F, 3.0F});
+    require(std::fabs(transformed_point[0U] - 1.0F) < 1.0e-5F &&
+                std::fabs(transformed_point[1U] - 2.0F) < 1.0e-5F,
+            "zero-angle geometry capability was not identity");
+
+    AudioProcessingNeuron audio(0U);
+    require(std::fabs(audio.process_sample(0.5F, 0.0F)) <= 1.0F,
+            "audio capability exceeded its normalized range");
+
+    std::array<std::size_t, 20U> layer_capacities{};
+    layer_capacities.fill(5000U);
+    const auto allocation = default_neuron_mix().allocate(
+        100000U, std::span<const std::size_t>(layer_capacities));
+    std::size_t functional_count = 0U;
+    for (std::size_t index = 5U; index < allocation.entry_count; ++index) {
+        functional_count += allocation.entries[index].neuron_count;
+    }
+    require(functional_count == 100U,
+            "functional capabilities did not occupy exactly 0.1 percent");
+    std::array<bool, 20U> functional_layers{};
+    for (const NeuronPlacement& placement : allocation.placements) {
+        if (placement.number >= 6U) {
+            functional_layers[placement.layer_id] = true;
+        }
+    }
+    require(std::count(functional_layers.begin(), functional_layers.end(), true) ==
+                static_cast<std::ptrdiff_t>(functional_layers.size()),
+            "functional capabilities were not symmetrically scattered across layers");
 }
 
 void scalable_cpu_matrix() {
@@ -300,6 +351,33 @@ void transient_run_log() {
     require(!filesystem_error, "run log test cleanup failed");
 }
 
+void lossless_rag_round_trip() {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path path = std::filesystem::temp_directory_path() /
+        ("agentari-rag-test-" + std::to_string(stamp) + ".bin");
+    {
+        agentari::retrieval::LosslessRagStore store(path);
+        require(store.healthy(), "new RAG store was unhealthy");
+        require(store.append("enwiki.xml.bz2", 4096U,
+                             "Saturn is a gas giant with a prominent ring system."),
+                "RAG store rejected a valid exact chunk");
+        require(store.append("enwiki.xml.bz2", 8192U,
+                             "Ada Lovelace wrote notes about the Analytical Engine."),
+                "RAG store rejected its second exact chunk");
+    }
+    {
+        agentari::retrieval::LosslessRagStore store(path);
+        const auto hits = store.query("Which planet has the ring system?", 2U);
+        require(store.healthy() && store.chunk_count() == 2U && !hits.empty() &&
+                    hits.front().source_offset == 4096U &&
+                    hits.front().text.find("Saturn") != std::string::npos,
+                "RAG store did not reload and retrieve exact source text");
+    }
+    std::error_code error;
+    std::filesystem::remove(path, error);
+    require(!error, "RAG test cleanup failed");
+}
+
 }  // namespace
 
 int main() {
@@ -308,9 +386,11 @@ int main() {
         topology_and_parallel_execution();
         scalable_cpu_matrix();
         transient_run_log();
+        lossless_rag_round_trip();
         configurable_neurons();
         storage_bounds_are_checked();
         configurable_neuron_mix();
+        immutable_functional_neurons();
         std::cout << "agentari system tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& exception) {

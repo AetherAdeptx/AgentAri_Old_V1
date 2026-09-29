@@ -122,10 +122,15 @@ TransformerConfig validate_config(TransformerConfig config) {
     return config;
 }
 
-std::size_t sample_logits(const Tensor& logits,
-                          const GenerationConfig& generation,
-                          const std::vector<std::size_t>& previous_tokens,
-                          std::mt19937_64& generator) {
+struct SampledToken final {
+    std::size_t token{0U};
+    double log_probability{0.0};
+};
+
+SampledToken sample_logits(const Tensor& logits,
+                           const GenerationConfig& generation,
+                           const std::vector<std::size_t>& previous_tokens,
+                           std::mt19937_64& generator) {
     if (logits.ndim() != 2U || logits.shape()[0] == 0U || logits.shape()[1] == 0U) {
         throw std::invalid_argument("sampling requires non-empty rank-2 logits");
     }
@@ -177,7 +182,7 @@ std::size_t sample_logits(const Tensor& logits,
     }
 
     if (generation.temperature <= 0.0F) {
-        return candidates.front();
+        return SampledToken{.token = candidates.front(), .log_probability = 0.0};
     }
 
     float maximum = -std::numeric_limits<float>::infinity();
@@ -213,8 +218,19 @@ std::size_t sample_logits(const Tensor& logits,
         candidates.resize(retained);
         probabilities.resize(retained);
     }
+    double retained_total = 0.0;
+    for (const double probability : probabilities) {
+        retained_total += probability;
+    }
+    if (!(retained_total > 0.0) || !std::isfinite(retained_total)) {
+        throw std::runtime_error("generation retained probability mass is invalid");
+    }
     std::discrete_distribution<std::size_t> distribution(probabilities.begin(), probabilities.end());
-    return candidates[distribution(generator)];
+    const std::size_t selected = distribution(generator);
+    return SampledToken{
+        .token = candidates[selected],
+        .log_probability = std::log(probabilities[selected] / retained_total),
+    };
 }
 
 std::size_t validated_head_dimension(const TransformerConfig& config) {
@@ -231,20 +247,33 @@ void append_parameters(std::vector<Tensor*>& destination, std::vector<Tensor*> s
     destination.insert(destination.end(), source.begin(), source.end());
 }
 
+Tensor normalize_attention_heads(const Tensor& value, const RMSNorm& norm) {
+    if (value.ndim() != 4U || value.shape()[3] == 0U) {
+        throw std::invalid_argument("QK normalization requires rank-4 attention heads");
+    }
+    const Shape original_shape = value.shape();
+    const std::size_t rows = checked_size_product(
+        checked_size_product(original_shape[0U], original_shape[1U],
+                             "QK normalization shape is too large"),
+        original_shape[2U], "QK normalization shape is too large");
+    return norm.forward(value.reshape({rows, original_shape[3U]})).reshape(original_shape);
+}
+
 }  // namespace
 
 Linear::Linear(std::size_t input_features,
                std::size_t output_features,
                std::uint64_t seed,
-               bool with_bias)
+               bool with_bias,
+               bool trainable)
     : input_features_(nonzero_dimension(input_features, "Linear input features")),
       output_features_(nonzero_dimension(output_features, "Linear output features")),
       weight_(Tensor::random_normal({input_features_, output_features_},
                                     0.0F,
                                     linear_initialization_scale(input_features_),
                                     mix_seed(seed, 0x11ULL),
-                                    true)),
-      bias_(with_bias ? Tensor::zeros({output_features_}, true) : Tensor{}),
+                                    trainable)),
+      bias_(with_bias ? Tensor::zeros({output_features_}, trainable) : Tensor{}),
       with_bias_(with_bias) {}
 
 Tensor Linear::forward(const Tensor& input) const {
@@ -275,13 +304,14 @@ const Tensor& Linear::bias() const noexcept {
 
 Embedding::Embedding(std::size_t vocabulary_size,
                      std::size_t embedding_dimension,
-                     std::uint64_t seed)
+                     std::uint64_t seed,
+                     bool trainable)
     : weight_(Tensor::random_normal({nonzero_dimension(vocabulary_size, "Embedding vocabulary"),
                                      nonzero_dimension(embedding_dimension, "Embedding dimension")},
                                     0.0F,
                                     0.02F,
                                     mix_seed(seed, 0x21ULL),
-                                    true)) {}
+                                    trainable)) {}
 
 Tensor Embedding::forward(const std::vector<std::size_t>& token_ids) const {
     if (token_ids.empty()) {
@@ -298,8 +328,8 @@ const Tensor& Embedding::weight() const noexcept {
     return weight_;
 }
 
-RMSNorm::RMSNorm(std::size_t features, float epsilon)
-    : weight_(Tensor::ones({nonzero_dimension(features, "RMSNorm features")}, true)),
+RMSNorm::RMSNorm(std::size_t features, float epsilon, const bool trainable)
+    : weight_(Tensor::ones({nonzero_dimension(features, "RMSNorm features")}, trainable)),
       epsilon_(epsilon) {
     if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) {
         throw std::invalid_argument("RMSNorm configuration is invalid");
@@ -316,10 +346,11 @@ std::vector<Tensor*> RMSNorm::parameters() noexcept {
 
 SwiGLU::SwiGLU(std::size_t model_dimension,
                std::size_t hidden_dimension,
-               std::uint64_t seed)
-    : gate_(model_dimension, hidden_dimension, mix_seed(seed, 0x31ULL)),
-      value_(model_dimension, hidden_dimension, mix_seed(seed, 0x32ULL)),
-      output_(hidden_dimension, model_dimension, mix_seed(seed, 0x33ULL)) {}
+               std::uint64_t seed,
+               const bool trainable)
+    : gate_(model_dimension, hidden_dimension, mix_seed(seed, 0x31ULL), true, trainable),
+      value_(model_dimension, hidden_dimension, mix_seed(seed, 0x32ULL), true, trainable),
+      output_(hidden_dimension, model_dimension, mix_seed(seed, 0x33ULL), true, trainable) {}
 
 Tensor SwiGLU::forward(const Tensor& input) const {
     const Tensor gated = silu(gate_.forward(input));
@@ -338,13 +369,78 @@ std::vector<Tensor*> SwiGLU::parameters() noexcept {
 void KeyValueCache::clear() noexcept {
     key = Tensor{};
     value = Tensor{};
+    length_ = 0U;
+}
+
+void KeyValueCache::append(const Tensor& next_key,
+                           const Tensor& next_value,
+                           const std::size_t maximum_sequence_length) {
+    if (maximum_sequence_length == 0U || !next_key.defined() || !next_value.defined() ||
+        next_key.ndim() != 4U || next_value.ndim() != 4U ||
+        next_key.shape()[0] != 1U || next_value.shape()[0] != 1U ||
+        next_key.shape()[2] != 1U || next_value.shape()[2] != 1U ||
+        next_key.shape()[1] != next_value.shape()[1] ||
+        next_key.shape()[3] != next_value.shape()[3]) {
+        throw std::invalid_argument("invalid key/value cache append tensors");
+    }
+    if (length_ >= maximum_sequence_length) {
+        throw std::out_of_range("key/value cache exceeds model context");
+    }
+
+    const std::size_t heads = next_key.shape()[1];
+    const std::size_t features = next_key.shape()[3];
+    const std::size_t current_capacity = key.defined() ? key.shape()[2] : 0U;
+    if (key.defined() != value.defined() ||
+        (key.defined() && (key.ndim() != 4U || value.ndim() != 4U ||
+                           key.shape()[0] != 1U || value.shape()[0] != 1U ||
+                           key.shape()[1] != heads || value.shape()[1] != heads ||
+                           key.shape()[3] != features || value.shape()[3] != features))) {
+        throw std::invalid_argument("key/value cache storage is incompatible");
+    }
+
+    if (current_capacity <= length_) {
+        std::size_t next_capacity = current_capacity == 0U ? 1U : current_capacity;
+        while (next_capacity <= length_) {
+            if (next_capacity > maximum_sequence_length / 2U) {
+                next_capacity = maximum_sequence_length;
+                break;
+            }
+            next_capacity *= 2U;
+        }
+        Tensor new_key(Shape{1U, heads, next_capacity, features}, 0.0F, false);
+        Tensor new_value(Shape{1U, heads, next_capacity, features}, 0.0F, false);
+        if (key.defined() && length_ > 0U) {
+            for (std::size_t head = 0U; head < heads; ++head) {
+                for (std::size_t position = 0U; position < length_; ++position) {
+                    const std::size_t old_offset =
+                        (head * current_capacity + position) * features;
+                    const std::size_t new_offset =
+                        (head * next_capacity + position) * features;
+                    std::copy_n(key.values().data() + old_offset, features,
+                                new_key.mutable_values().data() + new_offset);
+                    std::copy_n(value.values().data() + old_offset, features,
+                                new_value.mutable_values().data() + new_offset);
+                }
+            }
+        }
+        key = std::move(new_key);
+        value = std::move(new_value);
+    }
+
+    for (std::size_t head = 0U; head < heads; ++head) {
+        const std::size_t source_offset = head * features;
+        const std::size_t destination_offset =
+            (head * key.shape()[2] + length_) * features;
+        std::copy_n(next_key.values().data() + source_offset, features,
+                    key.mutable_values().data() + destination_offset);
+        std::copy_n(next_value.values().data() + source_offset, features,
+                    value.mutable_values().data() + destination_offset);
+    }
+    ++length_;
 }
 
 std::size_t KeyValueCache::length() const noexcept {
-    if (!key.defined() || key.ndim() != 4U) {
-        return 0U;
-    }
-    return key.shape()[2];
+    return length_;
 }
 
 MultiHeadSelfAttention::MultiHeadSelfAttention(const TransformerConfig& config,
@@ -358,17 +454,23 @@ MultiHeadSelfAttention::MultiHeadSelfAttention(const TransformerConfig& config,
       rope_theta_(config.rope_theta),
       query_(config.model_dimension,
              config.attention_head_count * validated_head_dimension(config),
-             mix_seed(seed, 0x41ULL)),
+             mix_seed(seed, 0x41ULL), true, config.trainable_parameters),
       key_(config.model_dimension,
            config.key_value_head_count * validated_head_dimension(config),
-           mix_seed(seed, 0x42ULL)),
+           mix_seed(seed, 0x42ULL), true, config.trainable_parameters),
       value_(config.model_dimension,
              config.key_value_head_count * validated_head_dimension(config),
-             mix_seed(seed, 0x43ULL)),
+             mix_seed(seed, 0x43ULL), true, config.trainable_parameters),
       output_(config.attention_head_count * validated_head_dimension(config),
               config.model_dimension,
-              mix_seed(seed, 0x44ULL)) {
+              mix_seed(seed, 0x44ULL), true, config.trainable_parameters),
+      query_norm_(std::nullopt),
+      key_norm_(std::nullopt) {
     (void)validate_config(config);
+    if (config.qk_normalization) {
+        query_norm_.emplace(head_dimension_, config.rms_epsilon, config.trainable_parameters);
+        key_norm_.emplace(head_dimension_, config.rms_epsilon, config.trainable_parameters);
+    }
 }
 
 Tensor MultiHeadSelfAttention::forward(const Tensor& input) const {
@@ -378,6 +480,10 @@ Tensor MultiHeadSelfAttention::forward(const Tensor& input) const {
     Tensor query = split_attention_heads(query_.forward(input), query_head_count_);
     Tensor key = split_attention_heads(key_.forward(input), key_value_head_count_);
     Tensor value = split_attention_heads(value_.forward(input), key_value_head_count_);
+    if (query_norm_.has_value()) {
+        query = normalize_attention_heads(query, *query_norm_);
+        key = normalize_attention_heads(key, *key_norm_);
+    }
     query = apply_rope(query, rotary_dimension_, rope_theta_);
     key = apply_rope(key, rotary_dimension_, rope_theta_);
     const Tensor attended = scaled_dot_product_attention(query, key, value, true);
@@ -391,23 +497,22 @@ Tensor MultiHeadSelfAttention::forward_step(const Tensor& input,
         input.shape()[0] != 1U || input.shape()[1] != model_dimension_) {
         throw std::invalid_argument("attention step input must have shape [1, model_dimension]");
     }
-    if (cache.key.defined() != cache.value.defined()) {
-        throw std::invalid_argument("attention key/value cache must be initialized together");
-    }
-    if (cache.key.defined() &&
-        (cache.key.ndim() != 4U || cache.value.ndim() != 4U ||
-         cache.key.shape()[2] != position || cache.value.shape()[2] != position)) {
+    if (cache.length() != position) {
         throw std::invalid_argument("attention cache position does not match the decode position");
     }
     Tensor query = split_attention_heads(query_.forward(input), query_head_count_);
     Tensor key = split_attention_heads(key_.forward(input), key_value_head_count_);
     Tensor value = split_attention_heads(value_.forward(input), key_value_head_count_);
+    if (query_norm_.has_value()) {
+        query = normalize_attention_heads(query, *query_norm_);
+        key = normalize_attention_heads(key, *key_norm_);
+    }
     query = apply_rope(query, rotary_dimension_, rope_theta_, position);
     key = apply_rope(key, rotary_dimension_, rope_theta_, position);
 
-    cache.key = concatenate_sequence(cache.key, key);
-    cache.value = concatenate_sequence(cache.value, value);
-    const Tensor attended = scaled_dot_product_attention(query, cache.key, cache.value, true, position);
+    cache.append(key, value, maximum_sequence_length_);
+    const Tensor attended = scaled_dot_product_attention(
+        query, cache.key, cache.value, true, position, cache.length());
     return output_.forward(merge_attention_heads(attended));
 }
 
@@ -417,22 +522,37 @@ std::vector<Tensor*> MultiHeadSelfAttention::parameters() noexcept {
     append_parameters(result, key_.parameters());
     append_parameters(result, value_.parameters());
     append_parameters(result, output_.parameters());
+    if (query_norm_.has_value()) {
+        append_parameters(result, query_norm_->parameters());
+        append_parameters(result, key_norm_->parameters());
+    }
     return result;
 }
 
 TransformerBlock::TransformerBlock(const TransformerConfig& config, std::uint64_t seed)
-    : attention_norm_(config.model_dimension, config.rms_epsilon),
+    : activation_checkpointing_(config.activation_checkpointing),
+      attention_norm_(config.model_dimension, config.rms_epsilon, config.trainable_parameters),
       attention_(config, mix_seed(seed, 0x51ULL)),
-      feed_forward_norm_(config.model_dimension, config.rms_epsilon),
+      feed_forward_norm_(config.model_dimension, config.rms_epsilon, config.trainable_parameters),
       feed_forward_(config.model_dimension,
                     config.feed_forward_dimension,
-                    mix_seed(seed, 0x52ULL)) {}
+                    mix_seed(seed, 0x52ULL),
+                    config.trainable_parameters) {}
 
-Tensor TransformerBlock::forward(const Tensor& input) const {
+Tensor TransformerBlock::forward_uncheckpointed(const Tensor& input) const {
     const Tensor attention_output = attention_.forward(attention_norm_.forward(input));
     const Tensor attention_residual = input + attention_output;
     const Tensor feed_forward_output = feed_forward_.forward(feed_forward_norm_.forward(attention_residual));
     return attention_residual + feed_forward_output;
+}
+
+Tensor TransformerBlock::forward(const Tensor& input) const {
+    if (activation_checkpointing_ && gradients_enabled() && input.requires_grad()) {
+        return activation_checkpoint(input, [this](const Tensor& replay_input) {
+            return forward_uncheckpointed(replay_input);
+        });
+    }
+    return forward_uncheckpointed(input);
 }
 
 Tensor TransformerBlock::forward_step(const Tensor& input,
@@ -456,9 +576,11 @@ std::vector<Tensor*> TransformerBlock::parameters() noexcept {
 
 TransformerModel::TransformerModel(TransformerConfig config)
     : config_(validate_config(std::move(config))),
-      token_embedding_(config_.vocabulary_size, config_.model_dimension, mix_seed(config_.seed, 0x61ULL)),
+      token_embedding_(config_.vocabulary_size, config_.model_dimension,
+                       mix_seed(config_.seed, 0x61ULL), config_.trainable_parameters),
       blocks_(),
-      final_norm_(config_.model_dimension, config_.rms_epsilon) {
+      final_norm_(config_.model_dimension, config_.rms_epsilon,
+                  config_.trainable_parameters) {
     blocks_.reserve(config_.layer_count);
     for (std::size_t layer = 0U; layer < config_.layer_count; ++layer) {
         blocks_.emplace_back(config_, mix_seed(config_.seed, 0x100ULL + layer));
@@ -555,11 +677,65 @@ std::vector<std::size_t> TransformerModel::generate(const std::vector<std::size_
         ++position;
     }
     for (std::size_t generated = 0U; generated < generation.maximum_new_tokens; ++generated) {
-        const std::size_t token = sample_logits(logits, generation, result, generator);
+        const std::size_t token = sample_logits(logits, generation, result, generator).token;
         result.push_back(token);
         logits = step(token, cache, position);
         ++position;
     }
+    return result;
+}
+
+std::vector<GenerationBranch> TransformerModel::generate_branches(
+    const std::vector<std::size_t>& prompt,
+    const MultiBranchGenerationConfig& branches) const {
+    if (branches.branch_count == 0U || branches.branch_count > 64U) {
+        throw std::invalid_argument("generation branch count must be between one and 64");
+    }
+    const GenerationConfig& generation = branches.generation;
+    if (prompt.empty() || prompt.size() > config_.maximum_sequence_length ||
+        generation.maximum_new_tokens > config_.maximum_sequence_length - prompt.size()) {
+        throw std::invalid_argument("multi-branch generation exceeds model context length");
+    }
+    if (generation.temperature < 0.0F || !std::isfinite(generation.temperature) ||
+        generation.top_p <= 0.0F || generation.top_p > 1.0F ||
+        generation.repetition_penalty < 1.0F || !std::isfinite(generation.top_p) ||
+        !std::isfinite(generation.repetition_penalty)) {
+        throw std::invalid_argument("multi-branch sampling settings are invalid");
+    }
+
+    NoGradGuard no_grad;
+    std::vector<GenerationBranch> result;
+    result.reserve(branches.branch_count);
+    for (std::size_t branch_index = 0U; branch_index < branches.branch_count;
+         ++branch_index) {
+        const std::uint64_t branch_seed =
+            mix_seed(generation.seed, 0xB12A'0000ULL + branch_index);
+        std::mt19937_64 random(branch_seed);
+        std::vector<KeyValueCache> cache(blocks_.size());
+        std::vector<std::size_t> tokens = prompt;
+        Tensor logits;
+        std::size_t position = 0U;
+        for (const std::size_t token : prompt) {
+            logits = step(token, cache, position++);
+        }
+        double score = 0.0;
+        for (std::size_t generated = 0U;
+             generated < generation.maximum_new_tokens; ++generated) {
+            const SampledToken sampled = sample_logits(logits, generation, tokens, random);
+            tokens.push_back(sampled.token);
+            score += sampled.log_probability;
+            logits = step(sampled.token, cache, position++);
+        }
+        result.push_back(GenerationBranch{
+            .tokens = std::move(tokens),
+            .log_probability = score,
+            .seed = branch_seed,
+        });
+    }
+    std::stable_sort(result.begin(), result.end(),
+                     [](const GenerationBranch& left, const GenerationBranch& right) {
+        return left.log_probability > right.log_probability;
+    });
     return result;
 }
 
@@ -601,7 +777,11 @@ std::size_t TransformerModel::parameter_count() const noexcept {
                                                      config_.model_dimension),
                             config_.model_dimension));
     const std::size_t normalization_parameters =
-        saturating_size_product(config_.model_dimension, 2U);
+        saturating_size_sum(
+            saturating_size_product(config_.model_dimension, 2U),
+            config_.qk_normalization
+                ? saturating_size_product(head_dimension, 2U)
+                : 0U);
     const std::size_t per_layer = saturating_size_sum(
         saturating_size_sum(attention_with_output, feed_forward_parameters),
         normalization_parameters);
@@ -747,6 +927,40 @@ AdamW::State AdamW::state() const {
         .first_moment = first_moment_,
         .second_moment = second_moment_,
     };
+}
+
+const std::vector<std::vector<float>>& AdamW::first_moments() const noexcept {
+    return first_moment_;
+}
+
+const std::vector<std::vector<float>>& AdamW::second_moments() const noexcept {
+    return second_moment_;
+}
+
+void AdamW::load_moment_pair(const std::size_t parameter_index,
+                             std::vector<float> first,
+                             std::vector<float> second) {
+    if (parameter_index >= parameters_.size() ||
+        first.size() != parameters_[parameter_index]->numel() ||
+        second.size() != parameters_[parameter_index]->numel()) {
+        throw std::invalid_argument("AdamW streamed moment shape does not match optimizer");
+    }
+    for (const float value : first) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("AdamW first moment contains a non-finite value");
+        }
+    }
+    for (const float value : second) {
+        if (!std::isfinite(value) || value < 0.0F) {
+            throw std::invalid_argument("AdamW second moment contains an invalid value");
+        }
+    }
+    first_moment_[parameter_index] = std::move(first);
+    second_moment_[parameter_index] = std::move(second);
+}
+
+void AdamW::set_update_count(const std::size_t update_count) noexcept {
+    update_count_ = update_count;
 }
 
 void AdamW::load_state(State state) {

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace agentari::neuron {
@@ -17,7 +18,8 @@ public:
     Linear(std::size_t input_features,
            std::size_t output_features,
            std::uint64_t seed,
-           bool with_bias = true);
+           bool with_bias = true,
+           bool trainable = true);
 
     [[nodiscard]] Tensor forward(const Tensor& input) const;
     [[nodiscard]] std::vector<Tensor*> parameters() noexcept;
@@ -34,7 +36,10 @@ private:
 
 class Embedding {
 public:
-    Embedding(std::size_t vocabulary_size, std::size_t embedding_dimension, std::uint64_t seed);
+    Embedding(std::size_t vocabulary_size,
+              std::size_t embedding_dimension,
+              std::uint64_t seed,
+              bool trainable = true);
 
     [[nodiscard]] Tensor forward(const std::vector<std::size_t>& token_ids) const;
     [[nodiscard]] std::vector<Tensor*> parameters() noexcept;
@@ -46,7 +51,7 @@ private:
 
 class RMSNorm {
 public:
-    RMSNorm(std::size_t features, float epsilon);
+    RMSNorm(std::size_t features, float epsilon, bool trainable = true);
 
     [[nodiscard]] Tensor forward(const Tensor& input) const;
     [[nodiscard]] std::vector<Tensor*> parameters() noexcept;
@@ -60,7 +65,8 @@ class SwiGLU {
 public:
     SwiGLU(std::size_t model_dimension,
            std::size_t hidden_dimension,
-           std::uint64_t seed);
+           std::uint64_t seed,
+           bool trainable = true);
 
     [[nodiscard]] Tensor forward(const Tensor& input) const;
     [[nodiscard]] std::vector<Tensor*> parameters() noexcept;
@@ -82,14 +88,29 @@ struct TransformerConfig {
     std::size_t rotary_dimension{0U};
     float rope_theta{10000.0F};
     float rms_epsilon{1.0e-5F};
+    // Per-head RMS normalization of queries and keys improves attention-logit
+    // stability in deep and long-context profiles. It is optional so legacy
+    // checkpoint fingerprints and parameter layouts remain unchanged.
+    bool qk_normalization{false};
+    // Recompute block internals during backward instead of retaining every
+    // activation. This is exact but slower and is intended for memory-bound
+    // from-scratch training.
+    bool activation_checkpointing{false};
+    // Inference-only models skip gradient allocation at construction. This is
+    // a storage/runtime mode and is intentionally excluded from fingerprints.
+    bool trainable_parameters{true};
     std::uint64_t seed{0xF1A5'7EED'1234'5678ULL};
 };
 
 struct KeyValueCache {
     Tensor key;
     Tensor value;
+    std::size_t length_{0U};
 
     void clear() noexcept;
+    void append(const Tensor& next_key,
+                const Tensor& next_value,
+                std::size_t maximum_sequence_length);
     [[nodiscard]] std::size_t length() const noexcept;
 };
 
@@ -115,6 +136,8 @@ private:
     Linear key_;
     Linear value_;
     Linear output_;
+    std::optional<RMSNorm> query_norm_;
+    std::optional<RMSNorm> key_norm_;
 };
 
 class TransformerBlock {
@@ -128,10 +151,13 @@ public:
     [[nodiscard]] std::vector<Tensor*> parameters() noexcept;
 
 private:
+    bool activation_checkpointing_;
     RMSNorm attention_norm_;
     MultiHeadSelfAttention attention_;
     RMSNorm feed_forward_norm_;
     SwiGLU feed_forward_;
+
+    [[nodiscard]] Tensor forward_uncheckpointed(const Tensor& input) const;
 };
 
 struct GenerationConfig {
@@ -145,6 +171,17 @@ struct GenerationConfig {
     // neutral; values above 1.0 reduce short repetitive loops.
     float repetition_penalty{1.0F};
     std::uint64_t seed{0xC0FFEEULL};
+};
+
+struct GenerationBranch {
+    std::vector<std::size_t> tokens;
+    double log_probability{0.0};
+    std::uint64_t seed{0U};
+};
+
+struct MultiBranchGenerationConfig {
+    GenerationConfig generation{};
+    std::size_t branch_count{4U};
 };
 
 class TransformerModel {
@@ -170,6 +207,13 @@ public:
                               std::size_t position) const;
     [[nodiscard]] std::vector<std::size_t> generate(const std::vector<std::size_t>& prompt,
                                                     const GenerationConfig& generation) const;
+    // Produces independently sampled continuations and ranks them by the sum
+    // of their selected-token log probabilities. It is a bounded candidate
+    // search foundation for future draft-model speculative decoding; it does
+    // not claim the latency savings of target-verified speculation yet.
+    [[nodiscard]] std::vector<GenerationBranch> generate_branches(
+        const std::vector<std::size_t>& prompt,
+        const MultiBranchGenerationConfig& generation) const;
 
     [[nodiscard]] std::vector<Tensor*> parameters() noexcept;
     [[nodiscard]] std::size_t parameter_count() const noexcept;
@@ -204,6 +248,12 @@ public:
     void set_learning_rate(float learning_rate);
     [[nodiscard]] std::size_t update_count() const noexcept;
     [[nodiscard]] State state() const;
+    [[nodiscard]] const std::vector<std::vector<float>>& first_moments() const noexcept;
+    [[nodiscard]] const std::vector<std::vector<float>>& second_moments() const noexcept;
+    void load_moment_pair(std::size_t parameter_index,
+                          std::vector<float> first,
+                          std::vector<float> second);
+    void set_update_count(std::size_t update_count) noexcept;
     void load_state(State state);
 
 private:
