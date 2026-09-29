@@ -44,11 +44,12 @@ else
     AGENTARI_TRAIN_CORPUS_ROOT="$AGENTARI_PROJECT_ROOT/examples"
 fi
 # Keep each incompatible model shape in a separate run directory. The current
-# default is the 502.1M-parameter, 12K-capacity experiment. It has its own run
+# default is the 710.6M-parameter, 12K-capacity experiment. It has its own run
 # directory because changing context capacity changes the checkpoint shape.
-AGENTARI_TRAIN_PROFILE="${AGENTARI_TRAIN_PROFILE:-dense-500m-12k}"
+AGENTARI_TRAIN_PROFILE="${AGENTARI_TRAIN_PROFILE:-dense-700m-12k}"
 AGENTARI_TRAIN_RUN_ROOT="${AGENTARI_TRAIN_RUN_ROOT:-$AGENTARI_STORAGE_ROOT/TrainingRuns/$AGENTARI_TRAIN_PROFILE}"
 AGENTARI_TRAIN_PID_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.pid"
+# shellcheck disable=SC2034 # These sourced-path values are consumed by sibling launch/status scripts.
 AGENTARI_TRAIN_STATUS_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.status"
 AGENTARI_TRAIN_LOG_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.log"
 AGENTARI_TRAIN_STDOUT_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.stdout.log"
@@ -115,8 +116,11 @@ agentari_load_active_run() {
     [[ -n "$active_run" ]] && AGENTARI_TRAIN_RUN_ROOT="$active_run"
     [[ -n "$active_profile" ]] && AGENTARI_TRAIN_PROFILE="$active_profile"
     AGENTARI_TRAIN_PID_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.pid"
+# shellcheck disable=SC2034 # Values remain available to the sourcing script after run discovery.
     AGENTARI_TRAIN_STATUS_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.status"
+# shellcheck disable=SC2034 # Values remain available to the sourcing script after run discovery.
     AGENTARI_TRAIN_LOG_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.log"
+# shellcheck disable=SC2034 # Values remain available to the sourcing script after run discovery.
     AGENTARI_TRAIN_STDOUT_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.stdout.log"
 }
 

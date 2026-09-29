@@ -21,6 +21,7 @@ struct VulkanComputeBackend::Impl {
     bool available{false};
     std::string device_name;
     std::string error;
+    std::size_t device_local_memory_bytes{0U};
 
 #if defined(AGENTARI_HAS_VULKAN) && AGENTARI_HAS_VULKAN
     VkInstance instance{VK_NULL_HANDLE};
@@ -128,6 +129,7 @@ bool make_buffer(VkPhysicalDevice physical_device,
                  VkDevice device,
                  VkDeviceSize size,
                  VkBufferUsageFlags usage,
+                 VkMemoryPropertyFlags memory_properties,
                  Buffer& result) {
     result.device = device;
     VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -141,8 +143,7 @@ bool make_buffer(VkPhysicalDevice physical_device,
     VkMemoryRequirements requirements{};
     vkGetBufferMemoryRequirements(device, result.buffer, &requirements);
     const std::uint32_t memory_type = find_memory_type(
-        physical_device, requirements.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        physical_device, requirements.memoryTypeBits, memory_properties);
     if (memory_type == std::numeric_limits<std::uint32_t>::max()) {
         return false;
     }
@@ -153,6 +154,73 @@ bool make_buffer(VkPhysicalDevice physical_device,
         return false;
     }
     return vkBindBufferMemory(device, result.buffer, result.memory, 0U) == VK_SUCCESS;
+}
+
+bool copy_buffer(VkDevice device,
+                 VkQueue queue,
+                 VkCommandPool command_pool,
+                 VkBuffer source,
+                 VkBuffer destination,
+                 VkDeviceSize size) {
+    VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocation.commandPool = command_pool;
+    allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocation.commandBufferCount = 1U;
+    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(device, &allocation, &command_buffer) != VK_SUCCESS) {
+        return false;
+    }
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(command_buffer, &begin) != VK_SUCCESS) {
+        return false;
+    }
+    VkBufferCopy region{};
+    region.size = size;
+    vkCmdCopyBuffer(command_buffer, source, destination, 1U, &region);
+    if (vkEndCommandBuffer(command_buffer) != VK_SUCCESS) {
+        return false;
+    }
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1U;
+    submit.pCommandBuffers = &command_buffer;
+    return vkQueueSubmit(queue, 1U, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+           vkQueueWaitIdle(queue) == VK_SUCCESS;
+}
+
+bool upload_buffer(VkDevice device,
+                   VkQueue queue,
+                   VkCommandPool command_pool,
+                   Buffer& staging,
+                   Buffer& device_local,
+                   const float* source,
+                   VkDeviceSize size) {
+    void* mapped = nullptr;
+    if (vkMapMemory(device, staging.memory, 0U, size, 0U, &mapped) != VK_SUCCESS) {
+        return false;
+    }
+    std::memcpy(mapped, source, static_cast<std::size_t>(size));
+    vkUnmapMemory(device, staging.memory);
+    return copy_buffer(device, queue, command_pool, staging.buffer, device_local.buffer, size);
+}
+
+bool download_buffer(VkDevice device,
+                     VkQueue queue,
+                     VkCommandPool command_pool,
+                     Buffer& device_local,
+                     Buffer& staging,
+                     float* destination,
+                     VkDeviceSize size) {
+    if (!copy_buffer(device, queue, command_pool, device_local.buffer, staging.buffer, size)) {
+        return false;
+    }
+    void* mapped = nullptr;
+    if (vkMapMemory(device, staging.memory, 0U, size, 0U, &mapped) != VK_SUCCESS) {
+        return false;
+    }
+    std::memcpy(destination, mapped, static_cast<std::size_t>(size));
+    vkUnmapMemory(device, staging.memory);
+    return true;
 }
 
 }  // namespace
@@ -239,6 +307,21 @@ VulkanComputeBackend::VulkanComputeBackend(std::string shader_path)
     if (implementation_->physical_device == VK_NULL_HANDLE) {
         implementation_->error = "no Vulkan compute queue found";
         return;
+    }
+
+    VkPhysicalDeviceMemoryProperties memory_properties{};
+    vkGetPhysicalDeviceMemoryProperties(implementation_->physical_device, &memory_properties);
+    for (std::uint32_t heap = 0U; heap < memory_properties.memoryHeapCount; ++heap) {
+        if ((memory_properties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0U) {
+            continue;
+        }
+        const VkDeviceSize heap_size = memory_properties.memoryHeaps[heap].size;
+        if (heap_size > static_cast<VkDeviceSize>(std::numeric_limits<std::size_t>::max() -
+                                                   implementation_->device_local_memory_bytes)) {
+            implementation_->device_local_memory_bytes = std::numeric_limits<std::size_t>::max();
+            break;
+        }
+        implementation_->device_local_memory_bytes += static_cast<std::size_t>(heap_size);
     }
 
     constexpr float queue_priority = 1.0F;
@@ -373,6 +456,10 @@ const std::string& VulkanComputeBackend::error() const noexcept {
     return implementation_->error;
 }
 
+std::size_t VulkanComputeBackend::device_local_memory_bytes() const noexcept {
+    return implementation_->device_local_memory_bytes;
+}
+
 bool VulkanComputeBackend::matmul(const float* left,
                                   std::size_t rows,
                                   std::size_t inner,
@@ -422,28 +509,40 @@ bool VulkanComputeBackend::matmul(const float* left,
     Buffer left_buffer;
     Buffer right_buffer;
     Buffer output_buffer;
+    Buffer left_staging;
+    Buffer right_staging;
+    Buffer output_staging;
+    const VkBufferUsageFlags device_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    const VkMemoryPropertyFlags staging_properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     if (!make_buffer(implementation_->physical_device, implementation_->device,
-                     buffer_size(left_count), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                     buffer_size(left_count), device_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                      left_buffer) ||
         !make_buffer(implementation_->physical_device, implementation_->device,
-                     buffer_size(right_count), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                     buffer_size(right_count), device_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                      right_buffer) ||
         !make_buffer(implementation_->physical_device, implementation_->device,
-                     buffer_size(output_count), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                     output_buffer)) {
+                     buffer_size(output_count), device_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                     output_buffer) ||
+        !make_buffer(implementation_->physical_device, implementation_->device,
+                     buffer_size(left_count), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging_properties,
+                     left_staging) ||
+        !make_buffer(implementation_->physical_device, implementation_->device,
+                     buffer_size(right_count), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging_properties,
+                     right_staging) ||
+        !make_buffer(implementation_->physical_device, implementation_->device,
+                     buffer_size(output_count), VK_BUFFER_USAGE_TRANSFER_DST_BIT, staging_properties,
+                     output_staging)) {
         return false;
     }
-    void* mapped = nullptr;
-    if (vkMapMemory(implementation_->device, left_buffer.memory, 0U, VK_WHOLE_SIZE, 0U, &mapped) != VK_SUCCESS) {
+    if (!upload_buffer(implementation_->device, implementation_->queue, implementation_->command_pool,
+                       left_staging, left_buffer, left, buffer_size(left_count)) ||
+        !upload_buffer(implementation_->device, implementation_->queue, implementation_->command_pool,
+                       right_staging, right_buffer, right, buffer_size(right_count))) {
         return false;
     }
-    std::memcpy(mapped, left, left_count * sizeof(float));
-    vkUnmapMemory(implementation_->device, left_buffer.memory);
-    if (vkMapMemory(implementation_->device, right_buffer.memory, 0U, VK_WHOLE_SIZE, 0U, &mapped) != VK_SUCCESS) {
-        return false;
-    }
-    std::memcpy(mapped, right, right_count * sizeof(float));
-    vkUnmapMemory(implementation_->device, right_buffer.memory);
 
     VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocation.descriptorPool = implementation_->descriptor_pool;
@@ -504,12 +603,8 @@ bool VulkanComputeBackend::matmul(const float* left,
         vkQueueWaitIdle(implementation_->queue) != VK_SUCCESS) {
         return false;
     }
-    if (vkMapMemory(implementation_->device, output_buffer.memory, 0U, VK_WHOLE_SIZE, 0U, &mapped) != VK_SUCCESS) {
-        return false;
-    }
-    std::memcpy(output, mapped, output_count * sizeof(float));
-    vkUnmapMemory(implementation_->device, output_buffer.memory);
-    return true;
+    return download_buffer(implementation_->device, implementation_->queue, implementation_->command_pool,
+                           output_buffer, output_staging, output, buffer_size(output_count));
 #endif
 }
 
@@ -544,25 +639,34 @@ bool VulkanComputeBackend::elementwise(ElementwiseOperation operation,
     Buffer left_buffer;
     Buffer right_buffer;
     Buffer output_buffer;
+    Buffer left_staging;
+    Buffer right_staging;
+    Buffer output_staging;
+    const VkBufferUsageFlags device_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    const VkMemoryPropertyFlags staging_properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     if (!make_buffer(implementation_->physical_device, implementation_->device, buffer_size,
-                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, left_buffer) ||
+                     device_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, left_buffer) ||
         !make_buffer(implementation_->physical_device, implementation_->device, buffer_size,
-                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, right_buffer) ||
+                     device_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, right_buffer) ||
         !make_buffer(implementation_->physical_device, implementation_->device, buffer_size,
-                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, output_buffer)) {
+                     device_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, output_buffer) ||
+        !make_buffer(implementation_->physical_device, implementation_->device, buffer_size,
+                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging_properties, left_staging) ||
+        !make_buffer(implementation_->physical_device, implementation_->device, buffer_size,
+                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging_properties, right_staging) ||
+        !make_buffer(implementation_->physical_device, implementation_->device, buffer_size,
+                     VK_BUFFER_USAGE_TRANSFER_DST_BIT, staging_properties, output_staging)) {
         return false;
     }
-    void* mapped = nullptr;
-    if (vkMapMemory(implementation_->device, left_buffer.memory, 0U, VK_WHOLE_SIZE, 0U, &mapped) != VK_SUCCESS) {
+    if (!upload_buffer(implementation_->device, implementation_->queue, implementation_->command_pool,
+                       left_staging, left_buffer, left, buffer_size) ||
+        !upload_buffer(implementation_->device, implementation_->queue, implementation_->command_pool,
+                       right_staging, right_buffer, right != nullptr ? right : left, buffer_size)) {
         return false;
     }
-    std::memcpy(mapped, left, count * sizeof(float));
-    vkUnmapMemory(implementation_->device, left_buffer.memory);
-    if (vkMapMemory(implementation_->device, right_buffer.memory, 0U, VK_WHOLE_SIZE, 0U, &mapped) != VK_SUCCESS) {
-        return false;
-    }
-    std::memcpy(mapped, right != nullptr ? right : left, count * sizeof(float));
-    vkUnmapMemory(implementation_->device, right_buffer.memory);
 
     VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocation.descriptorPool = implementation_->descriptor_pool;
@@ -625,12 +729,8 @@ bool VulkanComputeBackend::elementwise(ElementwiseOperation operation,
         vkQueueWaitIdle(implementation_->queue) != VK_SUCCESS) {
         return false;
     }
-    if (vkMapMemory(implementation_->device, output_buffer.memory, 0U, VK_WHOLE_SIZE, 0U, &mapped) != VK_SUCCESS) {
-        return false;
-    }
-    std::memcpy(output, mapped, count * sizeof(float));
-    vkUnmapMemory(implementation_->device, output_buffer.memory);
-    return true;
+    return download_buffer(implementation_->device, implementation_->queue, implementation_->command_pool,
+                           output_buffer, output_staging, output, buffer_size);
 #endif
 }
 

@@ -36,7 +36,7 @@ constexpr std::size_t checkpoint_sync_interval = 64U * 1024U * 1024U;
 class CheckpointWriter final {
 public:
     explicit CheckpointWriter(const std::filesystem::path& path)
-        : output_(std::fopen(path.c_str(), "wb")) {
+        : output_(open_binary_write(path)) {
         if (output_ == nullptr) {
             throw std::runtime_error("could not open temporary trainer checkpoint: " +
                                      std::string(std::strerror(errno)));
@@ -82,6 +82,14 @@ private:
     std::FILE* output_{nullptr};
     std::size_t bytes_written_{0U};
     std::size_t bytes_released_{0U};
+
+    static std::FILE* open_binary_write(const std::filesystem::path& path) noexcept {
+#if defined(_WIN32)
+        return ::_wfopen(path.c_str(), L"wb");
+#else
+        return std::fopen(path.c_str(), "wb");
+#endif
+    }
 
     void sync_and_release() {
         if (output_ == nullptr || bytes_released_ == bytes_written_) {
@@ -410,7 +418,9 @@ TransformerTrainer::TransformerTrainer(TransformerModel& model, TrainerConfig co
                  config_.beta1,
                  config_.beta2,
                  config_.optimizer_epsilon,
-                 config_.weight_decay),
+                 config_.weight_decay,
+                 config_.optimizer_state_storage,
+                 config_.optimizer_state_directory),
       neuron_guidance_() {
     if (config_.batch_size == 0U) {
         throw std::invalid_argument("Transformer trainer batch size must be non-zero");
@@ -490,51 +500,61 @@ TrainingMetrics TransformerTrainer::train_batch(
     if (examples.empty()) {
         throw std::invalid_argument("cannot train an empty batch");
     }
-    optimizer_.zero_grad();
-    double loss_total = 0.0;
-    std::size_t token_total = 0U;
-    for (const TrainingExample& example : examples) {
-        validate_example(example);
-        if (token_total > std::numeric_limits<std::size_t>::max() - example.input_ids.size()) {
-            optimizer_.zero_grad();
-            throw std::overflow_error("training token count overflow");
+    // Successful updates always clear gradients below. Retaining that invariant
+    // avoids an otherwise redundant full write over every FP32 parameter
+    // gradient at the beginning of the next batch. The catch restores the
+    // invariant for every failure path as well.
+    try {
+        double loss_total = 0.0;
+        std::size_t token_total = 0U;
+        for (const TrainingExample& example : examples) {
+            validate_example(example);
+            if (token_total > std::numeric_limits<std::size_t>::max() - example.input_ids.size()) {
+                throw std::overflow_error("training token count overflow");
+            }
+            token_total += example.input_ids.size();
         }
-        token_total += example.input_ids.size();
-    }
-    for (const TrainingExample& example : examples) {
-        const Tensor loss = example_loss(example);
-        const float scalar_loss = loss.values().at(0U);
-        if (!std::isfinite(scalar_loss)) {
-            optimizer_.zero_grad();
-            throw std::runtime_error("training produced a non-finite loss");
+        for (const TrainingExample& example : examples) {
+            const Tensor loss = example_loss(example);
+            const float scalar_loss = loss.values().at(0U);
+            if (!std::isfinite(scalar_loss)) {
+                throw std::runtime_error("training produced a non-finite loss");
+            }
+            const float token_weight = static_cast<float>(example.input_ids.size()) /
+                                       static_cast<float>(token_total);
+            loss_total += static_cast<double>(scalar_loss) *
+                          static_cast<double>(example.input_ids.size());
+            (loss * token_weight).backward();
         }
-        const float token_weight = static_cast<float>(example.input_ids.size()) /
-                                   static_cast<float>(token_total);
-        loss_total += static_cast<double>(scalar_loss) *
-                      static_cast<double>(example.input_ids.size());
-        (loss * token_weight).backward();
-    }
 
-    const auto parameters = model_->parameters();
-    const float unclipped_gradient_norm = l2_norm(parameters);
-    if (!std::isfinite(unclipped_gradient_norm)) {
+        const auto parameters = model_->parameters();
+        const float unclipped_gradient_norm = l2_norm(parameters);
+        if (!std::isfinite(unclipped_gradient_norm)) {
+            throw std::runtime_error("training produced a non-finite gradient");
+        }
+        const float gradient_scale = unclipped_gradient_norm > config_.gradient_clip_norm
+                                         ? config_.gradient_clip_norm / unclipped_gradient_norm
+                                         : 1.0F;
+        const float next_learning_rate =
+            learning_rate_for_update(optimizer_.update_count() + 1U);
+        optimizer_.set_learning_rate(next_learning_rate);
+        // Do not rewrite gradients in clip_grad_norm(): AdamW consumes the
+        // exact same scaled values directly, saving one complete bandwidth
+        // pass over the parameter-gradient bank.
+        optimizer_.step(gradient_scale);
         optimizer_.zero_grad();
-        throw std::runtime_error("training produced a non-finite gradient");
+        return TrainingMetrics{
+            .optimizer_update = optimizer_.update_count(),
+            .example_count = examples.size(),
+            .token_count = token_total,
+            .mean_loss = static_cast<float>(loss_total / static_cast<double>(token_total)),
+            .gradient_norm = std::min(unclipped_gradient_norm, config_.gradient_clip_norm),
+            .learning_rate = next_learning_rate,
+        };
+    } catch (...) {
+        optimizer_.zero_grad();
+        throw;
     }
-    clip_grad_norm(parameters, config_.gradient_clip_norm);
-    const float next_learning_rate =
-        learning_rate_for_update(optimizer_.update_count() + 1U);
-    optimizer_.set_learning_rate(next_learning_rate);
-    optimizer_.step();
-    optimizer_.zero_grad();
-    return TrainingMetrics{
-        .optimizer_update = optimizer_.update_count(),
-        .example_count = examples.size(),
-        .token_count = token_total,
-        .mean_loss = static_cast<float>(loss_total / static_cast<double>(token_total)),
-        .gradient_norm = std::min(unclipped_gradient_norm, config_.gradient_clip_norm),
-        .learning_rate = next_learning_rate,
-    };
 }
 
 TrainingSummary TransformerTrainer::train_dataset(const TokenDataset& dataset,
@@ -647,16 +667,13 @@ void TransformerTrainer::save_checkpoint(const std::string& path) const {
         }
         write_float_vector_v2(output, parameter->values());
     }
-    const auto& first_moments = optimizer_.first_moments();
-    const auto& second_moments = optimizer_.second_moments();
-    if (first_moments.size() != second_moments.size()) {
-        throw std::runtime_error("AdamW moment banks disagree during checkpoint save");
-    }
     write_u64(output, to_u64(optimizer_.update_count(), "optimizer update count"));
-    write_u64(output, to_u64(first_moments.size(), "optimizer moment count"));
-    for (std::size_t index = 0U; index < first_moments.size(); ++index) {
-        write_float_vector_v2(output, first_moments[index]);
-        write_float_vector_v2(output, second_moments[index]);
+    write_u64(output, to_u64(parameters.size(), "optimizer moment count"));
+    for (std::size_t index = 0U; index < parameters.size(); ++index) {
+        // Copy only one parameter's pair at a time. Streamed FP32 optimizer
+        // state remains memory-bounded during checkpoint writes as well.
+        write_float_vector_v2(output, optimizer_.first_moment_copy(index));
+        write_float_vector_v2(output, optimizer_.second_moment_copy(index));
     }
     output.finish();
     std::error_code error;

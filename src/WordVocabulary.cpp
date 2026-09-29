@@ -17,7 +17,8 @@ WordVocabulary::WordVocabulary(const std::size_t capacity)
 std::string WordVocabulary::normalize(const std::string_view word) {
     std::string result;
     result.reserve(word.size());
-    for (const unsigned char value : word) {
+    for (const char character : word) {
+        const auto value = static_cast<unsigned char>(character);
         result.push_back(static_cast<char>(std::tolower(value)));
     }
     return result;

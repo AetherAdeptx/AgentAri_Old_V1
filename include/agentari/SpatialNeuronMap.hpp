@@ -74,6 +74,7 @@ struct SpatialNeuron {
     // neuron mix entries use stable one-based numbers from their list order.
     std::uint32_t type_number{0U};
     std::uint32_t layer_id{0U};
+    bool isometric_scatter{false};
     SpatialNeuronId layer_local_index{0U};
     SpatialCoordinate coordinate{};
     PackedSpatialPosition position{};
@@ -82,6 +83,7 @@ struct SpatialNeuron {
 struct SpatialNeuronAssignment {
     std::uint32_t type_number{0U};
     std::uint32_t layer_id{0U};
+    bool isometric_scatter{false};
 };
 
 struct SpatialDistributionMetrics {
@@ -134,14 +136,12 @@ public:
                                            const SearchVisitor& visitor) const;
 
 private:
-    struct GridCell {
-        SpatialNeuronId first_neuron{invalid_spatial_neuron_id};
-        SpatialNeuronId count{0U};
-    };
-
-    std::vector<GridCell> cells_;
+    // The allocator deliberately guarantees one neuron per grid cell. A
+    // single ID sentinel therefore replaces the old linked-list cell header
+    // and its per-neuron next pointer, cutting the fixed 128^3 grid from
+    // roughly 32 MiB to 16 MiB without changing lookup behavior.
+    std::vector<SpatialNeuronId> cells_;
     std::vector<SpatialNeuron> neurons_;
-    std::vector<SpatialNeuronId> next_in_cell_;
     std::vector<SpatialLayerRegion> layers_;
     std::size_t occupied_cells_{0U};
     double ideal_isometric_spacing_{0.0};

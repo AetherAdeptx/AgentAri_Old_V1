@@ -52,10 +52,13 @@ struct AutogradNode {
 class Tensor {
 public:
     Tensor() = default;
-    explicit Tensor(Shape shape, float value = 0.0F, bool requires_grad = false);
-    Tensor(Shape shape, std::vector<float> values, bool requires_grad = false);
+    explicit Tensor(Shape shape, float value = 0.0F, bool requires_grad = false,
+                    bool allocate_gradient = true);
+    Tensor(Shape shape, std::vector<float> values, bool requires_grad = false,
+           bool allocate_gradient = true);
 
-    [[nodiscard]] static Tensor scalar(float value, bool requires_grad = false);
+    [[nodiscard]] static Tensor scalar(float value, bool requires_grad = false,
+                                       bool allocate_gradient = true);
     [[nodiscard]] static Tensor zeros(Shape shape, bool requires_grad = false);
     [[nodiscard]] static Tensor ones(Shape shape, bool requires_grad = false);
     [[nodiscard]] static Tensor random_normal(Shape shape,

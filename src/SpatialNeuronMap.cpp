@@ -38,12 +38,12 @@ std::int64_t distance_squared(const SpatialCoordinate left, const SpatialCoordin
 
 }  // namespace
 
-SpatialNeuronMap::SpatialNeuronMap() : cells_(spatial_grid_cell_count) {}
+SpatialNeuronMap::SpatialNeuronMap()
+    : cells_(spatial_grid_cell_count, invalid_spatial_neuron_id) {}
 
 void SpatialNeuronMap::clear() {
-    std::fill(cells_.begin(), cells_.end(), GridCell{});
+    std::fill(cells_.begin(), cells_.end(), invalid_spatial_neuron_id);
     neurons_.clear();
-    next_in_cell_.clear();
     layers_.clear();
     occupied_cells_ = 0U;
     ideal_isometric_spacing_ = 0.0;
@@ -246,7 +246,7 @@ SpatialCoordinate SpatialNeuronMap::find_free_coordinate(const SpatialCoordinate
 }
 
 bool SpatialNeuronMap::occupied(const SpatialCoordinate coordinate) const noexcept {
-    return cells_[linear_index(coordinate)].count != 0U;
+    return cells_[linear_index(coordinate)] != invalid_spatial_neuron_id;
 }
 
 std::int64_t SpatialNeuronMap::nearest_occupied_distance_squared(
@@ -280,16 +280,13 @@ std::int64_t SpatialNeuronMap::nearest_occupied_distance_squared(
         for (std::uint16_t z = minimum_z; z <= maximum_z; ++z) {
             for (std::uint16_t y = minimum_y; y <= maximum_y; ++y) {
                 for (std::uint16_t x = minimum_x; x <= maximum_x; ++x) {
-                    const GridCell& cell = cells_[linear_index(SpatialCoordinate{x, y, z})];
-                    for (SpatialNeuronId id = cell.first_neuron;
-                         id != invalid_spatial_neuron_id;
-                         id = next_in_cell_[static_cast<std::size_t>(id)]) {
-                        if (id != ignored_neuron) {
-                            best = std::min(best, distance_squared(
-                                                       coordinate,
-                                                       neurons_[static_cast<std::size_t>(id)]
-                                                           .coordinate));
-                        }
+                    const SpatialNeuronId id =
+                        cells_[linear_index(SpatialCoordinate{x, y, z})];
+                    if (id != invalid_spatial_neuron_id && id != ignored_neuron) {
+                        best = std::min(best, distance_squared(
+                                                   coordinate,
+                                                   neurons_[static_cast<std::size_t>(id)]
+                                                       .coordinate));
                     }
                 }
             }
@@ -318,14 +315,12 @@ std::int64_t SpatialNeuronMap::nearest_occupied_distance_squared(
 
 void SpatialNeuronMap::insert(const SpatialNeuron neuron) {
     const std::size_t cell_index = linear_index(neuron.coordinate);
-    GridCell& cell = cells_[cell_index];
-    if (cell.count != 0U) {
+    SpatialNeuronId& cell = cells_[cell_index];
+    if (cell != invalid_spatial_neuron_id) {
         throw std::logic_error("attempted to overlap neurons in one spatial cell");
     }
     ++occupied_cells_;
-    cell.first_neuron = neuron.id;
-    cell.count = 1U;
-    next_in_cell_.push_back(invalid_spatial_neuron_id);
+    cell = neuron.id;
     neurons_.push_back(neuron);
 }
 
@@ -379,7 +374,6 @@ void SpatialNeuronMap::allocate(
     }
 
     neurons_.reserve(total);
-    next_in_cell_.reserve(total);
     layers_.reserve(layer_neuron_counts.size());
     for (std::size_t layer = 0U; layer < layer_neuron_counts.size(); ++layer) {
         layers_.push_back(make_region(
@@ -389,7 +383,8 @@ void SpatialNeuronMap::allocate(
 
     std::vector<std::size_t> next_local_index(layer_neuron_counts.size(), 0U);
     const auto insert_layer_neuron = [&](const std::uint32_t layer_id,
-                                         const std::uint32_t type_number) {
+                                         const std::uint32_t type_number,
+                                         const bool isometric_scatter) {
         const std::size_t layer = static_cast<std::size_t>(layer_id);
         const std::size_t local_index = next_local_index[layer]++;
         const SpatialLayerRegion& region = layers_[layer];
@@ -401,22 +396,58 @@ void SpatialNeuronMap::allocate(
             .id = static_cast<SpatialNeuronId>(neurons_.size()),
             .type_number = type_number,
             .layer_id = region.layer_id,
+            .isometric_scatter = isometric_scatter,
             .layer_local_index = static_cast<SpatialNeuronId>(local_index),
             .coordinate = coordinate,
             .position = PackedSpatialPosition::pack(coordinate),
         });
     };
 
-    // Preserve the allocator's phase ordering in physical insertion order:
-    // all explicitly typed fixed/percentage neurons are placed before any
-    // unassigned remainder. This lets later percentage neurons see every
-    // earlier fixed anchor during spacing decisions.
+    // Scatter-capability entries are inserted first, interleaved by type.
+    // `find_free_coordinate` then maximizes the nearest distance against the
+    // existing specialist cells, using the actual layer regions and the full
+    // 128^3 map. This is a deterministic best-effort isometric distribution,
+    // not just a round-robin layer assignment.
+    std::vector<std::vector<SpatialNeuronAssignment>> scatter_groups;
+    std::vector<SpatialNeuronAssignment> ordinary_assignments;
     for (const SpatialNeuronAssignment& assignment : assignments) {
-        insert_layer_neuron(assignment.layer_id, assignment.type_number);
+        if (!assignment.isometric_scatter) {
+            ordinary_assignments.push_back(assignment);
+            continue;
+        }
+        auto group = std::find_if(scatter_groups.begin(), scatter_groups.end(),
+                                  [&assignment](const auto& candidates) {
+                                      return !candidates.empty() &&
+                                             candidates.front().type_number == assignment.type_number;
+                                  });
+        if (group == scatter_groups.end()) {
+            scatter_groups.push_back({assignment});
+        } else {
+            group->push_back(assignment);
+        }
+    }
+    std::vector<std::size_t> scatter_cursors(scatter_groups.size(), 0U);
+    bool scattered = true;
+    while (scattered) {
+        scattered = false;
+        for (std::size_t group = 0U; group < scatter_groups.size(); ++group) {
+            if (scatter_cursors[group] >= scatter_groups[group].size()) {
+                continue;
+            }
+            const SpatialNeuronAssignment& assignment =
+                scatter_groups[group][scatter_cursors[group]++];
+            insert_layer_neuron(assignment.layer_id, assignment.type_number, true);
+            scattered = true;
+        }
+    }
+
+    // Preserve the established ordering for ordinary fixed/percentage entries.
+    for (const SpatialNeuronAssignment& assignment : ordinary_assignments) {
+        insert_layer_neuron(assignment.layer_id, assignment.type_number, false);
     }
     for (std::size_t layer = 0U; layer < layer_neuron_counts.size(); ++layer) {
         while (next_local_index[layer] < layers_[layer].neuron_count) {
-            insert_layer_neuron(static_cast<std::uint32_t>(layer), 0U);
+            insert_layer_neuron(static_cast<std::uint32_t>(layer), 0U, false);
         }
     }
 }
@@ -451,12 +482,11 @@ const SpatialNeuron* SpatialNeuronMap::find(const SpatialCoordinate coordinate) 
         coordinate.z >= spatial_grid_width) {
         return nullptr;
     }
-    const GridCell& cell = cells_[linear_index(coordinate)];
-    if (cell.first_neuron == invalid_spatial_neuron_id ||
-        cell.first_neuron >= neurons_.size()) {
+    const SpatialNeuronId id = cells_[linear_index(coordinate)];
+    if (id == invalid_spatial_neuron_id || id >= neurons_.size()) {
         return nullptr;
     }
-    return &neurons_[static_cast<std::size_t>(cell.first_neuron)];
+    return &neurons_[static_cast<std::size_t>(id)];
 }
 
 std::size_t SpatialNeuronMap::visit_query(const SpatialSearchQuery& query,
@@ -487,9 +517,8 @@ std::size_t SpatialNeuronMap::visit_query(const SpatialSearchQuery& query,
         for (std::uint16_t y = minimum_y; y <= maximum_y; ++y) {
             for (std::uint16_t x = minimum_x; x <= maximum_x; ++x) {
                 const SpatialCoordinate coordinate{x, y, z};
-                const GridCell& cell = cells_[linear_index(coordinate)];
-                for (SpatialNeuronId id = cell.first_neuron; id != invalid_spatial_neuron_id;
-                     id = next_in_cell_[static_cast<std::size_t>(id)]) {
+                const SpatialNeuronId id = cells_[linear_index(coordinate)];
+                if (id != invalid_spatial_neuron_id) {
                     const SpatialNeuron& neuron = neurons_[static_cast<std::size_t>(id)];
                     if ((query.layer_id == spatial_any_layer ||
                          neuron.layer_id == query.layer_id) &&

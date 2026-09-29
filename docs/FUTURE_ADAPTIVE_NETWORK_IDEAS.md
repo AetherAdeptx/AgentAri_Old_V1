@@ -1,7 +1,7 @@
 # Future adaptive-network ideas
 
 This note records research directions proposed for AgentAri. The first bounded
-foundations now exist: five immutable capability-neuron families occupy 0.1%
+foundations now exist: a small immutable capability-neuron bank occupies 0.25%
 of the default spatial mix, and sampled Wikipedia blocks can enter a lossless
 provenance-preserving RAG store. Heat/residency, structural plasticity, and
 learned routing remain future experiments and require measured baselines.

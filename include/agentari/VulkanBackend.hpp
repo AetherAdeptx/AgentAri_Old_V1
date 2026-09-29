@@ -28,6 +28,9 @@ public:
     [[nodiscard]] bool available() const noexcept;
     [[nodiscard]] const std::string& device_name() const noexcept;
     [[nodiscard]] const std::string& error() const noexcept;
+    // Capacity of Vulkan device-local heaps. This is not a claim that every
+    // byte is currently free, so callers still reserve a safety margin.
+    [[nodiscard]] std::size_t device_local_memory_bytes() const noexcept;
 
     // Computes C = A * B for row-major matrices. This is the first GPU
     // primitive; the full autograd tensor graph will be routed here next.

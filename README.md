@@ -13,7 +13,7 @@ prototype created with Codex AI—not a pretrained LLM or production system.
 - A configurable neuron network with recurrent state, feedback, SIMD, and
   multithreaded CPU execution.
 - Immutable calculator, logic, color, geometry, and audio capability neurons;
-  together they occupy 0.1% of the default deterministic spatial mix.
+  together they occupy 0.25% of the default deterministic spatial mix.
 - Decoder-style Transformer components, AdamW, RMSNorm, RoPE, grouped-query
   attention, optional per-head QK normalization, and KV-cache experimentation.
 - Ranked multibranch generation, corpus prefetch, bounded context compaction,
@@ -22,16 +22,19 @@ prototype created with Codex AI—not a pretrained LLM or production system.
   additional computation for bounded training memory without lossy gradients.
 - Optional Vulkan compute backend; CUDA is intentionally not required.
 - SDL3 application shell and an SSH-friendly interactive console.
+- Hardware-aware worker selection, tiled CPU matmul, lazy autograd gradients,
+  and fused optimizer clipping.
 - MIT licensed.
 
 The current word predictor is intentionally simple. It learns from observed
 text and transition evidence, but it does not yet have the contextual depth or
 general language ability of modern open-source language models.
 
-The default byte model is the 502.1M-parameter `dense-500m-12k` experiment.
-It keeps the measured 0.5B architecture while lowering maximum context from
-16K to 12K. The successful feasibility pass used a short sequence; 12K is
-model capacity, not proof that dense full-window training fits in RAM.
+The default byte model is the approximately 700M `dense-700m-12k` experiment.
+Its 12K value is model capacity, not a promise that full-window FP32 training
+fits in RAM. The launcher intentionally trains short micro-sequences by
+default and accumulates them before an optimizer update; use a smaller profile
+for development and measure larger profiles on the target machine.
 The byte-level Transformer training path avoids two common small-corpus
 failure modes: large files are sampled from seeded random offsets instead of
 only their prefixes, and training windows are shuffled between epochs. The
@@ -41,7 +44,7 @@ parameter update sees more evidence. Chat
 decoding uses top-k plus nucleus sampling and a repetition penalty, while the
 console can feed a bounded eight-turn persisted conversation back into the
 model. These improve use of the available data and reduce decoding loops; they
-do not turn a newly initialized 502M-parameter model into a modern
+do not turn a newly initialized 700M-parameter model into a modern
 general-purpose LLM without enough high-quality training data and compute.
 
 The first tokenizer-neuron path now covers all four levels: character, semantic
@@ -86,7 +89,7 @@ agentari
 
 The launcher selects the newest executable `agentari-console` under the
 project's `build*` directories and automatically attaches the current
-`dense-500m-12k` checkpoint and matching training-run directory for chat state.
+`dense-700m-12k` checkpoint and matching training-run directory for chat state.
 Override discovery with `AGENTARI_PROJECT_ROOT`,
 `AGENTARI_TRAINING_ROOT`, `AGENTARI_CHECKPOINT`,
 `AGENTARI_SOURCE_DIRECTORY`, or `AGENTARI_DATA_DIRECTORY`. Explicit command
@@ -149,6 +152,20 @@ agentari-train-status
 agentari-train-stop
 ```
 
+For the measured 750M experiment with a practical 512-token training window,
+use the paired aliases:
+
+```bash
+agentari-train-512
+agentari-train-status
+agentari-train-stop
+agentari-512
+```
+
+`agentari-train-512` keeps small runtime files on the internal SSD while
+placing the checkpoint and streamed optimizer moments on the T7. The corpus
+remains on the T7. `agentari-512` opens the matching checkpoint when it exists.
+
 Add supported text files anywhere under
 `/var/mnt/Storage/AI-Data/AgentAri/TrainingData`; the next cycle discovers them
 automatically. Books, conversations, dictionaries, and the compressed English
@@ -175,6 +192,13 @@ model automatically.
 For Hermes-compatible tool-use trajectory preparation, see
 [`docs/AGENTIC_TRAINING.md`](docs/AGENTIC_TRAINING.md). Tool trajectories are
 kept separate from ordinary chat and prose data.
+
+For a source map and extension recipes, see
+[`docs/SOURCE_CODE_CHEATSHEET.md`](docs/SOURCE_CODE_CHEATSHEET.md). For the
+short operational command sheet, see
+[`docs/TRAINING_CHEATSHEET.md`](docs/TRAINING_CHEATSHEET.md). For an honest
+capability boundary and console usage guide, see
+[`docs/MODEL_USAGE_GUIDE.md`](docs/MODEL_USAGE_GUIDE.md).
 
 The active consolidated roadmap is
 [`docs/MASTER_TODO.md`](docs/MASTER_TODO.md). Historical design notes remain

@@ -4,6 +4,7 @@
 /data/workspaces/
 /data/offline-storage/
 /data/training-runs/
+/data/training-control/
 /data/agentari-hierarchical-network-8k.bin
 /third_party/
 *.log

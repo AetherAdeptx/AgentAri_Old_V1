@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Compatibility name: the active trainer is the single dense 12K model.
 SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+AGENTARI_512_STORAGE_ROOT="${AGENTARI_STORAGE_ROOT:-/var/mnt/T7-AI/GGUF/AgentAri-Data}"
+AGENTARI_512_T7_RUN_ROOT="$AGENTARI_512_STORAGE_ROOT/TrainingRuns/dense-750m-16k-512"
+# Keep small status/sample/log/manifest traffic on the internal SSD while
+# retaining the large checkpoint and streamed moments on the T7.
+export AGENTARI_STORAGE_ROOT="$AGENTARI_512_STORAGE_ROOT"
+export AGENTARI_TRAIN_PROFILE="${AGENTARI_TRAIN_PROFILE:-dense-750m-16k}"
+export AGENTARI_TRAIN_RUN_ROOT="${AGENTARI_TRAIN_RUN_ROOT:-/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/dense-750m-16k-512}"
+export AGENTARI_TRAIN_CHECKPOINT="${AGENTARI_TRAIN_CHECKPOINT:-$AGENTARI_512_T7_RUN_ROOT/byte-transformer-automated.checkpoint}"
+export AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY="${AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY:-$AGENTARI_512_T7_RUN_ROOT/optimizer-state}"
+export AGENTARI_TRAIN_DEFAULT_TRAINING_SEQUENCE="${AGENTARI_TRAIN_DEFAULT_TRAINING_SEQUENCE:-512}"
+export AGENTARI_TRAIN_DEFAULT_WINDOW_STRIDE="${AGENTARI_TRAIN_DEFAULT_WINDOW_STRIDE:-512}"
+export AGENTARI_TRAIN_DEFAULT_BATCH_SIZE="${AGENTARI_TRAIN_DEFAULT_BATCH_SIZE:-1}"
+export AGENTARI_TRAIN_DEFAULT_SAMPLE_BYTES="${AGENTARI_TRAIN_DEFAULT_SAMPLE_BYTES:-65536}"
 exec "$SCRIPT_DIRECTORY/agentari-train-start" "$@"

@@ -126,6 +126,7 @@ HierarchicalPredictionNetwork::HierarchicalPredictionNetwork(
         spatial_assignments.push_back(SpatialNeuronAssignment{
             .type_number = placement.number,
             .layer_id = placement.layer_id,
+            .isometric_scatter = placement.isometric_scatter,
         });
     }
     spatial_map_.allocate(

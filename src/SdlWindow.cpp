@@ -130,8 +130,8 @@ bool SdlWindow::pump_events(std::deque<std::string>& pending_commands,
                 erase_last_utf8_code_point(input_buffer_);
             } else if (event.key.key == SDLK_RETURN ||
                        event.key.key == SDLK_KP_ENTER) {
-                pending_commands.push_back(std::move(input_buffer_));
-                input_buffer_.clear();
+                pending_commands.emplace_back();
+                pending_commands.back().swap(input_buffer_);
             }
             break;
         default:

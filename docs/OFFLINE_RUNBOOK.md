@@ -9,6 +9,10 @@ agentari-train-status
 agentari
 ```
 
+For the long-running 750M experiment with a 512-token training window, use
+`agentari-train-512`; its small runtime state is local while the corpus and
+large model state stay on the T7. Use `agentari-512` to open that checkpoint.
+
 `agentari-doctor` is read-only and does not use a package manager or network.
 For a fresh disconnected checkout, build the console and tests with:
 
@@ -66,10 +70,12 @@ Training is resumable. Do not delete the newest `.checkpoint` while a trainer
 is running. The transient sampled window is removed after a clean stop, while
 the status and log files remain for inspection.
 
-This build is deliberately honest about capability. The byte Transformer is a
-small, CPU-friendly end-to-end path with 256-byte vocabulary, 128-byte context,
-two decoder blocks, GQA, RoPE, RMSNorm, SwiGLU, AdamW, and a KV cache. The
-56,000-neuron hierarchical network remains a separate tokenizer/context
-experiment. Neither path is a GPT-3/5-scale model yet, so expect learning,
-continuation, and code-pattern experiments rather than reliable general
-conversation or autonomous reasoning.
+This build is deliberately honest about capability. The active launcher
+profile is the approximately 700M `dense-700m-12k` byte Transformer, while
+smaller profiles remain available for development and smoke tests. Its
+architecture includes GQA, RoPE, RMSNorm, SwiGLU, AdamW, activation
+checkpointing, and a KV cache; the trainer still uses short bounded
+micro-sequences by default. The 56,000-neuron hierarchical network remains a
+separate tokenizer/context experiment. Neither path is a GPT-3/5-scale model
+yet, so expect learning, continuation, and code-pattern experiments rather
+than reliable general conversation or autonomous reasoning.

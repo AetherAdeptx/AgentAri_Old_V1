@@ -145,7 +145,8 @@ std::vector<std::string> split_words(std::string_view input) {
         }
     };
 
-    for (const unsigned char value : input) {
+    for (const char character : input) {
+        const auto value = static_cast<unsigned char>(character);
         if (std::isalpha(value) != 0 || std::isdigit(value) != 0 || value == '\'') {
             current.push_back(static_cast<char>(value));
         } else {
@@ -558,7 +559,8 @@ std::vector<TokenId> LayeredTokenizer::encode_text(std::string_view input) const
         }
         current.clear();
     };
-    for (const unsigned char value : input) {
+    for (const char character : input) {
+        const auto value = static_cast<unsigned char>(character);
         if (std::isalpha(value) != 0 || std::isdigit(value) != 0 || value == '\'') {
             current.push_back(static_cast<char>(value));
         } else {
@@ -599,7 +601,8 @@ std::uint64_t LayeredTokenizer::fingerprint() const noexcept {
         }
     };
     const auto add_string = [&add_byte](const std::string& value) {
-        for (const unsigned char character : value) {
+        for (const char byte : value) {
+            const auto character = static_cast<unsigned char>(byte);
             add_byte(character);
         }
         add_byte(0U);
@@ -703,7 +706,8 @@ std::string LayeredTokenizer::decode_word_parts(const std::vector<TokenId>& toke
 std::vector<TokenId> LayeredTokenizer::encode_ascii(std::string_view input) {
     std::vector<TokenId> result;
     result.reserve(input.size());
-    for (const unsigned char value : input) {
+    for (const char character : input) {
+        const auto value = static_cast<unsigned char>(character);
         result.push_back(static_cast<TokenId>(value));
     }
     return result;
@@ -712,7 +716,8 @@ std::vector<TokenId> LayeredTokenizer::encode_ascii(std::string_view input) {
 std::string LayeredTokenizer::normalize_word(std::string_view word) {
     std::string result;
     result.reserve(word.size());
-    for (const unsigned char value : word) {
+    for (const char character : word) {
+        const auto value = static_cast<unsigned char>(character);
         result.push_back(static_cast<char>(std::tolower(value)));
     }
     return result;
@@ -946,7 +951,8 @@ bool grammar_word_byte(unsigned char value) noexcept {
 std::string grammar_lower(std::string_view value) {
     std::string result;
     result.reserve(value.size());
-    for (const unsigned char character : value) {
+    for (const char byte : value) {
+        const auto character = static_cast<unsigned char>(byte);
         result.push_back(static_cast<char>(std::tolower(character)));
     }
     return result;
@@ -976,7 +982,8 @@ void GrammarEngine::observe(std::string_view text) {
     state_.observed_tokens += tokenizer_->encode_words(bounded).size();
     std::string previous;
     std::string current;
-    for (const unsigned char value : bounded) {
+    for (const char character : bounded) {
+        const auto value = static_cast<unsigned char>(character);
         if (grammar_word_byte(value)) {
             current.push_back(static_cast<char>(std::tolower(value)));
             continue;

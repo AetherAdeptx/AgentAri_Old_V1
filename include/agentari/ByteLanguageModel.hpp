@@ -73,7 +73,8 @@ public:
     [[nodiscard]] static TrainerConfig default_trainer_config();
     // "legacy" preserves the original 128-token checkpoint configuration.
     // "context-512", "long-context", "ambitious", "dense-500m-12k",
-    // "dense-500m-16k", "dense-700m-24k", and "dense-1b-24k" are isolated
+    // "dense-500m-16k", "dense-700m-12k", "dense-700m-24k", "dense-750m-16k", and
+    // "dense-1b-24k" are isolated
     // larger experiments with incompatible checkpoint shapes.
     [[nodiscard]] static TransformerConfig model_config_for_profile(std::string_view profile);
     [[nodiscard]] static TrainerConfig trainer_config_for_profile(std::string_view profile);

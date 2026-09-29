@@ -71,13 +71,17 @@ instead of silently discarding that state.
 
 - true batched tensor kernels and a streaming/sharded data loader;
 - BF16/FP16 mixed precision and quantized inference;
-- fused attention, activation checkpointing, and full Transformer GPU
-  execution;
+- fused attention and full Transformer GPU execution. Vulkan currently covers
+  selected standalone kernels; the CPU path remains the trainer reference;
 - tokenizer vocabulary/configuration fingerprints in the generic checkpoint;
 - distributed training and a backend-neutral Android/ARM build target.
 
 Those are scaling steps after the tiny overfit test, not reasons to obscure the
 CPU reference implementation now.
+
+Blockwise activation checkpointing is implemented for Transformer blocks when
+enabled by the model profile. It trades recomputation for lower activation
+memory; it does not make the entire training path GPU-resident.
 
 ## Console workflow
 

@@ -9,6 +9,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(AGENTARI_BUILD_APP "Build the SDL realtime application" OFF)
 option(AGENTARI_ENABLE_VULKAN "Build the Vulkan compute backend when the SDK is available" ON)
 
+# Keep warning policy strict without passing GCC-only switches to MSVC.
+if(MSVC)
+    set(AGENTARI_WARNING_FLAGS /W4 /permissive-)
+else()
+    set(AGENTARI_WARNING_FLAGS -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+endif()
+
 set(AGENTARI_VULKAN_SDK_ROOT "${CMAKE_SOURCE_DIR}/third_party/vulkan-sdk/usr")
 find_path(AGENTARI_VULKAN_INCLUDE_DIR NAMES vulkan/vulkan.h
     PATHS "${AGENTARI_VULKAN_SDK_ROOT}/include" /usr/include)
@@ -88,13 +95,7 @@ if(AGENTARI_VULKAN_READY)
 else()
     target_compile_definitions(agentari-kernels-vulkan PRIVATE AGENTARI_HAS_VULKAN=0)
 endif()
-target_compile_options(agentari-kernels-vulkan PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-kernels-vulkan PRIVATE ${AGENTARI_WARNING_FLAGS})
 
 add_library(agentari-nn STATIC
     src/AtomicTokenizer.cpp
@@ -121,13 +122,7 @@ add_library(agentari-nn STATIC
 
 target_include_directories(agentari-nn PUBLIC include)
 target_link_libraries(agentari-nn PUBLIC agentari-kernels-cpu agentari-kernels-vulkan)
-target_compile_options(agentari-nn PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-nn PRIVATE ${AGENTARI_WARNING_FLAGS})
 
 if(AGENTARI_BUILD_APP)
     add_executable(agent-ari
@@ -145,13 +140,7 @@ if(AGENTARI_BUILD_APP)
     )
     target_link_libraries(agent-ari PRIVATE agentari-nn PkgConfig::SDL3)
 
-    target_compile_options(agent-ari PRIVATE
-        -Wall
-        -Wextra
-        -Wpedantic
-        -Wconversion
-        -Wshadow
-    )
+    target_compile_options(agent-ari PRIVATE ${AGENTARI_WARNING_FLAGS})
 endif()
 
 enable_testing()
@@ -160,26 +149,20 @@ add_executable(agentari-tests
     tests/TensorTests.cpp
 )
 target_link_libraries(agentari-tests PRIVATE agentari-nn)
-target_compile_options(agentari-tests PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-tests PRIVATE ${AGENTARI_WARNING_FLAGS})
 add_test(NAME agentari-tensor-tests COMMAND agentari-tests)
+
+add_executable(agentari-gpu-probe
+    tools/AgentAriGpuProbe.cpp
+)
+target_link_libraries(agentari-gpu-probe PRIVATE agentari-kernels-vulkan)
+target_compile_options(agentari-gpu-probe PRIVATE ${AGENTARI_WARNING_FLAGS})
 
 add_executable(agentari-transformer-training-tests
     tests/TransformerTrainingTests.cpp
 )
 target_link_libraries(agentari-transformer-training-tests PRIVATE agentari-nn)
-target_compile_options(agentari-transformer-training-tests PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-transformer-training-tests PRIVATE ${AGENTARI_WARNING_FLAGS})
 add_test(NAME agentari-transformer-training-tests
          COMMAND agentari-transformer-training-tests)
 
@@ -187,13 +170,7 @@ add_executable(agentari-byte-language-model-tests
     tests/ByteLanguageModelTests.cpp
 )
 target_link_libraries(agentari-byte-language-model-tests PRIVATE agentari-nn)
-target_compile_options(agentari-byte-language-model-tests PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-byte-language-model-tests PRIVATE ${AGENTARI_WARNING_FLAGS})
 add_test(NAME agentari-byte-language-model-tests
          COMMAND agentari-byte-language-model-tests)
 
@@ -204,26 +181,14 @@ target_compile_definitions(agentari-tokenizer-tests PRIVATE
     AGENTARI_PROJECT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )
 target_link_libraries(agentari-tokenizer-tests PRIVATE agentari-nn)
-target_compile_options(agentari-tokenizer-tests PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-tokenizer-tests PRIVATE ${AGENTARI_WARNING_FLAGS})
 add_test(NAME agentari-tokenizer-tests COMMAND agentari-tokenizer-tests)
 
 add_executable(agentari-hierarchical-tokenizer-tests
     tests/HierarchicalTokenizerTests.cpp
 )
 target_link_libraries(agentari-hierarchical-tokenizer-tests PRIVATE agentari-nn)
-target_compile_options(agentari-hierarchical-tokenizer-tests PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-hierarchical-tokenizer-tests PRIVATE ${AGENTARI_WARNING_FLAGS})
 add_test(NAME agentari-hierarchical-tokenizer-tests
          COMMAND agentari-hierarchical-tokenizer-tests)
 
@@ -231,13 +196,7 @@ add_executable(agentari-hierarchical-prediction-tests
     tests/HierarchicalPredictionTests.cpp
 )
 target_link_libraries(agentari-hierarchical-prediction-tests PRIVATE agentari-nn)
-target_compile_options(agentari-hierarchical-prediction-tests PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-hierarchical-prediction-tests PRIVATE ${AGENTARI_WARNING_FLAGS})
 add_test(NAME agentari-hierarchical-prediction-tests
          COMMAND agentari-hierarchical-prediction-tests)
 
@@ -245,26 +204,14 @@ add_executable(agentari-system-tests
     tests/SystemTests.cpp
 )
 target_link_libraries(agentari-system-tests PRIVATE agentari-nn)
-target_compile_options(agentari-system-tests PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-system-tests PRIVATE ${AGENTARI_WARNING_FLAGS})
 add_test(NAME agentari-system-tests COMMAND agentari-system-tests)
 
 add_executable(agentari-memory-database-tests
     tests/MemoryDatabaseTests.cpp
 )
 target_link_libraries(agentari-memory-database-tests PRIVATE agentari-nn)
-target_compile_options(agentari-memory-database-tests PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-memory-database-tests PRIVATE ${AGENTARI_WARNING_FLAGS})
 add_test(NAME agentari-memory-database-tests COMMAND agentari-memory-database-tests)
 
 add_executable(agentari-agent-worker-tests
@@ -276,13 +223,7 @@ add_executable(agentari-agent-worker-tests
 )
 target_include_directories(agentari-agent-worker-tests PRIVATE include)
 target_link_libraries(agentari-agent-worker-tests PRIVATE agentari-nn)
-target_compile_options(agentari-agent-worker-tests PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-agent-worker-tests PRIVATE ${AGENTARI_WARNING_FLAGS})
 add_test(NAME agentari-agent-worker-tests COMMAND agentari-agent-worker-tests)
 
 add_executable(agentari-word-demo
@@ -292,37 +233,19 @@ target_compile_definitions(agentari-word-demo PRIVATE
     AGENTARI_PROJECT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )
 target_link_libraries(agentari-word-demo PRIVATE agentari-nn)
-target_compile_options(agentari-word-demo PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-word-demo PRIVATE ${AGENTARI_WARNING_FLAGS})
 
 add_executable(agentari-hierarchical-demo
     tools/HierarchicalPredictionDemo.cpp
 )
 target_link_libraries(agentari-hierarchical-demo PRIVATE agentari-nn)
-target_compile_options(agentari-hierarchical-demo PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-hierarchical-demo PRIVATE ${AGENTARI_WARNING_FLAGS})
 
 add_executable(agentari-console
     tools/AgentAriConsole.cpp
 )
 target_link_libraries(agentari-console PRIVATE agentari-nn)
-target_compile_options(agentari-console PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-console PRIVATE ${AGENTARI_WARNING_FLAGS})
 
 add_executable(agentari-trainer
     tools/AgentAriCorpusTrainer.cpp
@@ -331,25 +254,13 @@ target_compile_definitions(agentari-trainer PRIVATE
     AGENTARI_PROJECT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )
 target_link_libraries(agentari-trainer PRIVATE agentari-nn)
-target_compile_options(agentari-trainer PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-trainer PRIVATE ${AGENTARI_WARNING_FLAGS})
 
 add_executable(agentari-teacher-demo
     tools/TeacherFeedbackDemo.cpp
 )
 target_link_libraries(agentari-teacher-demo PRIVATE agentari-nn)
-target_compile_options(agentari-teacher-demo PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-teacher-demo PRIVATE ${AGENTARI_WARNING_FLAGS})
 
 add_executable(agentari-toy
     tools/AgentAriToy.cpp
@@ -358,13 +269,7 @@ target_compile_definitions(agentari-toy PRIVATE
     AGENTARI_PROJECT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )
 target_link_libraries(agentari-toy PRIVATE agentari-nn)
-target_compile_options(agentari-toy PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-)
+target_compile_options(agentari-toy PRIVATE ${AGENTARI_WARNING_FLAGS})
 
 include(GNUInstallDirs)
 if(AGENTARI_BUILD_APP)

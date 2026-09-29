@@ -24,7 +24,11 @@ struct Config {
 };
 
 inline std::atomic<std::size_t> configured_default_worker_count{0U};
-inline std::atomic<std::size_t> configured_max_cpu_usage_percent{100U};
+// This is intentionally a hard process-wide ceiling. A user may lower the
+// budget at startup or from the console, but AgentAri never schedules more
+// than 90 percent of the usable logical CPUs for its own worker pool.
+inline constexpr std::size_t hard_max_cpu_usage_percent{90U};
+inline std::atomic<std::size_t> configured_max_cpu_usage_percent{hard_max_cpu_usage_percent};
 inline thread_local bool inside_parallel_worker = false;
 
 namespace detail {
@@ -182,7 +186,7 @@ private:
         1U, std::min(topology.logical_processors, topology.usable_processors));
     const std::size_t usage = std::clamp(
         configured_max_cpu_usage_percent.load(std::memory_order_acquire),
-        std::size_t{1U}, std::size_t{100U});
+        std::size_t{1U}, hard_max_cpu_usage_percent);
     const std::size_t limited =
         (available * usage + 99U) / 100U;
     return std::max<std::size_t>(1U, std::min(available, limited));
@@ -204,14 +208,14 @@ inline void set_default_worker_count(std::size_t worker_count) noexcept {
 // policy while keeping at least one worker available for progress.
 inline void set_max_cpu_usage_percent(const std::size_t percent) noexcept {
     configured_max_cpu_usage_percent.store(
-        std::clamp(percent, std::size_t{1U}, std::size_t{100U}),
+        std::clamp(percent, std::size_t{1U}, hard_max_cpu_usage_percent),
         std::memory_order_release);
 }
 
 [[nodiscard]] inline std::size_t max_cpu_usage_percent() noexcept {
     return std::clamp(
         configured_max_cpu_usage_percent.load(std::memory_order_acquire),
-        std::size_t{1U}, std::size_t{100U});
+        std::size_t{1U}, hard_max_cpu_usage_percent);
 }
 
 [[nodiscard]] inline std::size_t default_worker_count() noexcept {

@@ -20,7 +20,8 @@ constexpr std::uint32_t fnv_prime = 16777619U;
 std::string lowercase(std::string_view text) {
     std::string result;
     result.reserve(text.size());
-    for (const unsigned char character : text) {
+    for (const char value : text) {
+        const auto character = static_cast<unsigned char>(value);
         result.push_back(static_cast<char>(std::tolower(character)));
     }
     return result;
@@ -100,7 +101,8 @@ std::uint32_t MemoryDatabase::checksum(const std::span<const std::byte> bytes) n
 std::vector<std::string> MemoryDatabase::search_terms(const std::string_view text) {
     std::vector<std::string> result;
     std::string term;
-    for (const unsigned char character : text) {
+    for (const char value : text) {
+        const auto character = static_cast<unsigned char>(value);
         if (std::isalnum(character) != 0 || character == '_') {
             term.push_back(static_cast<char>(std::tolower(character)));
         } else if (!term.empty()) {

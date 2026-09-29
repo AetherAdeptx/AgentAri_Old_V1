@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Append-only resource monitor for a running agentari-trainer.
+
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+AGENTARI_MONITOR_INTERVAL="${AGENTARI_MONITOR_INTERVAL:-30}"
+AGENTARI_MONITOR_OUTPUT="${AGENTARI_MONITOR_OUTPUT:-}"
+AGENTARI_MONITOR_PID="${AGENTARI_MONITOR_PID:-}"
+AGENTARI_MONITOR_RUN_DIRECTORY="${AGENTARI_MONITOR_RUN_DIRECTORY:-}"
+AGENTARI_MONITOR_ONCE=0
+
+usage() {
+    cat <<'EOF'
+Usage: agentari-train-monitor [options]
+
+Samples a running agentari-trainer every 30 seconds by default. The TSV log
+contains trainer progress, loss, update rate, process CPU, RSS/high-water
+memory, proportional set size, virtual memory, I/O, load, and available RAM.
+
+Options:
+  --interval SEC       Sampling interval; must be at least 1 second
+  --output PATH        TSV output path
+  --run-directory DIR  Trainer run directory to inspect
+  --pid PID            Trainer PID (default: active run or trainer.pid)
+  --once               Write one sample and exit
+  --help               Show this help
+EOF
+}
+
+while (($# > 0)); do
+    case "$1" in
+    --interval)
+        [[ $# -ge 2 ]] || { printf '%s\n' '--interval requires a value' >&2; exit 2; }
+        AGENTARI_MONITOR_INTERVAL="$2"; shift 2 ;;
+    --interval=*) AGENTARI_MONITOR_INTERVAL="${1#*=}"; shift ;;
+    --output)
+        [[ $# -ge 2 ]] || { printf '%s\n' '--output requires a path' >&2; exit 2; }
+        AGENTARI_MONITOR_OUTPUT="$2"; shift 2 ;;
+    --output=*) AGENTARI_MONITOR_OUTPUT="${1#*=}"; shift ;;
+    --run-directory)
+        [[ $# -ge 2 ]] || { printf '%s\n' '--run-directory requires a path' >&2; exit 2; }
+        AGENTARI_MONITOR_RUN_DIRECTORY="$2"; shift 2 ;;
+    --run-directory=*) AGENTARI_MONITOR_RUN_DIRECTORY="${1#*=}"; shift ;;
+    --pid)
+        [[ $# -ge 2 ]] || { printf '%s\n' '--pid requires a value' >&2; exit 2; }
+        AGENTARI_MONITOR_PID="$2"; shift 2 ;;
+    --pid=*) AGENTARI_MONITOR_PID="${1#*=}"; shift ;;
+    --once) AGENTARI_MONITOR_ONCE=1; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+if ! [[ "$AGENTARI_MONITOR_INTERVAL" =~ ^[1-9][0-9]*$ ]]; then
+    printf '%s\n' 'Monitor interval must be a positive integer.' >&2
+    exit 2
+fi
+if [[ -n "$AGENTARI_MONITOR_RUN_DIRECTORY" ]]; then
+    export AGENTARI_TRAIN_RUN_ROOT="$AGENTARI_MONITOR_RUN_DIRECTORY"
+fi
+# shellcheck source=agentari-train-common
+source "$SCRIPT_DIRECTORY/agentari-train-common"
+
+AGENTARI_MONITOR_RUN_DIRECTORY="${AGENTARI_MONITOR_RUN_DIRECTORY:-$AGENTARI_TRAIN_RUN_ROOT}"
+AGENTARI_MONITOR_OUTPUT="${AGENTARI_MONITOR_OUTPUT:-$AGENTARI_MONITOR_RUN_DIRECTORY/resource-monitor.tsv}"
+mkdir -p -- "$(dirname -- "$AGENTARI_MONITOR_OUTPUT")"
+
+if [[ -z "$AGENTARI_MONITOR_PID" ]]; then
+    AGENTARI_MONITOR_PID="$(agentari_read_pid || true)"
+fi
+if ! [[ "$AGENTARI_MONITOR_PID" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' 'No trainer PID found. Start training first or pass --pid.' >&2
+    exit 1
+fi
+
+status_value() {
+    local key="$1"
+    [[ -r "$AGENTARI_TRAIN_STATUS_FILE" ]] || return 0
+    sed -n "s/^$key=//p" "$AGENTARI_TRAIN_STATUS_FILE" | sed -n '1p'
+}
+
+proc_kib() {
+    local key="$1"
+    [[ -r "/proc/$AGENTARI_MONITOR_PID/status" ]] || return 0
+    awk -v wanted="${key}:" '$1 == wanted {print $2; exit}' "/proc/$AGENTARI_MONITOR_PID/status"
+}
+
+number_or_zero() {
+    local value="${1:-0}"
+    [[ "$value" =~ ^[0-9]+([.][0-9]+)?$ ]] && printf '%s' "$value" || printf '0'
+}
+
+clean_field() {
+    local value="${1:-}"
+    value="${value//$'\t'/ }"
+    value="${value//$'\n'/ }"
+    printf '%s' "$value"
+}
+
+if [[ ! -e "$AGENTARI_MONITOR_OUTPUT" ]]; then
+    printf '%s\n' $'timestamp\tepoch_s\tpid\tprofile\tstate\tcycle\ttotal_updates\tupdates_delta\tupdates_per_s\tloss\trss_mib\thwm_mib\tpss_mib\tvm_mib\tcpu_pct_host\tread_mib\twrite_mib\tload1\tmem_available_mib\tsource\tcheckpoint\tmessage' > "$AGENTARI_MONITOR_OUTPUT"
+fi
+
+AGENTARI_MONITOR_CPUS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '1')"
+AGENTARI_MONITOR_PREVIOUS_EPOCH=''
+AGENTARI_MONITOR_PREVIOUS_TICKS=''
+AGENTARI_MONITOR_PREVIOUS_SYSTEM_TICKS=''
+AGENTARI_MONITOR_PREVIOUS_UPDATES=''
+
+sample_once() {
+    local epoch timestamp p_ticks s_ticks total_updates updates_delta updates_per_s cpu_pct
+    epoch="$(date +%s)"
+    timestamp="$(date --iso-8601=seconds)"
+    p_ticks="$(awk '{print $14 + $15}' "/proc/$AGENTARI_MONITOR_PID/stat" 2>/dev/null || printf '0')"
+    s_ticks="$(awk '$1 == "cpu" {sum=0; for (i=2; i<=NF; ++i) sum += $i; print sum; exit}' /proc/stat)"
+    total_updates="$(number_or_zero "$(status_value total_updates)")"
+    updates_delta=0
+    updates_per_s=0
+    cpu_pct=0
+
+    if [[ "$AGENTARI_MONITOR_PREVIOUS_EPOCH" =~ ^[0-9]+$ &&
+          "$AGENTARI_MONITOR_PREVIOUS_TICKS" =~ ^[0-9]+$ &&
+          "$AGENTARI_MONITOR_PREVIOUS_SYSTEM_TICKS" =~ ^[0-9]+$ ]]; then
+        local elapsed_s
+        elapsed_s=$((epoch - AGENTARI_MONITOR_PREVIOUS_EPOCH))
+        ((elapsed_s > 0)) || elapsed_s=1
+        updates_delta="$(awk -v now="$total_updates" -v old="$AGENTARI_MONITOR_PREVIOUS_UPDATES" 'BEGIN {d=now-old; if (d<0) d=0; printf "%.0f", d}')"
+        updates_per_s="$(awk -v d="$updates_delta" -v t="$elapsed_s" 'BEGIN {printf "%.4f", d/t}')"
+        cpu_pct="$(awk -v p="$p_ticks" -v po="$AGENTARI_MONITOR_PREVIOUS_TICKS" -v s="$s_ticks" -v so="$AGENTARI_MONITOR_PREVIOUS_SYSTEM_TICKS" -v cpus="$AGENTARI_MONITOR_CPUS" 'BEGIN {dp=p-po; ds=s-so; if (ds<=0) printf "0.00"; else printf "%.2f", (dp/ds)*cpus*100}')"
+    fi
+
+    local rss hwm pss vm available read write
+    rss="$(number_or_zero "$(proc_kib VmRSS)")"
+    hwm="$(number_or_zero "$(proc_kib VmHWM)")"
+    pss="$(number_or_zero "$(awk '$1 == "Pss:" {print $2; exit}' "/proc/$AGENTARI_MONITOR_PID/smaps_rollup" 2>/dev/null || true)")"
+    vm="$(number_or_zero "$(proc_kib VmSize)")"
+    available="$(number_or_zero "$(awk '$1 == "MemAvailable:" {print $2; exit}' /proc/meminfo)")"
+    read="$(number_or_zero "$(awk '$1 == "read_bytes:" {print $2; exit}' "/proc/$AGENTARI_MONITOR_PID/io" 2>/dev/null || true)")"
+    write="$(number_or_zero "$(awk '$1 == "write_bytes:" {print $2; exit}' "/proc/$AGENTARI_MONITOR_PID/io" 2>/dev/null || true)")"
+
+    local rss_mib hwm_mib pss_mib vm_mib available_mib read_mib write_mib
+    rss_mib="$(awk -v v="$rss" 'BEGIN {printf "%.2f", v/1024}')"
+    hwm_mib="$(awk -v v="$hwm" 'BEGIN {printf "%.2f", v/1024}')"
+    pss_mib="$(awk -v v="$pss" 'BEGIN {printf "%.2f", v/1024}')"
+    vm_mib="$(awk -v v="$vm" 'BEGIN {printf "%.2f", v/1024}')"
+    available_mib="$(awk -v v="$available" 'BEGIN {printf "%.2f", v/1024}')"
+    read_mib="$(awk -v v="$read" 'BEGIN {printf "%.2f", v/1048576}')"
+    write_mib="$(awk -v v="$write" 'BEGIN {printf "%.2f", v/1048576}')"
+
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$timestamp" "$epoch" "$AGENTARI_MONITOR_PID" "$(clean_field "$AGENTARI_TRAIN_PROFILE")" \
+        "$(clean_field "$(status_value state)")" "$(status_value cycle)" "$total_updates" "$updates_delta" "$updates_per_s" \
+        "$(status_value loss)" "$rss_mib" "$hwm_mib" "$pss_mib" "$vm_mib" "$cpu_pct" "$read_mib" "$write_mib" \
+        "$(awk '{print $1; exit}' /proc/loadavg)" "$available_mib" "$(clean_field "$(status_value source)")" \
+        "$(clean_field "$(status_value checkpoint)")" "$(clean_field "$(status_value message)")" >> "$AGENTARI_MONITOR_OUTPUT"
+
+    AGENTARI_MONITOR_PREVIOUS_EPOCH="$epoch"
+    AGENTARI_MONITOR_PREVIOUS_TICKS="$p_ticks"
+    AGENTARI_MONITOR_PREVIOUS_SYSTEM_TICKS="$s_ticks"
+    AGENTARI_MONITOR_PREVIOUS_UPDATES="$total_updates"
+}
+
+printf '%s\n' "AgentAri monitor: pid=$AGENTARI_MONITOR_PID interval=${AGENTARI_MONITOR_INTERVAL}s log=$AGENTARI_MONITOR_OUTPUT" >&2
+while :; do
+    sample_once
+    ((AGENTARI_MONITOR_ONCE == 1)) && break
+    if ! agentari_pid_alive "$AGENTARI_MONITOR_PID"; then
+        printf '%s\n' 'AgentAri trainer exited; final sample written.' >&2
+        break
+    fi
+    sleep "$AGENTARI_MONITOR_INTERVAL"
+done

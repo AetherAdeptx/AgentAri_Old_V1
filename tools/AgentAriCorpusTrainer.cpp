@@ -115,12 +115,14 @@ struct TrainerOptions final {
     std::size_t training_batch_size{0U};
     std::size_t training_window_stride{0U};
     std::size_t workers{0U};
-    std::size_t max_cpu_usage_percent{100U};
+    std::size_t max_cpu_usage_percent{agentari::parallel::hard_max_cpu_usage_percent};
     std::uint64_t random_seed{0U};
     std::string model_profile{"legacy"};
     bool include_compressed{true};
     bool checkpoint_enabled{true};
     bool prefetch_enabled{true};
+    bool stream_optimizer_state{false};
+    std::filesystem::path optimizer_state_directory{};
 };
 
 struct TrainerStatus final {
@@ -175,8 +177,9 @@ std::filesystem::path absolute_path(std::filesystem::path value) {
 std::string lower_extension(const std::filesystem::path& path) {
     std::string extension = path.extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
-                   [](const unsigned char value) {
-                       return static_cast<char>(std::tolower(value));
+                   [](const char character) {
+                       return static_cast<char>(std::tolower(
+                           static_cast<unsigned char>(character)));
                    });
     return extension;
 }
@@ -189,8 +192,9 @@ bool is_compressed(const std::filesystem::path& path) {
 bool is_wikipedia_source(const std::filesystem::path& path) {
     std::string normalized = path.generic_string();
     std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                   [](const unsigned char value) {
-                       return static_cast<char>(std::tolower(value));
+                   [](const char character) {
+                       return static_cast<char>(std::tolower(
+                           static_cast<unsigned char>(character)));
                    });
     return normalized.find("wikipedia") != std::string::npos ||
            normalized.find("enwiki") != std::string::npos;
@@ -229,8 +233,9 @@ std::vector<std::string> custom_extensions(const std::filesystem::path& path) {
             extension.insert(extension.begin(), '.');
         }
         std::transform(extension.begin(), extension.end(), extension.begin(),
-                       [](const unsigned char value) {
-                           return static_cast<char>(std::tolower(value));
+                       [](const char character) {
+                           return static_cast<char>(std::tolower(
+                               static_cast<unsigned char>(character)));
                        });
         extensions.push_back(std::move(extension));
     }
@@ -269,8 +274,9 @@ bool is_supported_text(const std::filesystem::path& path,
 bool is_held_out_path(const std::filesystem::path& path) {
     std::string normalized = path.generic_string();
     std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                   [](const unsigned char value) {
-                       return static_cast<char>(std::tolower(value));
+                   [](const char character) {
+                       return static_cast<char>(std::tolower(
+                           static_cast<unsigned char>(character)));
                    });
     static constexpr std::string_view held_out_segments[] = {
         "/validation/", "/valid/", "/test/", "/eval/", "/evaluation/",
@@ -386,6 +392,13 @@ bool write_run_manifest(const std::filesystem::path& path,
            << "qk_normalization=" << (model_config.qk_normalization ? "enabled" : "disabled") << '\n'
            << "activation_checkpointing="
            << (model_config.activation_checkpointing ? "enabled" : "disabled") << '\n'
+           << "optimizer_state_storage="
+           << (trainer_config.optimizer_state_storage ==
+                       agentari::nn::AdamW::StateStorage::streamed_fp32
+                   ? "streamed_fp32"
+                   : "in_memory") << '\n'
+           << "optimizer_state_directory="
+           << trainer_config.optimizer_state_directory.string() << '\n'
            << "batch_size=" << trainer_config.batch_size << '\n'
            << "learning_rate=" << trainer_config.learning_rate << '\n'
            << "parameter_count=" << model.parameter_count() << '\n';
@@ -406,8 +419,9 @@ SourceKind source_kind(const std::filesystem::path& path) {
     }
     std::string normalized = path.generic_string();
     std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                   [](const unsigned char value) {
-                       return static_cast<char>(std::tolower(value));
+                   [](const char character) {
+                       return static_cast<char>(std::tolower(
+                           static_cast<unsigned char>(character)));
                    });
     if (normalized.find("/agenticdata/") != std::string::npos ||
         path.filename() == "agentic-train.txt") {
@@ -818,6 +832,9 @@ void print_usage(const char* program) {
               << "  --checkpoint-every-cycles N   Save periodically and on graceful stop\n"
               << "  --cycle-delay-ms N            Pause between cycles\n"
               << "  --no-prefetch                 Disable one-sample asynchronous read-ahead\n"
+              << "  --stream-optimizer-state     Keep exact FP32 AdamW moments on disk to reduce RAM\n"
+              << "  --optimizer-state-directory PATH  Directory for streamed optimizer moments\n"
+              << "  --in-memory-optimizer        Keep AdamW moments in RAM (default)\n"
               << "  Compressed sources are streamed sequentially and resume from a cursor.\n"
               << "  --evaluation-every-cycles N   Held-out evaluation frequency (0 disables)\n"
               << "  --validation-file-count N     Held-out files per evaluation\n"
@@ -829,7 +846,7 @@ void print_usage(const char* program) {
               << "  --seed N                      Deterministic source-selection seed\n"
               << "  --workers N                  Worker threads (0 = logical CPUs minus two)\n"
               << "  --max-cpu-usage PCT          Cap the worker-thread budget\n"
-              << "  --model-profile NAME         legacy, context-512, long-context, ambitious, dense-500m-12k, dense-500m-16k, dense-700m-24k, or dense-1b-24k\n"
+              << "  --model-profile NAME         legacy, context-512, long-context, ambitious, dense-500m-12k, dense-500m-16k, dense-700m-12k, dense-700m-24k, dense-750m-16k, or dense-1b-24k\n"
               << "  --no-compressed               Ignore .bz2/.gz/.xz sources\n"
               << "  --help                        Show this help\n";
 }
@@ -862,6 +879,15 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                 options.checkpoint_path.clear();
                 continue;
             }
+            if (argument == "--stream-optimizer-state") {
+                options.stream_optimizer_state = true;
+                continue;
+            }
+            if (argument == "--in-memory-optimizer") {
+                options.stream_optimizer_state = false;
+                options.optimizer_state_directory.clear();
+                continue;
+            }
             if (argument == "--model-profile") {
                 options.model_profile = std::string(next_value(index, argument));
                 continue;
@@ -888,6 +914,10 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                 options.log_path = absolute_path(next_value(index, argument));
             } else if (argument == "--formats") {
                 options.formats_path = absolute_path(next_value(index, argument));
+            } else if (argument == "--optimizer-state-directory") {
+                options.optimizer_state_directory =
+                    absolute_path(next_value(index, argument));
+                options.stream_optimizer_state = true;
             } else {
                 std::size_t value = 0U;
                 const std::string_view text = next_value(index, argument);
@@ -939,8 +969,10 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
         std::cerr << "sample-bytes and validation-bytes must be at least 2; window, file, and update limits must be positive\n";
         return false;
     }
-    if (options.max_cpu_usage_percent == 0U || options.max_cpu_usage_percent > 100U) {
-        std::cerr << "max-cpu-usage must be between 1 and 100\n";
+    if (options.max_cpu_usage_percent == 0U ||
+        options.max_cpu_usage_percent > agentari::parallel::hard_max_cpu_usage_percent) {
+        std::cerr << "max-cpu-usage must be between 1 and "
+                  << agentari::parallel::hard_max_cpu_usage_percent << '\n';
         return false;
     }
     if (options.checkpoint_enabled && options.checkpoint_path.empty()) {
@@ -951,6 +983,9 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
     }
     if (options.log_path.empty()) {
         options.log_path = options.run_directory / "trainer.log";
+    }
+    if (options.stream_optimizer_state && options.optimizer_state_directory.empty()) {
+        options.optimizer_state_directory = options.run_directory / "optimizer-state";
     }
     options.formats_path = absolute_path(options.formats_path);
     return true;
@@ -1034,6 +1069,11 @@ int main(int argc, char** argv) {
         }
         if (options.training_window_stride > 0U) {
             trainer_config.window_stride = options.training_window_stride;
+        }
+        if (options.stream_optimizer_state) {
+            trainer_config.optimizer_state_storage =
+                agentari::nn::AdamW::StateStorage::streamed_fp32;
+            trainer_config.optimizer_state_directory = options.optimizer_state_directory;
         }
         agentari::nn::ByteLanguageModel model(std::move(model_config),
                                                std::move(trainer_config));

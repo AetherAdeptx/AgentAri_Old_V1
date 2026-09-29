@@ -65,6 +65,78 @@ float dot_product(const float* left, const float* right, std::size_t count) noex
     return result;
 }
 
+// C += scalar * values. Keeping the output and right-hand slice contiguous
+// lets projection matrices use the cache efficiently without allocating a
+// full transposed copy for every matmul.
+#if defined(__x86_64__) || defined(__i386__)
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2,fma")))
+void scaled_add_avx2_fma(float* output, const float* values, const float scalar,
+                         const std::size_t count) noexcept {
+    const __m256 multiplier = _mm256_set1_ps(scalar);
+    std::size_t index = 0U;
+    for (; index + 8U <= count; index += 8U) {
+        const __m256 destination = _mm256_loadu_ps(output + index);
+        const __m256 source = _mm256_loadu_ps(values + index);
+        _mm256_storeu_ps(output + index, _mm256_fmadd_ps(multiplier, source, destination));
+    }
+    for (; index < count; ++index) {
+        output[index] += scalar * values[index];
+    }
+}
+#endif
+#endif
+
+void scaled_add(float* output, const float* values, const float scalar,
+                const std::size_t count) noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+#if defined(__GNUC__) || defined(__clang__)
+    if (agentari::system::cpu_capabilities().avx2 &&
+        agentari::system::cpu_capabilities().fma) {
+        scaled_add_avx2_fma(output, values, scalar, count);
+        return;
+    }
+#endif
+#endif
+    for (std::size_t index = 0U; index < count; ++index) {
+        output[index] += scalar * values[index];
+    }
+}
+
+void tiled_matmul(const float* left, const float* right, float* output,
+                  const std::size_t rows, const std::size_t inner,
+                  const std::size_t columns) {
+    // 64 x 128 FP32 tiles keep a right-hand block near L1/L2 size while each
+    // worker exclusively owns its output row. This is exact ordinary FP32
+    // GEMM arithmetic, with no model-weight packing or duplicate storage.
+    constexpr std::size_t inner_tile = 64U;
+    constexpr std::size_t column_tile = 128U;
+    parallel::Config parallel_config;
+    parallel_config.grain_size = 1U;
+    // Tiny generation and unit-test projections are faster on the caller
+    // thread; training windows have hundreds of rows and use the pool.
+    parallel_config.minimum_parallel_work = 16U;
+    parallel::parallel_for(0U, rows, [&](const std::size_t row) {
+        float* output_row = output + row * columns;
+        std::fill_n(output_row, columns, 0.0F);
+        const float* left_row = left + row * inner;
+        for (std::size_t column_begin = 0U; column_begin < columns;
+             column_begin += column_tile) {
+            const std::size_t active_columns =
+                std::min(column_tile, columns - column_begin);
+            for (std::size_t inner_begin = 0U; inner_begin < inner;
+                 inner_begin += inner_tile) {
+                const std::size_t inner_end = std::min(inner, inner_begin + inner_tile);
+                for (std::size_t index = inner_begin; index < inner_end; ++index) {
+                    scaled_add(output_row + column_begin,
+                               right + index * columns + column_begin,
+                               left_row[index], active_columns);
+                }
+            }
+        }
+    }, parallel_config);
+}
+
 std::size_t element_count(const Shape& shape) {
     if (shape.empty()) {
         return 1U;
@@ -138,6 +210,22 @@ bool should_track(const Tensor& left, const Tensor& right) {
     return gradients_enabled() && (left.requires_grad() || right.requires_grad());
 }
 
+// Leaf tensors (model parameters and explicit inputs) retain their gradient
+// buffers so callers can inspect or optimise them. Intermediate operation
+// tensors do not need a buffer during the forward pass: a gradient only exists
+// once a downstream operation reaches them during backpropagation. Keeping
+// this allocation lazy prevents every retained activation from carrying a
+// same-sized second FP32 vector.
+void ensure_gradient_storage(detail::TensorImpl& value) {
+    if (value.requires_grad && value.grad.size() != value.data.size()) {
+        value.grad.assign(value.data.size(), 0.0F);
+    }
+}
+
+void release_gradient_storage(detail::TensorImpl& value) {
+    std::vector<float>().swap(value.grad);
+}
+
 void attach_node(Tensor& output,
                  std::vector<std::shared_ptr<detail::TensorImpl>> parents,
                  std::function<void()> backward) {
@@ -150,6 +238,12 @@ void attach_node(Tensor& output,
     node->output = output.internal();
     node->backward = std::move(backward);
     output.internal()->creator = std::move(node);
+
+    // Tensor constructors intentionally create gradients eagerly for leaf
+    // tensors, which keeps the public parameter API simple. Once an operation
+    // has an autograd node it is no longer a leaf, so its forward-pass buffer
+    // can be returned to the heap until backward actually needs it.
+    release_gradient_storage(*output.internal());
 }
 
 bool can_broadcast(const Tensor& source, const Shape& destination_shape) {
@@ -215,7 +309,7 @@ Tensor binary_elementwise(const Tensor& left,
         }, parallel_config);
     }
 
-    Tensor output(output_shape, std::move(output_data), should_track(left, right));
+    Tensor output(output_shape, std::move(output_data), should_track(left, right), false);
     const auto left_impl = left.internal();
     const auto right_impl = right.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
@@ -240,13 +334,27 @@ Tensor binary_elementwise(const Tensor& left,
                                                                    : index % right_impl->shape[0]);
                         const float left_value = left_impl->data[left_index];
                         const float right_value = right_impl->data[right_index];
-                        if (left_impl->requires_grad) {
-                            const float amount = left_derivative(output_gradient, left_value, right_value);
-                            left_impl->grad[left_index] += amount;
-                        }
-                        if (right_impl->requires_grad) {
-                            const float amount = right_derivative(output_gradient, left_value, right_value);
-                            right_impl->grad[right_index] += amount;
+                        if (left_impl == right_impl) {
+                            if (left_impl->requires_grad) {
+                                // x op x has two derivative contributions to
+                                // the same storage. Combining them before the
+                                // write also keeps the parallel equal-shape
+                                // path race-free.
+                                left_impl->grad[left_index] +=
+                                    left_derivative(output_gradient, left_value, right_value) +
+                                    right_derivative(output_gradient, left_value, right_value);
+                            }
+                        } else {
+                            if (left_impl->requires_grad) {
+                                const float amount =
+                                    left_derivative(output_gradient, left_value, right_value);
+                                left_impl->grad[left_index] += amount;
+                            }
+                            if (right_impl->requires_grad) {
+                                const float amount =
+                                    right_derivative(output_gradient, left_value, right_value);
+                                right_impl->grad[right_index] += amount;
+                            }
                         }
                     };
                     if (left_impl->shape == result->shape && right_impl->shape == result->shape) {
@@ -286,7 +394,7 @@ Tensor unary_elementwise(const Tensor& value,
         }, parallel_config);
     }
 
-    Tensor output(value.shape(), std::move(output_data), should_track(value));
+    Tensor output(value.shape(), std::move(output_data), should_track(value), false);
     const auto value_impl = value.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {value_impl}, [value_impl, output_impl, derivative]() {
@@ -328,17 +436,18 @@ bool gradients_enabled() noexcept {
     return gradients_enabled_state;
 }
 
-Tensor::Tensor(Shape shape, float value, bool requires_grad)
+Tensor::Tensor(Shape shape, float value, bool requires_grad, bool allocate_gradient)
     : implementation_(std::make_shared<detail::TensorImpl>()) {
     implementation_->shape = std::move(shape);
     implementation_->data.assign(element_count(implementation_->shape), value);
     implementation_->requires_grad = requires_grad;
-    if (requires_grad) {
+    if (requires_grad && allocate_gradient) {
         implementation_->grad.assign(implementation_->data.size(), 0.0F);
     }
 }
 
-Tensor::Tensor(Shape shape, std::vector<float> values, bool requires_grad)
+Tensor::Tensor(Shape shape, std::vector<float> values, bool requires_grad,
+               bool allocate_gradient)
     : implementation_(std::make_shared<detail::TensorImpl>()) {
     implementation_->shape = std::move(shape);
     const std::size_t expected_count = element_count(implementation_->shape);
@@ -347,7 +456,7 @@ Tensor::Tensor(Shape shape, std::vector<float> values, bool requires_grad)
     }
     implementation_->data = std::move(values);
     implementation_->requires_grad = requires_grad;
-    if (requires_grad) {
+    if (requires_grad && allocate_gradient) {
         implementation_->grad.assign(implementation_->data.size(), 0.0F);
     }
 }
@@ -355,8 +464,8 @@ Tensor::Tensor(Shape shape, std::vector<float> values, bool requires_grad)
 Tensor::Tensor(std::shared_ptr<detail::TensorImpl> implementation)
     : implementation_(std::move(implementation)) {}
 
-Tensor Tensor::scalar(float value, bool requires_grad) {
-    return Tensor(Shape{}, std::vector<float>{value}, requires_grad);
+Tensor Tensor::scalar(float value, bool requires_grad, bool allocate_gradient) {
+    return Tensor(Shape{}, std::vector<float>{value}, requires_grad, allocate_gradient);
 }
 
 Tensor Tensor::zeros(Shape shape, bool requires_grad) {
@@ -487,12 +596,6 @@ void Tensor::backward(const Tensor& gradient) const {
         throw std::invalid_argument("backward gradient must contain only finite values");
     }
 
-    parallel::Config parallel_config;
-    parallel_config.minimum_parallel_work = 2048U;
-    parallel::parallel_for(0U, numel(), [&](std::size_t index) {
-        implementation_->grad[index] += gradient.values()[index];
-    }, parallel_config);
-
     std::vector<std::shared_ptr<detail::TensorImpl>> topology;
     std::unordered_set<const detail::TensorImpl*> visited;
     const std::function<void(const std::shared_ptr<detail::TensorImpl>&)> visit =
@@ -506,12 +609,39 @@ void Tensor::backward(const Tensor& gradient) const {
                 }
             }
             topology.push_back(value);
-        };
+    };
     visit(implementation_);
 
+    // The root can itself be an operation tensor whose forward-pass gradient
+    // was released by attach_node(). Materialize only the root here; all other
+    // gradients are materialized just-in-time as they become parents of a
+    // backpropagation node below.
+    ensure_gradient_storage(*implementation_);
+    parallel::Config parallel_config;
+    parallel_config.minimum_parallel_work = 2048U;
+    parallel::parallel_for(0U, numel(), [&](std::size_t index) {
+        implementation_->grad[index] += gradient.values()[index];
+    }, parallel_config);
+
     for (auto iterator = topology.rbegin(); iterator != topology.rend(); ++iterator) {
-        if ((*iterator)->creator != nullptr && (*iterator)->creator->backward) {
-            (*iterator)->creator->backward();
+        const auto& value = *iterator;
+        if (value->creator != nullptr && value->creator->backward) {
+            // A node reads its own output gradient and writes into its
+            // parents. Allocate the needed buffers at this last possible
+            // moment. Topological reverse order guarantees every contribution
+            // to an intermediate has arrived before its node runs.
+            ensure_gradient_storage(*value);
+            for (const auto& parent : value->creator->parents) {
+                if (parent != nullptr) {
+                    ensure_gradient_storage(*parent);
+                }
+            }
+            value->creator->backward();
+
+            // This is an intermediate by definition (leaves have no creator),
+            // and its gradient has now been fully consumed. Releasing it here
+            // lowers the backward-pass peak without changing any derivative.
+            release_gradient_storage(*value);
         }
     }
 }
@@ -536,7 +666,10 @@ Tensor activation_checkpoint(
     std::vector<float> output_values;
     {
         NoGradGuard no_grad;
-        const Tensor detached_output = function(input.detach());
+        // NoGradGuard already suppresses graph construction. Passing the
+        // original immutable input avoids a full activation-sized deep copy;
+        // the saved output below remains independent of the replay graph.
+        const Tensor detached_output = function(input);
         if (!detached_output.defined()) {
             throw std::runtime_error("activation checkpoint function returned no tensor");
         }
@@ -544,7 +677,7 @@ Tensor activation_checkpoint(
         output_values = detached_output.values();
     }
 
-    Tensor output(output_shape, std::move(output_values), true);
+    Tensor output(output_shape, std::move(output_values), true, false);
     const auto input_impl = input.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {input_impl},
@@ -576,7 +709,7 @@ Tensor Tensor::reshape(Shape new_shape) const {
     if (element_count(new_shape) != numel()) {
         throw std::invalid_argument("reshape must preserve the number of elements");
     }
-    Tensor output(std::move(new_shape), values(), should_track(*this));
+    Tensor output(std::move(new_shape), values(), should_track(*this), false);
     const auto value_impl = implementation_;
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {value_impl}, [value_impl, output_impl]() {
@@ -609,7 +742,7 @@ Tensor Tensor::transpose() const {
         }
     }, parallel_config);
 
-    Tensor output(Shape{columns, rows}, std::move(output_data), should_track(*this));
+    Tensor output(Shape{columns, rows}, std::move(output_data), should_track(*this), false);
     const auto value_impl = implementation_;
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {value_impl}, [value_impl, output_impl, rows, columns]() {
@@ -720,7 +853,6 @@ Tensor matmul(const Tensor& left, const Tensor& right) {
         return first * second;
     };
     const std::size_t output_count = checked_product(rows, columns);
-    const std::size_t transposed_count = checked_product(columns, inner);
     std::vector<float> output_data(output_count, 0.0F);
     bool used_vulkan = false;
     if (tensor_backend() == TensorBackend::vulkan) {
@@ -733,33 +865,11 @@ Tensor matmul(const Tensor& left, const Tensor& right) {
         }
     }
     if (!used_vulkan) {
-        // Transposing once makes each right-hand column contiguous. That lets
-        // the runtime-dispatched dot product use AVX2/FMA on CPUs that expose it.
-        std::vector<float> right_transposed(transposed_count, 0.0F);
-        parallel::Config transpose_config;
-        transpose_config.minimum_parallel_work = 64U;
-        parallel::parallel_for(0U, columns, [&](std::size_t column) {
-            for (std::size_t index = 0U; index < inner; ++index) {
-                right_transposed[column * inner + index] = right.values()[index * columns + column];
-            }
-        }, transpose_config);
-        const kernel::MatrixView<const float> left_view(left.values().data(), rows, inner, inner, 1U);
-        const kernel::MatrixView<const float> right_view(right_transposed.data(), inner, columns, 1U, inner);
-        const kernel::MatrixView<float> output_view(output_data.data(), rows, columns, columns, 1U);
-    struct AvxDotProduct {
-        float operator()(const kernel::MatrixView<const float>& left_view,
-                         const kernel::MatrixView<const float>& right_view,
-                         std::size_t row,
-                         std::size_t column) const noexcept {
-            return dot_product(left_view.data() + row * left_view.row_stride(),
-                               right_view.data() + column * right_view.column_stride(),
-                               left_view.columns());
-        }
-        };
-        kernel::cpu_matmul(left_view, right_view, output_view, AvxDotProduct{});
+        tiled_matmul(left.values().data(), right.values().data(), output_data.data(),
+                     rows, inner, columns);
     }
 
-    Tensor output(Shape{rows, columns}, std::move(output_data), should_track(left, right));
+    Tensor output(Shape{rows, columns}, std::move(output_data), should_track(left, right), false);
     const auto left_impl = left.internal();
     const auto right_impl = right.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
@@ -773,26 +883,24 @@ Tensor matmul(const Tensor& left, const Tensor& right) {
                     gradient_config.minimum_parallel_work = 64U;
                     if (left_impl->requires_grad) {
                         parallel::parallel_for(0U, rows, [&](std::size_t row) {
-                        for (std::size_t index = 0U; index < inner; ++index) {
-                            float amount = 0.0F;
-                            for (std::size_t column = 0U; column < columns; ++column) {
-                                amount += result->grad[row * columns + column] *
-                                          right_impl->data[index * columns + column];
-                            }
+                            const float* output_gradient =
+                                result->grad.data() + row * columns;
+                            for (std::size_t index = 0U; index < inner; ++index) {
+                                const float amount = dot_product(
+                                    output_gradient,
+                                    right_impl->data.data() + index * columns, columns);
                             left_impl->grad[row * inner + index] += amount;
-                        }
+                            }
                         }, gradient_config);
                     }
                     if (right_impl->requires_grad) {
-                        parallel::parallel_for(0U, inner * columns, [&](std::size_t flat_index) {
-                            const std::size_t index = flat_index / columns;
-                            const std::size_t column = flat_index % columns;
-                            float amount = 0.0F;
+                        parallel::parallel_for(0U, inner, [&](std::size_t index) {
+                            float* right_gradient = right_impl->grad.data() + index * columns;
                             for (std::size_t row = 0U; row < rows; ++row) {
-                                amount += left_impl->data[row * inner + index] *
-                                          result->grad[row * columns + column];
+                                scaled_add(right_gradient,
+                                           result->grad.data() + row * columns,
+                                           left_impl->data[row * inner + index], columns);
                             }
-                            right_impl->grad[index * columns + column] += amount;
                         }, gradient_config);
                     }
                 });
@@ -867,7 +975,7 @@ Tensor sum(const Tensor& value) {
                                                static_cast<std::ptrdiff_t>(end), 0.0F);
     }, reduction_config);
     const float result = std::accumulate(partials.begin(), partials.end(), 0.0F);
-    Tensor output = Tensor::scalar(result, should_track(value));
+    Tensor output = Tensor::scalar(result, should_track(value), false);
     const auto value_impl = value.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {value_impl}, [value_impl, output_impl]() {
@@ -925,7 +1033,7 @@ Tensor softmax(const Tensor& value) {
         }
     }, parallel_config);
 
-    Tensor output(value.shape(), std::move(output_data), should_track(value));
+    Tensor output(value.shape(), std::move(output_data), should_track(value), false);
     const auto value_impl = value.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {value_impl}, [value_impl, output_impl, width]() {
@@ -1000,7 +1108,7 @@ Tensor cross_entropy(const Tensor& logits, const std::vector<std::size_t>& targe
     const float loss = std::accumulate(row_losses.begin(), row_losses.end(), 0.0F) /
                        static_cast<float>(batch);
 
-    Tensor output = Tensor::scalar(loss, should_track(logits));
+    Tensor output = Tensor::scalar(loss, should_track(logits), false);
     const auto logits_impl = logits.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {logits_impl},
@@ -1051,7 +1159,8 @@ Tensor embedding(const Tensor& weights, const std::vector<std::size_t>& token_id
         }
     }, parallel_config);
 
-    Tensor output(Shape{token_ids.size(), features}, std::move(output_data), should_track(weights));
+    Tensor output(Shape{token_ids.size(), features}, std::move(output_data),
+                  should_track(weights), false);
     const auto weights_impl = weights.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {weights_impl},
@@ -1099,7 +1208,7 @@ Tensor rms_norm(const Tensor& value, const Tensor& weight, float epsilon) {
         }
     }, parallel_config);
 
-    Tensor output(value.shape(), std::move(output_data), should_track(value, weight));
+    Tensor output(value.shape(), std::move(output_data), should_track(value, weight), false);
     const auto value_impl = value.internal();
     const auto weight_impl = weight.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
@@ -1188,7 +1297,7 @@ Tensor apply_rope(const Tensor& value,
         }
     }, parallel_config);
 
-    Tensor output(value.shape(), std::move(output_data), should_track(value));
+    Tensor output(value.shape(), std::move(output_data), should_track(value), false);
     const auto value_impl = value.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {value_impl}, [value_impl, output_impl, rotary_dimension, theta, position_offset]() {
@@ -1347,7 +1456,7 @@ Tensor scaled_dot_product_attention(const Tensor& query,
                            }, parallel_config);
 
     Tensor output(Shape{batch, query_heads, query_length, value_dimension},
-                  std::move(output_data), should_track(query, key) || should_track(value));
+                  std::move(output_data), should_track(query, key) || should_track(value), false);
     const auto query_impl = query.internal();
     const auto key_impl = key.internal();
     const auto value_impl = value.internal();
@@ -1545,7 +1654,7 @@ Tensor split_attention_heads(const Tensor& value, std::size_t head_count) {
         }
     }, parallel_config);
     Tensor output(Shape{1U, head_count, sequence, features}, std::move(output_data),
-                  should_track(value));
+                  should_track(value), false);
     const auto value_impl = value.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {value_impl}, [value_impl, output_impl, sequence, head_count, features]() {
@@ -1589,7 +1698,8 @@ Tensor merge_attention_heads(const Tensor& value) {
             }
         }
     }, parallel_config);
-    Tensor output(Shape{sequence, heads * features}, std::move(output_data), should_track(value));
+    Tensor output(Shape{sequence, heads * features}, std::move(output_data),
+                  should_track(value), false);
     const auto value_impl = value.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {value_impl}, [value_impl, output_impl, heads, sequence, features]() {

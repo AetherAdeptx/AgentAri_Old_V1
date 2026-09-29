@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Compatibility name: the active console is the single dense 12K model.
 SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+AGENTARI_512_STORAGE_ROOT="${AGENTARI_T7_STORAGE_ROOT:-/var/mnt/T7-AI/GGUF/AgentAri-Data}"
+AGENTARI_512_RUN_ROOT="${AGENTARI_TRAINING_ROOT:-$AGENTARI_512_STORAGE_ROOT/TrainingRuns/dense-750m-16k-512}"
+AGENTARI_512_CHECKPOINT="${AGENTARI_CHECKPOINT:-$AGENTARI_512_RUN_ROOT/byte-transformer-automated.checkpoint}"
+export AGENTARI_TRAINING_ROOT="$AGENTARI_512_RUN_ROOT"
+export AGENTARI_CHECKPOINT="$AGENTARI_512_CHECKPOINT"
+export AGENTARI_TRANSFORMER_PROFILE="${AGENTARI_TRANSFORMER_PROFILE:-dense-750m-16k}"
 exec "$SCRIPT_DIRECTORY/agentari" "$@"

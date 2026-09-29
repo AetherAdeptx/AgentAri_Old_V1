@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -44,6 +45,73 @@ void tensor_math_and_autograd() {
     const Tensor biased = product + bias;
     require_near(biased.at({1U, 0U}), 11.0F, 1.0e-6F, "final-dimension broadcast mismatch");
     require_near(biased.at({1U, 1U}), 10.0F, 1.0e-6F, "final-dimension broadcast mismatch");
+}
+
+void intermediate_gradients_are_lazy_and_released() {
+    using namespace agentari::nn;
+    Tensor input({2U}, std::vector<float>{2.0F, 3.0F}, true);
+    const Tensor intermediate = input * input;
+    require(intermediate.grad_values().empty(),
+            "intermediate tensor retained a forward-pass gradient buffer");
+
+    const Tensor loss = sum(intermediate);
+    loss.backward();
+    require_near(input.grad_values()[0U], 4.0F, 1.0e-6F,
+                 "lazy gradient changed the first derivative");
+    require_near(input.grad_values()[1U], 6.0F, 1.0e-6F,
+                 "lazy gradient changed the second derivative");
+    require(intermediate.grad_values().empty(),
+            "intermediate gradient was not released after backward");
+}
+
+void tiled_matmul_preserves_forward_and_backward_values() {
+    using namespace agentari::nn;
+    constexpr std::size_t rows = 17U;
+    constexpr std::size_t inner = 19U;
+    constexpr std::size_t columns = 23U;
+    std::vector<float> left_values(rows * inner);
+    std::vector<float> right_values(inner * columns);
+    for (std::size_t index = 0U; index < left_values.size(); ++index) {
+        left_values[index] = static_cast<float>(static_cast<int>(index % 11U) - 5) * 0.125F;
+    }
+    for (std::size_t index = 0U; index < right_values.size(); ++index) {
+        right_values[index] = static_cast<float>(static_cast<int>(index % 13U) - 6) * 0.0625F;
+    }
+    Tensor left({rows, inner}, left_values, true);
+    Tensor right({inner, columns}, right_values, true);
+    const Tensor product = matmul(left, right);
+    for (std::size_t row = 0U; row < rows; ++row) {
+        for (std::size_t column = 0U; column < columns; ++column) {
+            float expected = 0.0F;
+            for (std::size_t index = 0U; index < inner; ++index) {
+                expected += left_values[row * inner + index] *
+                            right_values[index * columns + column];
+            }
+            require_near(product.values()[row * columns + column], expected, 1.0e-5F,
+                         "tiled matmul forward value mismatch");
+        }
+    }
+    sum(product).backward();
+    for (std::size_t row = 0U; row < rows; ++row) {
+        for (std::size_t index = 0U; index < inner; ++index) {
+            float expected = 0.0F;
+            for (std::size_t column = 0U; column < columns; ++column) {
+                expected += right_values[index * columns + column];
+            }
+            require_near(left.grad_values()[row * inner + index], expected, 1.0e-5F,
+                         "tiled matmul left gradient mismatch");
+        }
+    }
+    for (std::size_t index = 0U; index < inner; ++index) {
+        for (std::size_t column = 0U; column < columns; ++column) {
+            float expected = 0.0F;
+            for (std::size_t row = 0U; row < rows; ++row) {
+                expected += left_values[row * inner + index];
+            }
+            require_near(right.grad_values()[index * columns + column], expected, 1.0e-5F,
+                         "tiled matmul right gradient mismatch");
+        }
+    }
 }
 
 void policy_matrix_components() {
@@ -268,6 +336,87 @@ void rejects_invalid_tensor_and_optimizer_edges() {
             "AdamW accepted a non-finite optimizer state");
 }
 
+void streamed_adamw_matches_in_memory() {
+    using namespace agentari::nn;
+    const std::filesystem::path state_directory =
+        std::filesystem::temp_directory_path() / "agentari-streamed-adamw-test";
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(state_directory, cleanup_error);
+
+    Tensor memory_parameter({3U}, std::vector<float>{1.0F, -2.0F, 3.0F}, true);
+    Tensor streamed_parameter({3U}, std::vector<float>{1.0F, -2.0F, 3.0F}, true);
+    AdamW memory_optimizer({&memory_parameter}, 1.0e-3F, 0.9F, 0.999F,
+                           1.0e-8F, 0.01F);
+    AdamW streamed_optimizer({&streamed_parameter}, 1.0e-3F, 0.9F, 0.999F,
+                             1.0e-8F, 0.01F,
+                             AdamW::StateStorage::streamed_fp32,
+                             state_directory);
+
+    const std::vector<float> gradient{0.1F, -0.2F, 0.3F};
+    for (std::size_t index = 0U; index < gradient.size(); ++index) {
+        memory_parameter.internal()->grad[index] = gradient[index];
+        streamed_parameter.internal()->grad[index] = gradient[index];
+    }
+    memory_optimizer.step();
+    streamed_optimizer.step();
+    for (std::size_t index = 0U; index < gradient.size(); ++index) {
+        require(memory_parameter.values()[index] == streamed_parameter.values()[index],
+                "streamed AdamW first update changed parameter arithmetic");
+    }
+    require(memory_optimizer.first_moment_copy(0U) == streamed_optimizer.first_moment_copy(0U),
+            "streamed AdamW first moment changed arithmetic");
+    require(memory_optimizer.second_moment_copy(0U) == streamed_optimizer.second_moment_copy(0U),
+            "streamed AdamW second moment changed arithmetic");
+
+    bool rejected_full_snapshot = false;
+    try {
+        (void)streamed_optimizer.state();
+    } catch (const std::logic_error&) {
+        rejected_full_snapshot = true;
+    }
+    require(rejected_full_snapshot,
+            "streamed AdamW unexpectedly materialized a full optimizer snapshot");
+
+    memory_parameter.zero_grad();
+    streamed_parameter.zero_grad();
+    for (std::size_t index = 0U; index < gradient.size(); ++index) {
+        memory_parameter.internal()->grad[index] = gradient[index] * 0.5F;
+        streamed_parameter.internal()->grad[index] = gradient[index] * 0.5F;
+    }
+    memory_optimizer.step();
+    streamed_optimizer.step();
+    require(memory_optimizer.update_count() == streamed_optimizer.update_count(),
+            "streamed AdamW update count diverged");
+    for (std::size_t index = 0U; index < gradient.size(); ++index) {
+        require(memory_parameter.values()[index] == streamed_parameter.values()[index],
+                "streamed AdamW second update changed parameter arithmetic");
+    }
+    std::filesystem::remove_all(state_directory, cleanup_error);
+    require(!cleanup_error, "could not clean streamed AdamW test state");
+}
+
+void fused_gradient_clipping_matches_explicit_clipping() {
+    using namespace agentari::nn;
+    Tensor explicit_parameter({3U}, std::vector<float>{1.0F, -2.0F, 3.0F}, true);
+    Tensor fused_parameter({3U}, std::vector<float>{1.0F, -2.0F, 3.0F}, true);
+    AdamW explicit_optimizer({&explicit_parameter}, 1.0e-3F);
+    AdamW fused_optimizer({&fused_parameter}, 1.0e-3F);
+    const std::vector<float> gradients{3.0F, -4.0F, 12.0F};
+    for (std::size_t index = 0U; index < gradients.size(); ++index) {
+        explicit_parameter.internal()->grad[index] = gradients[index];
+        fused_parameter.internal()->grad[index] = gradients[index];
+    }
+    constexpr float maximum_norm = 2.0F;
+    const float norm = l2_norm({&fused_parameter});
+    clip_grad_norm({&explicit_parameter}, maximum_norm);
+    explicit_optimizer.step();
+    fused_optimizer.step(maximum_norm / norm);
+    for (std::size_t index = 0U; index < gradients.size(); ++index) {
+        require_near(fused_parameter.values()[index], explicit_parameter.values()[index],
+                     1.0e-7F, "fused gradient clipping changed AdamW values");
+    }
+}
+
 void optional_vulkan_tensor_backend() {
     using namespace agentari::nn;
     agentari::gpu::VulkanComputeBackend gpu_backend;
@@ -303,6 +452,8 @@ void optional_vulkan_tensor_backend() {
 int main() {
     try {
         tensor_math_and_autograd();
+        intermediate_gradients_are_lazy_and_released();
+        tiled_matmul_preserves_forward_and_backward_values();
         policy_matrix_components();
         normalization_and_attention();
         memory_efficient_attention_is_exact();
@@ -310,6 +461,8 @@ int main() {
         rejects_non_finite_cross_entropy_input();
         rejects_invalid_generation_sampling_settings();
         rejects_invalid_tensor_and_optimizer_edges();
+        streamed_adamw_matches_in_memory();
+        fused_gradient_clipping_matches_explicit_clipping();
         optional_vulkan_tensor_backend();
         std::cout << "agentari tensor tests passed\n";
         return EXIT_SUCCESS;

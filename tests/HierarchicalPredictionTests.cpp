@@ -864,6 +864,54 @@ void spatial_allocator_rejects_impossible_populations() {
             "spatial lookup indexed outside the grid");
 }
 
+void immutable_capability_budget_and_isometric_scatter() {
+    using namespace agentari::text::hierarchical;
+
+    PredictionNetworkConfig config;
+    config.total_neuron_count = 20000U;
+    config.tokenizer_neuron_count = 4000U;
+    config.neurons_per_layer = 2000U;
+    config.additional_layer_count = 24U;
+    config.min_neurons_per_layer = 1U;
+    config.neuron_mix = agentari::neuron::default_neuron_mix();
+
+    HierarchicalPredictionNetwork first(config);
+    const auto& allocation = first.neuron_mix_allocation();
+    std::size_t configured_specialists = 0U;
+    for (std::size_t index = 0U; index < allocation.entry_count; ++index) {
+        if (allocation.entries[index].isometric_scatter) {
+            configured_specialists += allocation.entries[index].neuron_count;
+        }
+    }
+    require(configured_specialists == 50U,
+            "immutable capabilities did not use exactly 0.25 percent of the total budget");
+
+    std::size_t placed_specialists = 0U;
+    std::vector<bool> specialist_layers(first.spatial_map().layer_count(), false);
+    for (const SpatialNeuron& neuron : first.spatial_map().neurons()) {
+        if (!neuron.isometric_scatter) {
+            continue;
+        }
+        ++placed_specialists;
+        specialist_layers[neuron.layer_id] = true;
+    }
+    const auto occupied_specialist_layers =
+        std::count(specialist_layers.begin(), specialist_layers.end(), true);
+    require(placed_specialists == configured_specialists && occupied_specialist_layers >= 20,
+            "immutable capability cells were not broadly scattered through the 3D layer map: " +
+                std::to_string(placed_specialists) + " cells across " +
+                std::to_string(occupied_specialist_layers) + " layers");
+
+    HierarchicalPredictionNetwork second(config);
+    for (std::size_t index = 0U; index < first.spatial_map().neurons().size(); ++index) {
+        const SpatialNeuron& left = first.spatial_map().neurons()[index];
+        const SpatialNeuron& right = second.spatial_map().neurons()[index];
+        require(left.isometric_scatter == right.isometric_scatter &&
+                    left.coordinate == right.coordinate,
+                "isometric specialist placement was not deterministic");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -881,6 +929,7 @@ int main() {
         worker_local_delta_contract();
         teacher_feedback_contract();
         spatial_allocator_rejects_impossible_populations();
+        immutable_capability_budget_and_isometric_scatter();
         std::cout << "hierarchical prediction tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& exception) {

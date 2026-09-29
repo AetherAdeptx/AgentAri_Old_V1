@@ -258,7 +258,25 @@ TransformerConfig ByteLanguageModel::model_config_for_profile(const std::string_
         config.key_value_head_count = 6U;
         config.feed_forward_dimension = 3072U;
         config.rope_theta = 500'000.0F;
+        config.activation_checkpointing = true;
         config.seed = 0xA17E'2026'0000'5160ULL;
+        return config;
+    }
+    if (profile == "dense-700m-12k") {
+        TransformerConfig config = default_model_config();
+        // Same approximately 700M-parameter body as dense-700m-24k, with a
+        // 12K context ceiling to keep exact FP32 training within this host's
+        // practical memory envelope.
+        config.maximum_sequence_length = 12U * 1024U;
+        config.model_dimension = 1792U;
+        config.layer_count = 26U;
+        config.attention_head_count = 28U;
+        config.key_value_head_count = 7U;
+        config.feed_forward_dimension = 3584U;
+        config.rope_theta = 500'000.0F;
+        config.qk_normalization = true;
+        config.activation_checkpointing = true;
+        config.seed = 0xA17E'2026'0000'7120ULL;
         return config;
     }
     if (profile == "dense-700m-24k") {
@@ -271,6 +289,23 @@ TransformerConfig ByteLanguageModel::model_config_for_profile(const std::string_
         config.feed_forward_dimension = 3584U;
         config.rope_theta = 1'000'000.0F;
         config.seed = 0xA17E'2026'0000'7240ULL;
+        return config;
+    }
+    if (profile == "dense-750m-16k") {
+        TransformerConfig config = default_model_config();
+        // Approximately 750M parameters: 27 layers at width 1792 with a
+        // 3648-wide SwiGLU feed-forward path. This is a distinct checkpoint
+        // shape from both the 500M/16K and 700M/24K experiments.
+        config.maximum_sequence_length = 16U * 1024U;
+        config.model_dimension = 1792U;
+        config.layer_count = 27U;
+        config.attention_head_count = 28U;
+        config.key_value_head_count = 7U;
+        config.feed_forward_dimension = 3648U;
+        config.rope_theta = 1'000'000.0F;
+        config.qk_normalization = true;
+        config.activation_checkpointing = true;
+        config.seed = 0xA17E'2026'0000'7516ULL;
         return config;
     }
     if (profile == "dense-1b-24k") {
@@ -351,6 +386,17 @@ TrainerConfig ByteLanguageModel::trainer_config_for_profile(const std::string_vi
         config.gradient_clip_norm = 0.6F;
         return config;
     }
+    if (profile == "dense-700m-12k") {
+        TrainerConfig config = default_trainer_config();
+        config.batch_size = 1U;
+        config.maximum_sequence_length = 12U * 1024U;
+        config.window_stride = 6U * 1024U;
+        config.learning_rate = 4.0e-5F;
+        config.minimum_learning_rate = 1.0e-6F;
+        config.warmup_updates = 1'500U;
+        config.gradient_clip_norm = 0.5F;
+        return config;
+    }
     if (profile == "dense-700m-24k") {
         TrainerConfig config = default_trainer_config();
         config.batch_size = 1U;
@@ -359,6 +405,17 @@ TrainerConfig ByteLanguageModel::trainer_config_for_profile(const std::string_vi
         config.learning_rate = 4.0e-5F;
         config.minimum_learning_rate = 1.0e-6F;
         config.warmup_updates = 2'000U;
+        config.gradient_clip_norm = 0.5F;
+        return config;
+    }
+    if (profile == "dense-750m-16k") {
+        TrainerConfig config = default_trainer_config();
+        config.batch_size = 1U;
+        config.maximum_sequence_length = 16U * 1024U;
+        config.window_stride = 8U * 1024U;
+        config.learning_rate = 4.0e-5F;
+        config.minimum_learning_rate = 1.0e-6F;
+        config.warmup_updates = 1'500U;
         config.gradient_clip_norm = 0.5F;
         return config;
     }

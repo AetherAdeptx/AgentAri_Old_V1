@@ -56,6 +56,43 @@ struct GpuCapabilities {
     bool vulkan_candidate{false};
 };
 
+// A live host-RAM snapshot for admission control. Optional GPU paths use this
+// to fall back before they pressure the desktop into swap.
+struct HostMemoryCapabilities {
+    std::size_t total_bytes{0U};
+    std::size_t available_bytes{0U};
+};
+
+inline std::size_t kibibytes_to_bytes(const std::uint64_t kibibytes) noexcept {
+    constexpr std::uint64_t kibibyte = 1024U;
+    if (kibibytes > std::numeric_limits<std::size_t>::max() / kibibyte) {
+        return std::numeric_limits<std::size_t>::max();
+    }
+    return static_cast<std::size_t>(kibibytes * kibibyte);
+}
+
+inline HostMemoryCapabilities detect_host_memory_capabilities() noexcept {
+    HostMemoryCapabilities result;
+#if defined(__linux__)
+    try {
+        std::ifstream input("/proc/meminfo");
+        std::string key;
+        std::uint64_t value = 0U;
+        std::string unit;
+        while (input >> key >> value >> unit) {
+            if (key == "MemTotal:") {
+                result.total_bytes = kibibytes_to_bytes(value);
+            } else if (key == "MemAvailable:") {
+                result.available_bytes = kibibytes_to_bytes(value);
+            }
+        }
+    } catch (...) {
+        // Restricted containers remain CPU-only capable.
+    }
+#endif
+    return result;
+}
+
 inline std::size_t detect_usable_processors(std::size_t fallback) noexcept {
 #if defined(__linux__)
     cpu_set_t set;
@@ -196,6 +233,10 @@ inline const CpuCapabilities& cpu_capabilities() noexcept {
 inline const GpuCapabilities& gpu_capabilities() noexcept {
     static const GpuCapabilities capabilities = detect_gpu_capabilities();
     return capabilities;
+}
+
+inline HostMemoryCapabilities host_memory_capabilities() noexcept {
+    return detect_host_memory_capabilities();
 }
 
 inline const char* simd_name(SimdLevel level) noexcept {

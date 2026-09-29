@@ -64,7 +64,7 @@ struct ConsoleOptions {
     std::size_t neurons{56000U};
     std::size_t tokenizer_neurons{8000U};
     std::size_t workers{0U};
-    std::size_t max_cpu_usage_percent{100U};
+    std::size_t max_cpu_usage_percent{agentari::parallel::hard_max_cpu_usage_percent};
     std::size_t max_gpu_usage_percent{100U};
     std::string log_path{"agentari-console.log"};
     std::string state_path{"agentari-console-state.txt"};
@@ -242,8 +242,9 @@ bool stdin_is_terminal() noexcept {
 std::string lowercase_extension(const std::filesystem::path& path) {
     std::string extension = path.extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
-                   [](const unsigned char value) {
-                       return static_cast<char>(std::tolower(value));
+                   [](const char character) {
+                       return static_cast<char>(std::tolower(
+                           static_cast<unsigned char>(character)));
                    });
     return extension;
 }
@@ -267,8 +268,9 @@ std::vector<std::string> custom_training_extensions(
             extension.insert(extension.begin(), '.');
         }
         std::transform(extension.begin(), extension.end(), extension.begin(),
-                       [](const unsigned char value) {
-                           return static_cast<char>(std::tolower(value));
+                       [](const char character) {
+                           return static_cast<char>(std::tolower(
+                               static_cast<unsigned char>(character)));
                        });
         if (!extension.empty()) {
             extensions.push_back(std::move(extension));
@@ -307,7 +309,7 @@ void print_usage(const char* program) {
               << "  --data-directory PATH          Workspace/state root\n"
               << "  --transformer-data-directory PATH  Byte-model source directory\n"
               << "  --transformer-checkpoint PATH      Byte-model checkpoint\n"
-              << "  --transformer-profile NAME         legacy, context-512, long-context, ambitious, dense-500m-12k, dense-500m-16k, dense-700m-24k, or dense-1b-24k\n"
+              << "  --transformer-profile NAME         legacy, context-512, long-context, ambitious, dense-500m-12k, dense-500m-16k, dense-700m-12k, dense-700m-24k, dense-750m-16k, or dense-1b-24k\n"
               << "  --transformer-updates N             Default bounded updates\n"
               << "  --transformer-bytes-per-file N     Source bytes per file\n"
               << "  --transformer-windows-per-file N   Windows sampled per file\n"
@@ -327,12 +329,13 @@ void print_usage(const char* program) {
               << "  --color-scheme 1..8            Bright ANSI palette\n"
               << "  --no-prompt                    Read commands from stdin without a prompt\n"
               << "  --no-color                     Disable ANSI colors\n"
+              << "  --list-neuron-types            List compiled immutable capability types\n"
               << "  --resume-state                 Compatibility alias for --persistence\n"
               << "\nNetwork options:\n"
               << "  --total-neurons N              General network budget\n"
               << "  --tokenizer-neurons N          Fixed tokenizer budget\n"
               << "  --workers N                    Worker threads (0 = automatic)\n"
-              << "  --max-cpu-usage PCT            CPU worker budget\n"
+              << "  --max-cpu-usage PCT            CPU worker budget (1..90 hard cap)\n"
               << "  --max-gpu-usage PCT            GPU budget (recorded until backend use)\n"
               << "  --log PATH                     Transient diagnostic log\n"
               << "  --state PATH                   Override the chat state journal\n\n"
@@ -359,6 +362,8 @@ void print_usage(const char* program) {
               << "  /state                        Show network, tokenizer, and layer state\n"
               << "  /context                      Show the current recent-word context\n"
               << "  /memory-db                   Show the opt-in memory database status\n"
+              << "  /neurons                     List compiled immutable capability types\n"
+              << "  /cpu [PCT]                   Show or set this console's CPU budget (1..90)\n"
               << "  /save                         Flush the readable state journal\n"
               << "  /quit                         End the session\n\n"
               << "Plain text is treated as /chat TEXT. Use /learn TEXT for explicit tokenizer learning.\n"
@@ -366,6 +371,17 @@ void print_usage(const char* program) {
               << "In a terminal, a/z or Up/Down scroll output, Ctrl-P cycles palettes, Ctrl-R cycles\n"
               << "reasoning levels, and /search TEXT filters it. Ctrl-X cancels a task;\n"
               << "Ctrl-C saves, closes the application, and returns to the shell.\n";
+}
+
+void print_functional_neuron_catalog() {
+    std::cout << "Immutable capability catalog (numeric id -> fixed 16-float call slots)\n";
+    std::cout << "Normal passes are pass-through; non-hot calls require an explicit router/tool.\n";
+    for (const auto& descriptor : agentari::neuron::functional_neuron_catalog()) {
+        std::cout << "  [" << descriptor.id << "] " << descriptor.name
+                  << " | " << descriptor.category
+                  << " | " << (descriptor.hot_path ? "hot numeric" : "explicit only")
+                  << " | " << descriptor.summary << '\n';
+    }
 }
 
 bool parse_size(const std::string_view value, std::size_t& result) {
@@ -423,7 +439,8 @@ std::filesystem::path resolve_path(const std::string_view value,
 std::string sanitize_component(std::string value, const std::string_view fallback) {
     std::string result;
     result.reserve(std::min<std::size_t>(value.size(), 64U));
-    for (const unsigned char character : value) {
+    for (const char byte : value) {
+        const auto character = static_cast<unsigned char>(byte);
         if (std::isalnum(character) != 0 || character == '_' || character == '-' ||
             character == '.') {
             result.push_back(static_cast<char>(character));
@@ -497,9 +514,11 @@ bool apply_config_setting(ConsoleOptions& options,
         if (value != "legacy" && value != "context-512" &&
             value != "long-context" && value != "ambitious" &&
             value != "dense-500m-12k" && value != "dense-500m-16k" &&
+            value != "dense-700m-12k" &&
             value != "dense-700m-24k" &&
+            value != "dense-750m-16k" &&
             value != "dense-1b-24k") {
-            error = "transformer_profile must be legacy, context-512, long-context, ambitious, dense-500m-12k, dense-500m-16k, dense-700m-24k, or dense-1b-24k";
+            error = "transformer_profile must be legacy, context-512, long-context, ambitious, dense-500m-12k, dense-500m-16k, dense-700m-12k, dense-700m-24k, dense-750m-16k, or dense-1b-24k";
             return false;
         }
         options.transformer_profile = std::string(value);
@@ -534,8 +553,9 @@ bool apply_config_setting(ConsoleOptions& options,
             return false;
         }
         if ((key == "max_cpu_usage" || key == "max_cpu_usage_percent") &&
-            (parsed == 0U || parsed > 100U)) {
-            error = "max_cpu_usage must be between 1 and 100";
+            (parsed == 0U || parsed > agentari::parallel::hard_max_cpu_usage_percent)) {
+            error = "max_cpu_usage must be between 1 and " +
+                    std::to_string(agentari::parallel::hard_max_cpu_usage_percent);
             return false;
         }
         if ((key == "max_gpu_usage" || key == "max_gpu_usage_percent") &&
@@ -1387,8 +1407,8 @@ private:
     struct Chunk final {
         std::filesystem::path path;
         std::filesystem::path stored_path;
-        std::size_t offset;
-        std::size_t order;
+        std::size_t offset{};
+        std::size_t order{};
     };
 
     static constexpr std::size_t maximum_source_bytes = 8U * 1024U * 1024U;
@@ -1397,8 +1417,8 @@ private:
 
     static std::string lowercase(const std::string_view text) {
         std::string result(text);
-        std::transform(result.begin(), result.end(), result.begin(), [](const unsigned char value) {
-            return static_cast<char>(std::tolower(value));
+        std::transform(result.begin(), result.end(), result.begin(), [](const char character) {
+            return static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
         });
         return result;
     }
@@ -1406,7 +1426,8 @@ private:
     static std::vector<std::string> words(const std::string_view text) {
         std::vector<std::string> result;
         std::string word;
-        for (const unsigned char value : text) {
+        for (const char character : text) {
+            const auto value = static_cast<unsigned char>(character);
             if (std::isalnum(value) || value == '_') {
                 word.push_back(static_cast<char>(std::tolower(value)));
             } else if (word.size() >= 2U) {
@@ -1873,6 +1894,8 @@ private:
                   << " | model="
                   << (checkpoint_available ? "ready" : "untrained")
                   << " | output=" << output_history_.size()
+                  << " | cpu=" << agentari::parallel::max_cpu_usage_percent() << "%"
+                  << " workers=" << agentari::parallel::default_worker_count()
                   << " | Ctrl-X stop, Ctrl-C exit";
         if (!search_query_.empty()) {
             std::cout << " | search=\"" << search_query_ << '"';
@@ -2482,6 +2505,38 @@ private:
                   << options_.state_path << '\n';
     }
 
+    bool configure_cpu_budget(const std::string_view argument) {
+        const std::string_view value = trim(argument);
+        const auto& topology = agentari::system::cpu_capabilities().topology;
+        if (value.empty()) {
+            append_output("  cpu budget=" +
+                          std::to_string(agentari::parallel::max_cpu_usage_percent()) +
+                          "% hard_cap=" +
+                          std::to_string(agentari::parallel::hard_max_cpu_usage_percent) +
+                          "% logical/usable=" +
+                          std::to_string(topology.logical_processors) + "/" +
+                          std::to_string(topology.usable_processors) + " workers=" +
+                          std::to_string(agentari::parallel::default_worker_count()) + "\n");
+            return true;
+        }
+        std::size_t percent = 0U;
+        if (!parse_size(value, percent) || percent == 0U ||
+            percent > agentari::parallel::hard_max_cpu_usage_percent) {
+            append_output("  cpu budget must be an integer from 1 to " +
+                          std::to_string(agentari::parallel::hard_max_cpu_usage_percent) + "%\n");
+            return true;
+        }
+        options_.max_cpu_usage_percent = percent;
+        agentari::parallel::set_max_cpu_usage_percent(percent);
+        append_output("  cpu budget set to " + std::to_string(percent) + "% -> " +
+                      std::to_string(agentari::parallel::default_worker_count()) +
+                      " automatic worker(s)\n");
+        log_.info("cpu_budget=" + std::to_string(percent) +
+                  " effective_workers=" +
+                  std::to_string(agentari::parallel::default_worker_count()));
+        return true;
+    }
+
     bool handle_line(const std::string_view line) {
         if (line.find('\x18') != std::string_view::npos) {
             cancel_requested_.store(false, std::memory_order_release);
@@ -2513,6 +2568,13 @@ private:
         if (line == "/memory-db") {
             print_memory_database();
             return true;
+        }
+        if (line == "/neurons") {
+            print_functional_neuron_catalog();
+            return true;
+        }
+        if (command_is(line, "/cpu")) {
+            return configure_cpu_budget(command_argument(line, "/cpu"));
         }
         if (line == "/save") {
             save_state_now();
@@ -3345,6 +3407,10 @@ int main(int argc, char* argv[]) {
         const std::string_view argument(argv[index]);
         if (argument == "--help") {
             print_usage(argv[0]);
+            return 0;
+        }
+        if (argument == "--list-neuron-types") {
+            print_functional_neuron_catalog();
             return 0;
         }
         if (argument == "--no-prompt") {

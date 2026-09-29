@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
 SOURCE_ROOT="${AGENTARI_SOURCE_STORAGE_ROOT:-/var/mnt/Storage/AI-Data/AgentAri}"
 T7_MOUNT_ROOT="${AGENTARI_T7_MOUNT_ROOT:-/var/mnt/T7-AI}"
 T7_STORAGE_ROOT="${AGENTARI_T7_STORAGE_ROOT:-$T7_MOUNT_ROOT/GGUF/AgentAri-Data}"

@@ -44,6 +44,10 @@ namespace agentari::bits {
                             value < (std::uint64_t{1U} << width));
 }
 
+[[nodiscard]] constexpr std::uint8_t bit_mask(const std::size_t bit) noexcept {
+    return static_cast<std::uint8_t>(std::uint16_t{1U} << (bit % 8U));
+}
+
 class BitWriter {
 public:
     void write(std::uint64_t value, unsigned width) {
@@ -57,7 +61,7 @@ public:
             if ((value & (std::uint64_t{1U} << bit)) != 0U) {
                 const std::size_t offset = bit_count_ + bit;
                 bytes_[offset / 8U] |=
-                    static_cast<std::byte>(std::uint8_t{1U} << (offset % 8U));
+                    static_cast<std::byte>(bit_mask(offset));
             }
         }
         bit_count_ = new_bit_count;
@@ -103,7 +107,7 @@ public:
         for (unsigned bit = 0U; bit < width; ++bit) {
             const std::size_t offset = bit_offset_ + bit;
             const std::uint8_t byte = std::to_integer<std::uint8_t>(bytes_[offset / 8U]);
-            if ((byte & (std::uint8_t{1U} << (offset % 8U))) != 0U) {
+            if ((byte & bit_mask(offset)) != 0U) {
                 result |= std::uint64_t{1U} << bit;
             }
         }
@@ -141,7 +145,7 @@ public:
         for (unsigned bit = 0U; bit < width_; ++bit) {
             const std::size_t byte_offset = (offset + bit) / 8U;
             const std::byte mask = static_cast<std::byte>(
-                std::uint8_t{1U} << ((offset + bit) % 8U));
+                bit_mask(offset + bit));
             if ((value & (std::uint64_t{1U} << bit)) != 0U) {
                 bytes_[byte_offset] |= mask;
             } else {
@@ -157,7 +161,7 @@ public:
         for (unsigned bit = 0U; bit < width_; ++bit) {
             const std::uint8_t byte = std::to_integer<std::uint8_t>(
                 bytes_[(offset + bit) / 8U]);
-            if ((byte & (std::uint8_t{1U} << ((offset + bit) % 8U))) != 0U) {
+            if ((byte & bit_mask(offset + bit)) != 0U) {
                 result |= std::uint64_t{1U} << bit;
             }
         }
@@ -282,7 +286,7 @@ private:
             Block& block = blocks_[offset / (AlignmentBytes * 8U)];
             const std::size_t block_bit = offset % (AlignmentBytes * 8U);
             const std::size_t byte = block_bit / 8U;
-            const std::uint8_t mask = std::uint8_t{1U} << (block_bit % 8U);
+            const std::uint8_t mask = bit_mask(block_bit);
             std::uint8_t current = std::to_integer<std::uint8_t>(block.bytes[byte]);
             if ((value & (std::uint64_t{1U} << bit)) != 0U) {
                 current = static_cast<std::uint8_t>(current | mask);
@@ -301,7 +305,7 @@ private:
             const std::size_t block_bit = offset % (AlignmentBytes * 8U);
             const std::uint8_t current = std::to_integer<std::uint8_t>(
                 block.bytes[block_bit / 8U]);
-            if ((current & (std::uint8_t{1U} << (block_bit % 8U))) != 0U) {
+            if ((current & bit_mask(block_bit)) != 0U) {
                 result |= std::uint64_t{1U} << bit;
             }
         }

@@ -78,13 +78,13 @@ priority, writes an inventory, and only creates the T7 ready marker after the
 training file count matches. If the T7 reports filesystem errors, repair it
 while unmounted before rerunning the sync command.
 
-The start command defaults to the 502.1M-parameter `dense-500m-12k` profile, resumes the
+The start command defaults to the approximately 700M `dense-700m-12k` profile, resumes the
 checkpoint in that profile's own run directory (or an explicit
 `AGENTARI_TRAIN_CHECKPOINT`), samples continuously, and writes
 status/log files under the active storage root:
 
 ```text
-/var/mnt/T7-AI/GGUF/AgentAri-Data/TrainingRuns/dense-500m-12k/
+/var/mnt/T7-AI/GGUF/AgentAri-Data/TrainingRuns/dense-700m-12k/
 ```
 
 Stopping waits for a safe optimizer-update boundary. The checkpoint is kept,
@@ -143,8 +143,10 @@ behavior.
 
 Checkpoint V2 stores FP32 values as four-byte little-endian data and streams
 model/optimizer tensors during save and load. V1 checkpoints remain readable.
-For the 502.1M model, checkpointing is intentionally periodic and always occurs
-again after a graceful stop rather than after every sample.
+For the dense profiles, checkpointing is intentionally periodic and always
+occurs again after a graceful stop rather than after every sample. A checkpoint
+stores model and optimizer state; it does not yet store a complete
+without-replacement corpus cursor.
 
 Each sampled Wikipedia block is also appended losslessly to
 `wikipedia-rag.bin` with its original archive path and decompressed byte offset.

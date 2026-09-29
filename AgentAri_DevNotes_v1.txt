@@ -214,7 +214,7 @@ The configured hierarchical build is:
   cmake --build build-hierarchical --parallel 2
   ctest --test-dir build-hierarchical --output-on-failure
 
-The current suite has six passing tests, including tensor, tokenizer,
+The historical suite had six passing tests, including tensor, tokenizer,
 hierarchical tokenizer, hierarchical prediction/spatial map, system, and
 agent-worker tests. The spatial test uses a 10,000-neuron global budget and a
 16-neuron minimum floor to verify exact scaling, spatial allocation, direct
@@ -512,8 +512,34 @@ adds operational state/worker diagnostics. No hidden chain-of-thought is
 stored or displayed.
 
 Verification for this refresh: the Code::Blocks CMake build succeeds; the
-existing six-test suite remains green; a fresh scripted console run prints its
+the six-test suite present at that time remains green; a fresh scripted console run prints its
 captured command output; a persistent run reloads its network step and
 vocabulary; a non-persistent rerun starts at step zero; workspace/chat files
 and optional output dumps are created in the requested data directory; and
 learning level zero leaves the state journal without a learned record.
+
+Maintenance update — 2026-09-29
+--------------------------------
+
+The older sections above describe their original snapshots. The current
+source documentation is consolidated in README.md and docs/MASTER_TODO.md;
+the practical command and source sheets are docs/TRAINING_CHEATSHEET.md,
+docs/SOURCE_CODE_CHEATSHEET.md, and docs/MODEL_USAGE_GUIDE.md.
+
+Current verification for the maintained tree:
+
+  cmake --build build-agentari -j 8
+  ctest --test-dir build-agentari --output-on-failure
+
+All nine registered tests pass. The tensor test also completed a quiet
+Valgrind leak check with no reported definite leaks. Recent compute work added
+tiled CPU matmul, AVX2/FMA dispatch with a portable fallback, lazy gradient
+allocation, fused gradient clipping in AdamW, safer update-boundary gradient
+clearing, and persistent worker-aware scheduling. Vulkan remains an optional
+selected-kernel backend rather than a full Transformer training backend.
+
+The active automated-training default is approximately 700M parameters with a
+12K model capacity (`dense-700m-12k`), using shorter micro-sequences by
+default. This is a profile and capacity description, not a claim of
+ChatGPT-level quality or proof that a full 12K FP32 training window fits in
+memory.

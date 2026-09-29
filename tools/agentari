@@ -7,6 +7,7 @@ AGENTARI_T7_STORAGE_ROOT="${AGENTARI_T7_STORAGE_ROOT:-/var/mnt/T7-AI/GGUF/AgentA
 AGENTARI_T7_PRIMARY_ROOT="${AGENTARI_T7_PRIMARY_ROOT:-/var/mnt/T7-AI/AgentAri}"
 AGENTARI_TRAIN_CONTROL_ROOT="${AGENTARI_TRAIN_CONTROL_ROOT:-$PROJECT_ROOT/data/training-control}"
 AGENTARI_ACTIVE_RUN_FILE="$AGENTARI_TRAIN_CONTROL_ROOT/active-run.env"
+AGENTARI_TRANSFORMER_PROFILE="${AGENTARI_TRANSFORMER_PROFILE:-dense-700m-12k}"
 
 active_training_root() {
     [[ -r "$AGENTARI_ACTIVE_RUN_FILE" ]] || return 0
@@ -46,13 +47,13 @@ elif [[ -n "$AGENTARI_ACTIVE_TRAINING_ROOT" ]]; then
 elif path_is_mounted_t7 "$AGENTARI_T7_PRIMARY_ROOT"; then
     # Keep the console paired with the T7-backed default trainer when it is
     # connected. The internal copy remains a fallback.
-    TRAINING_ROOT="$AGENTARI_T7_PRIMARY_ROOT/TrainingRuns/dense-500m-12k"
+    TRAINING_ROOT="$AGENTARI_T7_PRIMARY_ROOT/TrainingRuns/$AGENTARI_TRANSFORMER_PROFILE"
 elif path_is_mounted_t7 "$AGENTARI_T7_STORAGE_ROOT"; then
-    TRAINING_ROOT="$AGENTARI_T7_STORAGE_ROOT/TrainingRuns/dense-500m-12k"
+    TRAINING_ROOT="$AGENTARI_T7_STORAGE_ROOT/TrainingRuns/$AGENTARI_TRANSFORMER_PROFILE"
 elif [[ -d /var/mnt/Storage/AI-Data/AgentAri/TrainingRuns ]]; then
     # Keep the regular console paired with the current default training
     # profile. Searching every run can select a shape-incompatible checkpoint.
-    TRAINING_ROOT=/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/dense-500m-12k
+    TRAINING_ROOT="/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/$AGENTARI_TRANSFORMER_PROFILE"
 else
     TRAINING_ROOT="$PROJECT_ROOT/data/offline-storage/TrainingRuns"
 fi
@@ -94,8 +95,6 @@ fi
 AGENTARI_CHECKPOINT="${AGENTARI_CHECKPOINT:-$(latest_checkpoint)}"
 AGENTARI_SOURCE_DIRECTORY="${AGENTARI_SOURCE_DIRECTORY:-$(latest_source_directory)}"
 AGENTARI_DATA_DIRECTORY="${AGENTARI_DATA_DIRECTORY:-}"
-AGENTARI_TRANSFORMER_PROFILE="${AGENTARI_TRANSFORMER_PROFILE:-dense-500m-12k}"
-
 if [[ -z "$AGENTARI_DATA_DIRECTORY" && -n "$AGENTARI_CHECKPOINT" ]]; then
     AGENTARI_DATA_DIRECTORY="$(dirname "$AGENTARI_CHECKPOINT")"
 fi

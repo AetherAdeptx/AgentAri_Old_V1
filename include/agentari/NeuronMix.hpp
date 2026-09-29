@@ -72,6 +72,10 @@ struct NeuronMixEntry {
     // Custom classes provide this factory. Built-in entries receive one
     // automatically; an empty factory falls back to a base Neuron instance.
     NeuronFactory factory{};
+    // Immutable capability cells may request a separate isometric placement
+    // pass. This is opt-in so a user-defined learned custom class keeps the
+    // normal allocation ordering unless it explicitly asks to be scattered.
+    bool isometric_scatter{false};
 };
 
 struct NeuronMixAllocationEntry {
@@ -85,15 +89,17 @@ struct NeuronMixAllocationEntry {
     float fill_percent{0.0F};
     std::uint32_t layer_id{neuron_any_layer};
     std::size_t neuron_count{0U};
+    bool isometric_scatter{false};
 };
 
 struct NeuronPlacement {
     std::uint32_t number{0U};
     NeuronType type{NeuronType::basic};
     std::uint32_t layer_id{0U};
+    bool isometric_scatter{false};
 };
 
-inline constexpr std::size_t max_neuron_mix_entries = 16U;
+inline constexpr std::size_t max_neuron_mix_entries = 32U;
 
 struct NeuronMixAllocation {
     std::array<NeuronMixAllocationEntry, max_neuron_mix_entries> entries{};
@@ -175,7 +181,8 @@ struct NeuronMixConfig {
     template <typename CustomNeuron>
     void add_custom_percentage(std::string type_name,
                                const float fill_percent,
-                               const std::uint32_t layer_id = neuron_any_layer) {
+                               const std::uint32_t layer_id = neuron_any_layer,
+                               const bool isometric_scatter = false) {
         static_assert(std::is_base_of_v<Neuron, CustomNeuron>,
                       "custom neurons must inherit from agentari::neuron::Neuron");
         static_assert(std::is_constructible_v<CustomNeuron, std::uint64_t>,
@@ -190,13 +197,15 @@ struct NeuronMixConfig {
             .factory = [](const std::uint64_t seed) {
                 return std::make_unique<CustomNeuron>(seed);
             },
+            .isometric_scatter = isometric_scatter,
         });
     }
 
     template <typename CustomNeuron>
     void add_custom_fixed(std::string type_name,
                           const std::size_t count,
-                          const std::uint32_t layer_id = neuron_any_layer) {
+                          const std::uint32_t layer_id = neuron_any_layer,
+                          const bool isometric_scatter = false) {
         static_assert(std::is_base_of_v<Neuron, CustomNeuron>,
                       "custom neurons must inherit from agentari::neuron::Neuron");
         static_assert(std::is_constructible_v<CustomNeuron, std::uint64_t>,
@@ -211,6 +220,7 @@ struct NeuronMixConfig {
             .factory = [](const std::uint64_t seed) {
                 return std::make_unique<CustomNeuron>(seed);
             },
+            .isometric_scatter = isometric_scatter,
         });
     }
 
@@ -374,6 +384,7 @@ private:
                 .fixed_count = entries[index].fixed_count,
                 .fill_percent = entries[index].fill_percent,
                 .layer_id = entries[index].layer_id,
+                .isometric_scatter = entries[index].isometric_scatter,
             };
         }
 
@@ -430,6 +441,7 @@ private:
                     .number = allocation.entries[entry_index].number,
                     .type = allocation.entries[entry_index].type,
                     .layer_id = static_cast<std::uint32_t>(layer),
+                    .isometric_scatter = allocation.entries[entry_index].isometric_scatter,
                 });
             };
 
@@ -464,10 +476,11 @@ private:
             }
         };
 
-        auto assign_entry = [&](const std::size_t entry_index, const std::size_t count) {
-            add_count(entry_index, count);
-            append_to_layer(entry_index, count, entries[entry_index].layer_id);
-        };
+        // Compute every count before reserving a physical layer. This lets a
+        // small isometric capability bank reserve cells across the complete
+        // actual network rather than being squeezed into whatever capacity
+        // remains after large learned families have filled it.
+        std::array<std::size_t, max_neuron_mix_entries> entry_counts{};
 
         // Fixed, layer-biased entries always reserve their cells first.
         for (std::size_t index = 0U; index < entry_count; ++index) {
@@ -478,7 +491,8 @@ private:
                     throw std::invalid_argument(
                         "fixed neuron assignments exceed Total_Neuron_Count");
                 }
-                assign_entry(index, entries[index].fixed_count);
+                add_count(index, entries[index].fixed_count);
+                entry_counts[index] += entries[index].fixed_count;
             }
         }
         // Then place unbound fixed entries using a symmetric center-out order.
@@ -490,7 +504,8 @@ private:
                     throw std::invalid_argument(
                         "fixed neuron assignments exceed Total_Neuron_Count");
                 }
-                assign_entry(index, entries[index].fixed_count);
+                add_count(index, entries[index].fixed_count);
+                entry_counts[index] += entries[index].fixed_count;
             }
         }
 
@@ -507,7 +522,8 @@ private:
             const std::size_t floor_count =
                 static_cast<std::size_t>(std::floor(exact));
             remainders[index] = exact - static_cast<long double>(floor_count);
-            assign_entry(index, floor_count);
+            add_count(index, floor_count);
+            entry_counts[index] += floor_count;
             percentage_assigned += floor_count;
         }
 
@@ -525,8 +541,39 @@ private:
                         "a complete neuron mix has no percentage entries");
                 }
                 remainders[best] = -1.0L;
-                assign_entry(best, 1U);
+                add_count(best, 1U);
+                ++entry_counts[best];
                 ++percentage_assigned;
+            }
+        }
+
+        // Scatter-specialists reserve their coordinate candidates first and
+        // are later physically interleaved by SpatialNeuronMap. This ensures
+        // the 0.25% total is distributed across the real 3D map at creation.
+        for (std::size_t index = 0U; index < entry_count; ++index) {
+            if (entries[index].isometric_scatter) {
+                append_to_layer(index, entry_counts[index], entries[index].layer_id);
+            }
+        }
+        // Preserve the documented ordering for all ordinary entries.
+        for (std::size_t index = 0U; index < entry_count; ++index) {
+            if (!entries[index].isometric_scatter &&
+                entries[index].mode == NeuronAllocationMode::fixed_count &&
+                entries[index].layer_id != neuron_any_layer) {
+                append_to_layer(index, entry_counts[index], entries[index].layer_id);
+            }
+        }
+        for (std::size_t index = 0U; index < entry_count; ++index) {
+            if (!entries[index].isometric_scatter &&
+                entries[index].mode == NeuronAllocationMode::fixed_count &&
+                entries[index].layer_id == neuron_any_layer) {
+                append_to_layer(index, entry_counts[index], entries[index].layer_id);
+            }
+        }
+        for (std::size_t index = 0U; index < entry_count; ++index) {
+            if (!entries[index].isometric_scatter &&
+                entries[index].mode == NeuronAllocationMode::percentage) {
+                append_to_layer(index, entry_counts[index], entries[index].layer_id);
             }
         }
 
@@ -537,19 +584,25 @@ private:
 
 inline NeuronMixConfig default_neuron_mix() {
     NeuronMixConfig mix;
-    // Learned families retain 99.9% of the network. Five immutable capability
-    // families share the remaining 0.1% and are deterministically scattered
-    // through layer capacity by the normal symmetric allocator.
-    mix.add_percentage(NeuronType::basic, 9.99F);
-    mix.add_percentage(NeuronType::modern_gated, 34.965F);
-    mix.add_percentage(NeuronType::compact_modern, 19.98F);
-    mix.add_percentage(NeuronType::binary_inference, 9.99F);
-    mix.add_percentage(NeuronType::sparse_modern, 24.975F);
-    mix.add_custom_percentage<CalculatorNeuron>("calculator", 0.02F);
-    mix.add_custom_percentage<LogicGateNeuron>("logic_gate", 0.02F);
-    mix.add_custom_percentage<ColorTransformNeuron>("color_transform", 0.02F);
-    mix.add_custom_percentage<GeometryTransformNeuron>("geometry_transform", 0.02F);
-    mix.add_custom_percentage<AudioProcessingNeuron>("audio_processing", 0.02F);
+    // Learned families retain 99.75% of the network. A deterministic 0.25%
+    // immutable bank is placed when the network is first built. Only constant
+    // time numeric helpers enter the ordinary bank; geometry, static search,
+    // strings, timers and algorithms remain explicit routed/tool calls.
+    mix.add_percentage(NeuronType::basic, 9.975F);
+    mix.add_percentage(NeuronType::modern_gated, 34.9125F);
+    mix.add_percentage(NeuronType::compact_modern, 19.95F);
+    mix.add_percentage(NeuronType::binary_inference, 9.975F);
+    mix.add_percentage(NeuronType::sparse_modern, 24.9375F);
+    mix.add_custom_percentage<CalculatorNeuron>("calculator", 0.04F, neuron_any_layer, true);
+    mix.add_custom_percentage<LogicGateNeuron>("logic_gate", 0.04F, neuron_any_layer, true);
+    mix.add_custom_percentage<BitwiseNeuron>("bitwise", 0.04F, neuron_any_layer, true);
+    mix.add_custom_percentage<BinaryEncodingNeuron>("binary_encoding", 0.03F, neuron_any_layer, true);
+    mix.add_custom_percentage<ComparisonNeuron>("comparison", 0.03F, neuron_any_layer, true);
+    mix.add_custom_percentage<CounterNeuron>("counter", 0.03F, neuron_any_layer, true);
+    mix.add_custom_percentage<CoordinateNeuron>("coordinate", 0.02F, neuron_any_layer, true);
+    mix.add_custom_percentage<MathFunctionNeuron>("math_function", 0.01F, neuron_any_layer, true);
+    mix.add_custom_percentage<StaticMemoryNeuron>("static_memory", 0.005F, neuron_any_layer, true);
+    mix.add_custom_percentage<TimerNeuron>("timer", 0.005F, neuron_any_layer, true);
     return mix;
 }
 

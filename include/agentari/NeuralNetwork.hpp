@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <vector>
 
@@ -230,6 +231,11 @@ private:
 
 class AdamW {
 public:
+    enum class StateStorage : std::uint8_t {
+        in_memory,
+        streamed_fp32,
+    };
+
     struct State {
         std::size_t update_count{0U};
         std::vector<std::vector<float>> first_moment;
@@ -240,16 +246,27 @@ public:
           float beta1 = 0.9F,
           float beta2 = 0.999F,
           float epsilon = 1.0e-8F,
-          float weight_decay = 0.01F);
+          float weight_decay = 0.01F,
+          StateStorage state_storage = StateStorage::in_memory,
+          std::filesystem::path state_directory = {});
 
-    void step();
+    // Applies AdamW using an optional finite non-negative scale on every
+    // gradient. TransformerTrainer uses this to fuse norm clipping into the
+    // optimizer pass instead of rewriting every parameter gradient first.
+    void step(float gradient_scale = 1.0F);
     void zero_grad();
     [[nodiscard]] float learning_rate() const noexcept;
     void set_learning_rate(float learning_rate);
     [[nodiscard]] std::size_t update_count() const noexcept;
+    // Snapshot APIs are available only for in-memory state. Streamed FP32
+    // intentionally refuses a whole-state materialization; callers must use
+    // the bounded per-parameter copy methods below when serializing.
     [[nodiscard]] State state() const;
-    [[nodiscard]] const std::vector<std::vector<float>>& first_moments() const noexcept;
-    [[nodiscard]] const std::vector<std::vector<float>>& second_moments() const noexcept;
+    [[nodiscard]] const std::vector<std::vector<float>>& first_moments() const;
+    [[nodiscard]] const std::vector<std::vector<float>>& second_moments() const;
+    [[nodiscard]] std::vector<float> first_moment_copy(std::size_t parameter_index) const;
+    [[nodiscard]] std::vector<float> second_moment_copy(std::size_t parameter_index) const;
+    [[nodiscard]] bool uses_streamed_state() const noexcept;
     void load_moment_pair(std::size_t parameter_index,
                           std::vector<float> first,
                           std::vector<float> second);
@@ -260,12 +277,24 @@ private:
     std::vector<Tensor*> parameters_;
     std::vector<std::vector<float>> first_moment_;
     std::vector<std::vector<float>> second_moment_;
+    StateStorage state_storage_{StateStorage::in_memory};
+    std::filesystem::path state_directory_{};
     float learning_rate_;
     float beta1_;
     float beta2_;
     float epsilon_;
     float weight_decay_;
     std::size_t update_count_{0U};
+
+    void initialize_streamed_state();
+    [[nodiscard]] std::filesystem::path moment_path(std::size_t parameter_index,
+                                                    bool second) const;
+    [[nodiscard]] std::vector<float> read_streamed_moment(std::size_t parameter_index,
+                                                          bool second) const;
+    void write_streamed_moment(std::size_t parameter_index,
+                               bool second,
+                               const std::vector<float>& values) const;
+    void step_streamed(float gradient_scale);
 };
 
 }  // namespace agentari::nn

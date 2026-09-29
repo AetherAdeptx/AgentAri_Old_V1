@@ -64,7 +64,8 @@ std::string LosslessRagStore::identity(const std::string_view source,
 std::vector<std::string> LosslessRagStore::terms(const std::string_view text) {
     std::vector<std::string> result;
     std::string term;
-    for (const unsigned char value : text) {
+    for (const char character : text) {
+        const auto value = static_cast<unsigned char>(character);
         if (std::isalnum(value) != 0 || value == '_') {
             term.push_back(static_cast<char>(std::tolower(value)));
         } else {

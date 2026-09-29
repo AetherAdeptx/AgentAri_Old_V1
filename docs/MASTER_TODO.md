@@ -26,7 +26,7 @@ and a regression test plan.
   KV-cache generation.
 - [x] Byte-level language-model path, interactive console, resumable automated
   corpus trainer, atomic checkpoints, and trainer status/log commands.
-- [x] Eight registered CTest targets covering tensor, Transformer training,
+- [x] Nine registered CTest targets covering tensor, Transformer training,
   byte model, tokenizer, hierarchical tokenizer/prediction, system, and worker
   behavior.
 - [x] Hierarchical tokenizer experiment: atomic bytes, learned contiguous
@@ -193,8 +193,11 @@ design notes are in `FUTURE_ADAPTIVE_NETWORK_IDEAS.md`.
   -> attention pieces -> full inference -> carefully validated training.
 - [ ] Add a DType/storage abstraction; retain FP32 reference behavior while
   adding optional BF16/FP16 training and int8/4-bit inference.
-- [ ] Add fused attention/MLP kernels, activation checkpointing, and KV-cache
-  memory strategies after profiler evidence justifies them.
+- [x] Add blockwise activation checkpointing for the Transformer path.
+- [ ] Add fused attention/MLP kernels and KV-cache memory strategies after
+  profiler evidence justifies them.
+- [ ] Route the tiled/AVX2 CPU kernels through a benchmarked operation registry
+  so backend and worker choices are visible in run reports.
 - [ ] Add ARM/Android portability behind backend-neutral interfaces, selecting
   NEON where available and retaining scalar fallbacks.
 - [ ] Consider distributed, tensor, pipeline, context, or expert parallelism

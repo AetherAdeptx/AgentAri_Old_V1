@@ -18,10 +18,13 @@ Environment overrides:
   AGENTARI_TRAIN_CORPUS_ROOT  Recursive training corpus
   AGENTARI_TRAIN_RUN_ROOT     Checkpoint, status, and log directory
   AGENTARI_TRAIN_CHECKPOINT   Explicit checkpoint to resume/write
-  AGENTARI_TRAIN_PROFILE      Profile; defaults to dense-500m-12k
+  AGENTARI_TRAIN_PROFILE      Profile; defaults to dense-700m-12k
+  AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY
+                              T7/internal path for streamed FP32 moments
   AGENTARI_TRAIN_REQUIRE_T7   1 refuses internal-storage fallback (default: 0)
   AGENTARI_TRAIN_NICE         Process niceness; defaults to 19 (lowest CPU priority)
   AGENTARI_TRAIN_IONICE_CLASS I/O class; defaults to 3 (idle I/O)
+  AGENTARI_TRAIN_DISABLE_SWAP 1 keeps large model pages resident; auto by default
   AGENTARI_TRAIN_APPLY_GENTLE_DEFAULTS 0 disables gentle trainer defaults
   AGENTARI_TRAIN_DEFAULT_WORKERS       Defaults to 0 (automatic, minus two cores)
   AGENTARI_TRAIN_DEFAULT_MAX_CPU_USAGE Defaults to 50
@@ -33,6 +36,7 @@ Environment overrides:
   AGENTARI_TRAIN_DEFAULT_UPDATES_PER_CYCLE Defaults to 1
   AGENTARI_TRAIN_DEFAULT_CHECKPOINT_CYCLES Defaults to 100
   AGENTARI_TRAIN_DEFAULT_CYCLE_DELAY_MS Defaults to 1000
+  AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE 1 enables exact FP32 AdamW moment offload
   AGENTARI_TRAIN_INCLUDE_CURATED  1 includes the T7 curated chat view (default)
   AGENTARI_TRAIN_INCLUDE_AGENTIC  1 includes prepared Hermes trajectories (default)
 
@@ -90,6 +94,17 @@ AGENTARI_COMMAND=(
     --model-profile "$AGENTARI_TRAIN_PROFILE"
 )
 
+# The large 750M profile otherwise keeps both multi-gigabyte AdamW moment
+# banks resident. Stream them as exact FP32 files under the run directory by
+# default for that profile. Set AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE=0 or
+# pass --in-memory-optimizer to override this behavior.
+if [[ "${AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE:-auto}" == "1" ||
+      ( "${AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE:-auto}" == "auto" &&
+        ( "$AGENTARI_TRAIN_PROFILE" == "dense-700m-12k" ||
+          "$AGENTARI_TRAIN_PROFILE" == "dense-750m-16k" ) ) ]]; then
+    AGENTARI_COMMAND+=(--stream-optimizer-state)
+fi
+
 # Train on the clean derived chat view and prepared tool-use trajectories when
 # present. Original source data remains untouched, and every selected file is
 # recorded in training-sources.txt for reproducibility.
@@ -118,6 +133,8 @@ AGENTARI_HAS_CHECKPOINT_CYCLES=0
 AGENTARI_HAS_TRAINING_SEQUENCE=0
 AGENTARI_HAS_WINDOW_STRIDE=0
 AGENTARI_HAS_BATCH_SIZE=0
+AGENTARI_HAS_OPTIMIZER_STATE_DIRECTORY=0
+AGENTARI_HAS_IN_MEMORY_OPTIMIZER=0
 for AGENTARI_ARGUMENT in "$@"; do
     case "$AGENTARI_ARGUMENT" in
     --workers|--workers=*) AGENTARI_HAS_WORKERS=1 ;;
@@ -130,6 +147,8 @@ for AGENTARI_ARGUMENT in "$@"; do
     --training-sequence-length|--training-sequence-length=*) AGENTARI_HAS_TRAINING_SEQUENCE=1 ;;
     --window-stride|--window-stride=*) AGENTARI_HAS_WINDOW_STRIDE=1 ;;
     --batch-size|--batch-size=*) AGENTARI_HAS_BATCH_SIZE=1 ;;
+    --optimizer-state-directory|--optimizer-state-directory=*) AGENTARI_HAS_OPTIMIZER_STATE_DIRECTORY=1 ;;
+    --in-memory-optimizer) AGENTARI_HAS_IN_MEMORY_OPTIMIZER=1 ;;
     esac
 done
 
@@ -138,8 +157,8 @@ if [[ "${AGENTARI_TRAIN_APPLY_GENTLE_DEFAULTS:-1}" != "0" ]]; then
     if ((AGENTARI_HAS_WORKERS == 0)) && [[ -n "${AGENTARI_TRAIN_DEFAULT_WORKERS:-0}" ]]; then
         AGENTARI_DEFAULT_TRAIN_ARGS+=(--workers "${AGENTARI_TRAIN_DEFAULT_WORKERS:-0}")
     fi
-    if ((AGENTARI_HAS_MAX_CPU_USAGE == 0)) && [[ -n "${AGENTARI_TRAIN_DEFAULT_MAX_CPU_USAGE:-50}" ]]; then
-        AGENTARI_DEFAULT_TRAIN_ARGS+=(--max-cpu-usage "${AGENTARI_TRAIN_DEFAULT_MAX_CPU_USAGE:-50}")
+    if ((AGENTARI_HAS_MAX_CPU_USAGE == 0)) && [[ -n "${AGENTARI_TRAIN_DEFAULT_MAX_CPU_USAGE:-90}" ]]; then
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--max-cpu-usage "${AGENTARI_TRAIN_DEFAULT_MAX_CPU_USAGE:-90}")
     fi
     if ((AGENTARI_HAS_SAMPLE_BYTES == 0)); then
         AGENTARI_DEFAULT_TRAIN_ARGS+=(--sample-bytes "${AGENTARI_TRAIN_DEFAULT_SAMPLE_BYTES:-2049}")
@@ -175,6 +194,13 @@ else
     AGENTARI_COMMAND+=("$@")
 fi
 
+if [[ -n "${AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY:-}" &&
+      "${AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE:-auto}" != "0" &&
+      "$AGENTARI_HAS_OPTIMIZER_STATE_DIRECTORY" == "0" &&
+      "$AGENTARI_HAS_IN_MEMORY_OPTIMIZER" == "0" ]]; then
+    AGENTARI_COMMAND+=(--optimizer-state-directory "$AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY")
+fi
+
 AGENTARI_LAUNCH_COMMAND=("${AGENTARI_COMMAND[@]}")
 AGENTARI_TRAIN_NICE="${AGENTARI_TRAIN_NICE:-19}"
 AGENTARI_TRAIN_IONICE_CLASS="${AGENTARI_TRAIN_IONICE_CLASS:-3}"
@@ -183,6 +209,26 @@ if [[ "$AGENTARI_TRAIN_NICE" =~ ^-?[0-9]+$ ]] && command -v nice >/dev/null 2>&1
 fi
 if [[ "$AGENTARI_TRAIN_IONICE_CLASS" =~ ^[1-3]$ ]] && command -v ionice >/dev/null 2>&1; then
     AGENTARI_LAUNCH_COMMAND=(ionice -c "$AGENTARI_TRAIN_IONICE_CLASS" -- "${AGENTARI_LAUNCH_COMMAND[@]}")
+fi
+
+# Linux may swap cold FP32 model pages into zram while retaining several GiB
+# of reclaimable file cache. That made this host thrash despite adequate total
+# RAM. Keep the large profiles resident in an isolated user scope; this is a
+# placement policy only and does not alter weights, gradients, or arithmetic.
+AGENTARI_DISABLE_SWAP="${AGENTARI_TRAIN_DISABLE_SWAP:-auto}"
+if [[ "$AGENTARI_DISABLE_SWAP" == "auto" ]]; then
+    case "$AGENTARI_TRAIN_PROFILE" in
+    dense-700m-12k|dense-750m-16k) AGENTARI_DISABLE_SWAP=1 ;;
+    *) AGENTARI_DISABLE_SWAP=0 ;;
+    esac
+fi
+if [[ "$AGENTARI_DISABLE_SWAP" == "1" ]]; then
+    if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+        AGENTARI_LAUNCH_COMMAND=(systemd-run --user --scope --quiet \
+            -p MemorySwapMax=0 -- "${AGENTARI_LAUNCH_COMMAND[@]}")
+    else
+        printf '%s\n' 'Warning: user systemd scope unavailable; trainer swap cannot be disabled.' >&2
+    fi
 fi
 
 if command -v setsid >/dev/null 2>&1; then
@@ -197,7 +243,7 @@ if ! agentari_write_active_run "$AGENTARI_PID"; then
 fi
 
 AGENTARI_STARTED=0
-for AGENTARI_START_WAIT in {1..20}; do
+for _ in {1..20}; do
     if agentari_pid_alive "$AGENTARI_PID"; then
         AGENTARI_STARTED=1
         break
@@ -216,3 +262,4 @@ printf '%s\n' "Corpus: $AGENTARI_TRAIN_CORPUS_ROOT"
 printf '%s\n' "Checkpoint: $AGENTARI_CHECKPOINT"
 printf '%s\n' "Status: $AGENTARI_TRAIN_STATUS_FILE"
 printf '%s\n' "Scheduling: nice=$AGENTARI_TRAIN_NICE ionice_class=$AGENTARI_TRAIN_IONICE_CLASS"
+printf '%s\n' "Swap policy: disable=$AGENTARI_DISABLE_SWAP"

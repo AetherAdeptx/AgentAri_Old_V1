@@ -434,13 +434,7 @@ public:
     [[nodiscard]] float scalar_state() const override { return state_.get(0U); }
 
     void reset_state() override {
-        for (std::size_t index = 0U; index < StateWidth; ++index) {
-            state_.set(index, 0.0F);
-            if constexpr (Features::eligibility_trace) {
-                trace_.values.set(index, 0.0F);
-            }
-        }
-        output_.fill(0.0F);
+        clear_state();
     }
 
     [[nodiscard]] const output_type& output() const noexcept { return output_; }
@@ -468,6 +462,15 @@ public:
     }
 
 private:
+    void clear_state() {
+        for (std::size_t index = 0U; index < StateWidth; ++index) {
+            state_.set(index, 0.0F);
+            if constexpr (Features::eligibility_trace) {
+                trace_.values.set(index, 0.0F);
+            }
+        }
+        output_.fill(0.0F);
+    }
     static std::uint64_t mix(std::uint64_t value) noexcept {
         value += 0x9E37'79B9'7F4A'7C15ULL;
         value = (value ^ (value >> 30U)) * 0xBF58'476D'1CE4'E5B9ULL;
@@ -499,7 +502,7 @@ private:
             initialize_storage(gate_recurrent_weights_.values, seed + 6U);
             initialize_storage(gate_bias_.values, seed + 7U, 0.01F);
         }
-        reset_state();
+        clear_state();
     }
 
     static void validate_input(std::span<const float> input,

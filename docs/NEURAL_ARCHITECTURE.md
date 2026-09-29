@@ -127,12 +127,16 @@ Checkpointing is rejected while this bridge is enabled until its arbitrary
 custom state has a lossless serialization contract.
 
 This is still a portable research kernel, not a production LLM. The dense
-reference path remains FP32 and CPU-first, while Vulkan currently accelerates
-selected tensor kernels. Mixed precision, fused attention, full Transformer
-GPU execution, distributed training, activation checkpointing, quantized
-inference, and a production data loader remain future work. They should be
-added behind tested interfaces and compared against this CPU reference rather
-than replacing it prematurely.
+reference path remains FP32 and CPU-first. CPU matmul uses tiled access and a
+runtime AVX2/FMA specialization when available; autograd allocates gradients
+lazily, and the trainer fuses gradient clipping into the optimizer update.
+Vulkan currently accelerates selected standalone tensor kernels, not the full
+Transformer trainer. Mixed precision, fused attention, full Transformer GPU
+execution, distributed training, quantized inference, and a production
+streaming data loader remain future work. Blockwise activation checkpointing is
+already available and trades recomputation for lower training activation
+memory. New backends should be compared against this CPU reference rather than
+replacing it prematurely.
 
 ## Planned extension points
 

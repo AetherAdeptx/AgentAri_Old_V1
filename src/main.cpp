@@ -292,7 +292,7 @@ int main(int argc, char* argv[]) {
     bool no_gui = false;
     std::size_t total_neuron_count = 0U;
     std::size_t tokenizer_neuron_count = 8000U;
-    std::size_t max_cpu_usage_percent = 100U;
+    std::size_t max_cpu_usage_percent = agentari::parallel::hard_max_cpu_usage_percent;
     std::size_t max_gpu_usage_percent = 100U;
     std::filesystem::path log_path = "agentari-runtime.log";
     for (int index = 1; index < argc; ++index) {
@@ -356,11 +356,14 @@ int main(int argc, char* argv[]) {
             try {
                 const std::string usage_argument = argv[++index];
                 if (!usage_argument.empty() && usage_argument.front() == '-') {
-                    throw std::invalid_argument("must be between 1 and 100");
+                    throw std::invalid_argument("must be a positive percentage");
                 }
                 const auto usage = std::stoull(usage_argument);
-                if (usage == 0U || usage > 100U) {
-                    throw std::invalid_argument("must be between 1 and 100");
+                const unsigned long long maximum = argument == "--max-cpu-usage"
+                    ? static_cast<unsigned long long>(agentari::parallel::hard_max_cpu_usage_percent)
+                    : 100U;
+                if (usage == 0U || usage > maximum) {
+                    throw std::invalid_argument("exceeds the supported usage limit");
                 }
                 if (argument == "--max-cpu-usage") {
                     max_cpu_usage_percent = static_cast<std::size_t>(usage);

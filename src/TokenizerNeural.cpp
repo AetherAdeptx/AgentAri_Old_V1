@@ -368,7 +368,8 @@ ParsedText parse_text(const LayeredTokenizer& tokenizer, std::string_view input)
         }
         current.clear();
     };
-    for (const unsigned char value : input) {
+    for (const char character : input) {
+        const auto value = static_cast<unsigned char>(character);
         if (std::isalpha(value) != 0 || std::isdigit(value) != 0 || value == '\'') {
             current.push_back(static_cast<char>(value));
         } else {

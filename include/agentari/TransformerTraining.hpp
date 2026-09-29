@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -56,6 +57,11 @@ struct TrainerConfig {
     float beta2{0.999F};
     float optimizer_epsilon{1.0e-8F};
     float weight_decay{0.01F};
+    // Stream exact FP32 AdamW moments to a run-local directory instead of
+    // retaining both multi-gigabyte banks in RAM. This changes performance,
+    // not the optimizer arithmetic or model values.
+    AdamW::StateStorage optimizer_state_storage{AdamW::StateStorage::in_memory};
+    std::filesystem::path optimizer_state_directory{};
     std::optional<agentari::neuron::NeuronGuidanceConfig> neuron_guidance{};
 };
 

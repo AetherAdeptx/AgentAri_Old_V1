@@ -122,7 +122,8 @@ void byte_model_trains_stops_and_resumes() {
             "byte-model checkpoint did not resume optimizer state");
     const std::string response = restored.chat("hello", 8U, 0.0F, 0U);
     require(!response.empty(), "byte-model chat returned no continuation");
-    for (const unsigned char byte : response) {
+    for (const char character : response) {
+        const auto byte = static_cast<unsigned char>(character);
         require(byte == '\n' || byte == '\r' || byte == '\t' || byte >= 32U,
                 "byte-model chat returned a raw terminal control byte");
     }

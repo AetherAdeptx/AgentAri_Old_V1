@@ -3,6 +3,7 @@
 #include "agentari/Kernel.hpp"
 #include "agentari/LosslessRag.hpp"
 #include "agentari/HierarchicalPrediction.hpp"
+#include "agentari/HybridMemory.hpp"
 #include "agentari/Neuron.hpp"
 #include "agentari/NeuronMix.hpp"
 #include "agentari/Parallel.hpp"
@@ -112,6 +113,10 @@ void topology_and_parallel_execution() {
         agentari::system::detect_gpu_capabilities();
     require((!gpu.vulkan_candidate || gpu.device_count > 0U),
             "GPU detector returned an invalid candidate report");
+    const agentari::system::HostMemoryCapabilities host =
+        agentari::system::detect_host_memory_capabilities();
+    require(host.total_bytes == 0U || host.available_bytes <= host.total_bytes,
+            "host memory detector reported more available memory than total memory");
 
     std::vector<std::size_t> visits(10000U, 0U);
     agentari::parallel::Config config;
@@ -127,6 +132,44 @@ void topology_and_parallel_execution() {
     for (const std::size_t visit : visits) {
         require(visit == 8U, "persistent parallel scheduler skipped or duplicated work");
     }
+}
+
+void hybrid_memory_residency_is_bounded_and_deterministic() {
+    using agentari::memory::HybridResidencyConfig;
+    using agentari::memory::plan_hybrid_residency;
+    constexpr std::size_t mib = 1024U * 1024U;
+    const HybridResidencyConfig config{
+        .requested_bytes = 10U * mib,
+        .page_bytes = 2U * mib,
+        .max_gpu_percent = 80U,
+        .gpu_reserve_bytes = 1U * mib,
+        .host_reserve_bytes = 2U * mib,
+        .allow_cpu_fallback = true,
+    };
+    const auto plan = plan_hybrid_residency(config, 4U * mib, 8U * mib);
+    require(plan.gpu_budget_bytes == 3U * mib && plan.gpu_bytes == 3U * mib,
+            "GPU residency budget did not apply percentage and reserve caps");
+    require(plan.host_budget_bytes == 6U * mib && plan.cpu_bytes == 6U * mib,
+            "hybrid residency planner did not spill overflow to CPU RAM");
+    require(plan.unavailable_bytes == 1U * mib && plan.gpu_pages == 2U &&
+                plan.cpu_pages == 3U && plan.unavailable_pages == 1U,
+            "hybrid residency page accounting was incorrect");
+
+    HybridResidencyConfig no_fallback = config;
+    no_fallback.allow_cpu_fallback = false;
+    const auto device_only = plan_hybrid_residency(no_fallback, 4U * mib, 8U * mib);
+    require(device_only.gpu_bytes == 3U * mib && device_only.cpu_bytes == 0U &&
+                device_only.unavailable_bytes == 7U * mib,
+            "hybrid residency planner ignored disabled CPU fallback");
+
+    HybridResidencyConfig large_request = config;
+    large_request.requested_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    const auto large_plan = plan_hybrid_residency(large_request, 4ULL * 1024ULL * mib,
+                                                  8ULL * 1024ULL * mib);
+    require(large_plan.requested_bytes == 16ULL * 1024ULL * 1024ULL * 1024ULL &&
+                large_plan.gpu_bytes != 0U && large_plan.cpu_bytes != 0U &&
+                large_plan.unavailable_bytes != 0U,
+            "large hybrid residency request overflowed or skipped fallback tiers");
 }
 
 void configurable_neurons() {
@@ -217,7 +260,7 @@ void configurable_neuron_mix() {
 
     const auto complete_allocation =
         agentari::neuron::default_neuron_mix().allocate(1000U);
-    require(complete_allocation.entry_count == 10U &&
+    require(complete_allocation.entry_count == 15U &&
                 complete_allocation.assigned_neurons == 1000U &&
                 complete_allocation.unassigned_neurons == 0U,
             "complete neuron mix allocation did not consume the network budget");
@@ -288,8 +331,8 @@ void immutable_functional_neurons() {
     for (std::size_t index = 5U; index < allocation.entry_count; ++index) {
         functional_count += allocation.entries[index].neuron_count;
     }
-    require(functional_count == 100U,
-            "functional capabilities did not occupy exactly 0.1 percent");
+    require(functional_count == 250U,
+            "functional capabilities did not occupy exactly 0.25 percent");
     std::array<bool, 20U> functional_layers{};
     for (const NeuronPlacement& placement : allocation.placements) {
         if (placement.number >= 6U) {
@@ -299,6 +342,171 @@ void immutable_functional_neurons() {
     require(std::count(functional_layers.begin(), functional_layers.end(), true) ==
                 static_cast<std::ptrdiff_t>(functional_layers.size()),
             "functional capabilities were not symmetrically scattered across layers");
+}
+
+void capability_library_contracts() {
+    using namespace agentari::neuron;
+
+    require(functional_neuron_catalog().size() == 17U &&
+                functional_neuron_catalog().front().id == 1U &&
+                functional_neuron_catalog().back().id == 17U,
+            "functional neuron catalog has unstable ids");
+
+    const std::array<float, 2U> arithmetic{2.0F, 3.0F};
+    MathFunctionNeuron add(0U);
+    require(add.invoke(arithmetic).first_or() == 5.0F,
+            "math capability did not add correctly");
+
+    CapabilityCall routed_add{};
+    routed_add.id = 7U;
+    routed_add.variant = 0U;
+    routed_add.slot_count = 2U;
+    routed_add.slots[0U] = 2.0F;
+    routed_add.slots[1U] = 3.0F;
+    require(CapabilityRegistry::dispatch(routed_add).first_or() == 5.0F,
+            "numeric capability router did not dispatch math correctly");
+
+    BitwiseNeuron bit_and(0U);
+    const std::array<float, 2U> bit_values{6.0F, 3.0F};
+    require(bit_and.invoke(bit_values).first_or() == 2.0F &&
+                bit_and.invoke(bit_values).first_integer_or() == 2U,
+            "bitwise capability did not AND correctly");
+
+    BinaryEncodingNeuron byte_to_bits(0U);
+    const std::array<float, 1U> byte_value{5.0F};
+    const auto encoded = byte_to_bits.invoke(byte_value);
+    require(encoded.count == 8U && encoded.values[5U] == 1.0F &&
+                encoded.values[7U] == 1.0F && encoded.values[0U] == 0.0F &&
+                BinaryEncodingNeuron::bits_to_byte(
+                    std::span<const float>(encoded.values.data(), encoded.count)) == 5U &&
+                BinaryEncodingNeuron::bits_to_string(5U) == "00000101" &&
+                BinaryEncodingNeuron::string_to_bits("00000101") == 5U &&
+                BinaryEncodingNeuron::character_to_byte('A') == 65U &&
+                BinaryEncodingNeuron::byte_to_character(65U) == 'A',
+            "binary encoding capability did not preserve byte bits");
+
+    CapabilityCall routed_bits{};
+    routed_bits.id = 16U;
+    routed_bits.variant = 0U;
+    routed_bits.slot_count = 1U;
+    routed_bits.slots[0U] = 5.0F;
+    require(CapabilityRegistry::dispatch(routed_bits).count == 8U,
+            "numeric capability router did not dispatch binary encoding");
+
+    const auto [count, overflow] = CounterNeuron::saturating_add(
+        std::numeric_limits<std::uint64_t>::max(), 1U);
+    require(overflow && count == std::numeric_limits<std::uint64_t>::max(),
+            "counter capability wrapped instead of saturating");
+    const auto exact_counter = CounterNeuron(0U).invoke_integers(
+        std::array<std::uint64_t, 2U>{std::numeric_limits<std::uint64_t>::max(), 1U});
+    require(exact_counter.status == CapabilityStatus::overflow &&
+                exact_counter.first_integer_or() == std::numeric_limits<std::uint64_t>::max(),
+            "counter capability did not preserve its exact integer sideband");
+
+    require(std::fabs(SpatialTransformNeuron::triangle_area(
+                        {0.0F, 0.0F, 0.0F}, {1.0F, 0.0F, 0.0F}, {0.0F, 1.0F, 0.0F}) -
+                    0.5F) < 1.0e-5F,
+            "spatial capability calculated an invalid triangle area");
+    const auto ray_distance = RaycastNeuron::intersect_sphere(
+        {{0.0F, 0.0F, -3.0F}, {0.0F, 0.0F, 1.0F}}, {0.0F, 0.0F, 0.0F}, 1.0F);
+    require(ray_distance && std::fabs(*ray_distance - 2.0F) < 1.0e-5F,
+            "raycast capability missed a simple sphere");
+
+    SignalAnalysisNeuron rms(1U);
+    const std::array<float, 2U> samples{3.0F, 4.0F};
+    require(std::fabs(rms.invoke(samples).first_or() - std::sqrt(12.5F)) < 1.0e-5F,
+            "signal capability calculated an invalid RMS");
+
+    StaticMemoryNeuron static_memory(0U);
+    require(!static_memory.search("raycast").empty() &&
+                static_memory.invoke({}, "not-present").status == CapabilityStatus::no_match,
+            "static memory capability could not find a known entry");
+
+    const std::array<float, 3U> unsorted{3.0F, 1.0F, 2.0F};
+    require(AlgorithmLibrary::stable_sort(unsorted) == std::vector<float>({1.0F, 2.0F, 3.0F}) &&
+                AlgorithmLibrary::binary_search(std::array<float, 3U>{1.0F, 2.0F, 3.0F}, 2.0F) == 1U,
+            "offline algorithm library did not sort/search correctly");
+    const std::array<bool, 9U> open_grid{};
+    const auto path = AlgorithmLibrary::grid_path(3U, 3U, open_grid, {0U, 0U}, {2U, 2U});
+    require(path.size() == 5U && path.front() == std::array<std::size_t, 2U>{0U, 0U} &&
+                path.back() == std::array<std::size_t, 2U>{2U, 2U},
+            "offline algorithm library did not find a bounded grid path");
+
+    // CapabilityNeuron's scalar hook deliberately remains a cheap pass-through.
+    require(std::fabs(static_memory.scalar_forward(0.75F) - 0.75F) < 1.0e-6F,
+            "structured capability did work during a normal network pass");
+}
+
+void capability_library_stress() {
+    using namespace agentari::neuron;
+
+    std::uint32_t random_state = 0xA17E'BEEF;
+    const auto next_random = [&random_state]() noexcept {
+        random_state = random_state * 1664525U + 1013904223U;
+        return random_state;
+    };
+    const auto next_value = [&next_random]() noexcept {
+        const float unit = static_cast<float>(next_random() & 0xffffU) / 65535.0F;
+        return unit * 2000.0F - 1000.0F;
+    };
+    const auto require_safe = [](const CapabilityResult& result) {
+        require(result.count <= result.values.size(),
+                "capability result exceeded its fixed slot count");
+        require(result.integer_count <= result.integer_values.size(),
+                "capability result exceeded its fixed integer slot count");
+        for (std::size_t index = 0U; index < result.count; ++index) {
+            require(std::isfinite(result.values[index]),
+                    "capability result returned a non-finite value");
+        }
+    };
+
+    // Exercise every compiled-in numeric ID and every operation variant with
+    // randomized finite inputs. Invalid-input statuses are expected; crashes,
+    // undefined conversions, non-finite values, and slot overruns are not.
+    for (std::uint32_t iteration = 0U; iteration < 2000U; ++iteration) {
+        for (const auto& descriptor : functional_neuron_catalog()) {
+            CapabilityCall call{};
+            call.id = descriptor.id;
+            call.variant = static_cast<std::uint8_t>(iteration % 32U);
+            call.slot_count = 16U;
+            for (float& value : call.slots) value = next_value();
+            if (call.id == 16U && call.variant == 1U) {
+                call.slot_count = 8U;
+                for (std::size_t index = 0U; index < call.slot_count; ++index) {
+                    call.slots[index] = (next_random() & 1U) == 0U ? 0.0F : 1.0F;
+                }
+            }
+            const CapabilityResult result = CapabilityRegistry::dispatch(call, "raycast memory");
+            require_safe(result);
+        }
+    }
+
+    // Direct boundary checks cover values that randomized finite inputs rarely
+    // hit: infinities, NaNs, huge geometry, and unsigned counter overflow.
+    const std::array<float, 2U> nonfinite{std::numeric_limits<float>::infinity(),
+                                          std::numeric_limits<float>::quiet_NaN()};
+    require_safe(MathFunctionNeuron(0U).invoke(nonfinite));
+    require_safe(BitwiseNeuron(0U).invoke(nonfinite));
+    require_safe(BinaryEncodingNeuron(0U).invoke(nonfinite));
+    require_safe(ComparisonNeuron(0U).invoke(nonfinite));
+    const auto huge_rotation = SpatialTransformNeuron::rotate_z(
+        {std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
+         std::numeric_limits<float>::max()}, 1.0F);
+    require(std::isfinite(huge_rotation.x) && std::isfinite(huge_rotation.y) &&
+                std::isfinite(huge_rotation.z),
+            "geometry capability overflowed its bounded result contract");
+    require_safe(CapabilityRegistry::dispatch(CapabilityCall{13U, 0U,
+                                                               {std::numeric_limits<float>::max(), 1.0F}, 2U}));
+    CapabilityCall exact_bits{};
+    exact_bits.id = 15U;
+    exact_bits.variant = 1U;
+    exact_bits.integer_count = 2U;
+    exact_bits.integer_slots[0U] = 0xf0000000U;
+    exact_bits.integer_slots[1U] = 0x0f0f0f0fU;
+    const auto exact_bits_result = CapabilityRegistry::dispatch(exact_bits);
+    require(exact_bits_result.first_integer_or() == 0xff0f0f0fU,
+            "bitwise capability router lost an exact integer result");
+    require_safe(CapabilityRegistry::dispatch(CapabilityCall{14U, 0U, {}, 0U}, "timer"));
 }
 
 void scalable_cpu_matrix() {
@@ -384,6 +592,7 @@ int main() {
     try {
         bit_packing_round_trip();
         topology_and_parallel_execution();
+        hybrid_memory_residency_is_bounded_and_deterministic();
         scalable_cpu_matrix();
         transient_run_log();
         lossless_rag_round_trip();
@@ -391,6 +600,8 @@ int main() {
         storage_bounds_are_checked();
         configurable_neuron_mix();
         immutable_functional_neurons();
+        capability_library_contracts();
+        capability_library_stress();
         std::cout << "agentari system tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& exception) {
