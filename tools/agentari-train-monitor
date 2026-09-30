@@ -164,7 +164,9 @@ sample_once() {
 printf '%s\n' "AgentAri monitor: pid=$AGENTARI_MONITOR_PID interval=${AGENTARI_MONITOR_INTERVAL}s log=$AGENTARI_MONITOR_OUTPUT" >&2
 while :; do
     sample_once
-    ((AGENTARI_MONITOR_ONCE == 1)) && break
+    if ((AGENTARI_MONITOR_ONCE == 1)); then
+        break
+    fi
     if ! agentari_pid_alive "$AGENTARI_MONITOR_PID"; then
         printf '%s\n' 'AgentAri trainer exited; final sample written.' >&2
         break
