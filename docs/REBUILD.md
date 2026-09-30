@@ -67,6 +67,9 @@ Or let the installer create/update the same links after a verified build:
 ```
 
 Set `AGENTARI_PROJECT_ROOT` if the checkout is not in the default location.
+Set `AGENTARI_BUILD_DIRECTORY` only when intentionally selecting a nondefault
+Release build. Path commands prefer `build-agentari` and never automatically
+choose debug/sanitizer builds.
 Set `AGENTARI_TRAINING_ROOT` to the external corpus when training data is
 available. The launcher falls back to the checked-in `examples/` directory for
 small offline smoke tests.

@@ -92,11 +92,12 @@ terminal with:
 agentari
 ```
 
-The launcher selects the newest executable `agentari-console` under the
-project's `build*` directories and automatically attaches the current
+The launcher prefers `build-agentari` Release executables and falls back only
+to another CMake Release build; it never auto-selects a debug or sanitizer
+test build merely because it is newer. It automatically attaches the current
 `dense-700m-12k` checkpoint and matching training-run directory for chat state.
 Override discovery with `AGENTARI_PROJECT_ROOT`,
-`AGENTARI_TRAINING_ROOT`, `AGENTARI_CHECKPOINT`,
+`AGENTARI_BUILD_DIRECTORY`, `AGENTARI_TRAINING_ROOT`, `AGENTARI_CHECKPOINT`,
 `AGENTARI_SOURCE_DIRECTORY`, or `AGENTARI_DATA_DIRECTORY`. Explicit command
 line options override these defaults.
 

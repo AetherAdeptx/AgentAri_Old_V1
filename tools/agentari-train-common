@@ -2,6 +2,7 @@
 
 AGENTARI_SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 AGENTARI_PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$AGENTARI_SCRIPT_DIRECTORY/.." && pwd)}"
+AGENTARI_BUILD_DIRECTORY="${AGENTARI_BUILD_DIRECTORY:-$AGENTARI_PROJECT_ROOT/build-agentari}"
 AGENTARI_T7_STORAGE_ROOT="${AGENTARI_T7_STORAGE_ROOT:-/var/mnt/T7-AI/GGUF/AgentAri-Data}"
 AGENTARI_T7_PRIMARY_ROOT="${AGENTARI_T7_PRIMARY_ROOT:-/var/mnt/T7-AI/AgentAri}"
 AGENTARI_TRAIN_CONTROL_ROOT="${AGENTARI_TRAIN_CONTROL_ROOT:-$AGENTARI_PROJECT_ROOT/data/training-control}"
@@ -55,10 +56,29 @@ AGENTARI_TRAIN_LOG_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.log"
 AGENTARI_TRAIN_STDOUT_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.stdout.log"
 AGENTARI_ACTIVE_PID=""
 
+agentari_release_binary() {
+    local filename="$1"
+    local preferred="$AGENTARI_BUILD_DIRECTORY/$filename"
+    if [[ -x "$preferred" ]]; then
+        printf '%s\n' "$preferred"
+        return 0
+    fi
+
+    # Debug and sanitizer trees are intentionally excluded. They are for
+    # validation only and can be dramatically slower than a Release trainer.
+    while IFS= read -r cache; do
+        local build_directory candidate
+        build_directory="$(dirname -- "$cache")"
+        candidate="$build_directory/$filename"
+        if grep -qx 'CMAKE_BUILD_TYPE:STRING=Release' "$cache" && [[ -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done < <(find "$AGENTARI_PROJECT_ROOT" -maxdepth 2 -name CMakeCache.txt -print | sort)
+}
+
 agentari_latest_trainer() {
-    [[ -d "$AGENTARI_PROJECT_ROOT" ]] || return 0
-    find "$AGENTARI_PROJECT_ROOT" -type f -name agentari-trainer -perm -111 \
-        -printf '%T@ %p\n' 2>/dev/null | sort -nr | sed -n '1s/^[^ ]* //p' || true
+    agentari_release_binary agentari-trainer
 }
 
 agentari_latest_checkpoint() {

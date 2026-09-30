@@ -3,6 +3,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
+AGENTARI_BUILD_DIRECTORY="${AGENTARI_BUILD_DIRECTORY:-$PROJECT_ROOT/build-agentari}"
 AGENTARI_T7_STORAGE_ROOT="${AGENTARI_T7_STORAGE_ROOT:-/var/mnt/T7-AI/GGUF/AgentAri-Data}"
 AGENTARI_T7_PRIMARY_ROOT="${AGENTARI_T7_PRIMARY_ROOT:-/var/mnt/T7-AI/AgentAri}"
 AGENTARI_TRAIN_CONTROL_ROOT="${AGENTARI_TRAIN_CONTROL_ROOT:-$PROJECT_ROOT/data/training-control}"
@@ -58,12 +59,25 @@ else
     TRAINING_ROOT="$PROJECT_ROOT/data/offline-storage/TrainingRuns"
 fi
 
-latest_file() {
-    local search_root="$1"
-    local filename="$2"
-    [[ -d "$search_root" ]] || return 0
-    find "$search_root" -type f -name "$filename" -perm -111 -printf '%T@ %p\n' 2>/dev/null |
-        sort -nr | sed -n '1s/^[^ ]* //p' || true
+release_binary() {
+    local filename="$1"
+    local preferred="$AGENTARI_BUILD_DIRECTORY/$filename"
+    if [[ -x "$preferred" ]]; then
+        printf '%s\n' "$preferred"
+        return 0
+    fi
+
+    # Never select a just-built debug/sanitizer binary merely because it has a
+    # newer timestamp. Only a CMake Release tree is a fallback candidate.
+    while IFS= read -r cache; do
+        local build_directory candidate
+        build_directory="$(dirname -- "$cache")"
+        candidate="$build_directory/$filename"
+        if grep -qx 'CMAKE_BUILD_TYPE:STRING=Release' "$cache" && [[ -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done < <(find "$PROJECT_ROOT" -maxdepth 2 -name CMakeCache.txt -print | sort)
 }
 
 latest_checkpoint() {
@@ -85,7 +99,7 @@ latest_source_directory() {
     fi
 }
 
-AGENTARI_SELECTED="$(latest_file "$PROJECT_ROOT" 'agentari-console')"
+AGENTARI_SELECTED="$(release_binary 'agentari-console')"
 if [[ -z "$AGENTARI_SELECTED" ]]; then
     printf '%s\n' 'AgentAri console build not found.' >&2
     printf '%s\n' "Build it with: cmake --build $PROJECT_ROOT/build-agentari --parallel" >&2

@@ -3,15 +3,26 @@ set -Eeuo pipefail
 
 SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
+AGENTARI_BUILD_DIRECTORY="${AGENTARI_BUILD_DIRECTORY:-$PROJECT_ROOT/build-agentari}"
 
-latest_benchmark() {
-    # Search only generated build trees; this launcher itself has the same
-    # basename as the executable and must never select/exec itself.
-    find "$PROJECT_ROOT" -type f -path "$PROJECT_ROOT/build*/agentari-benchmark" -perm -111 \
-        -printf '%T@ %p\n' 2>/dev/null | sort -nr | sed -n '1s/^[^ ]* //p' || true
+release_benchmark() {
+    local preferred="$AGENTARI_BUILD_DIRECTORY/agentari-benchmark"
+    if [[ -x "$preferred" ]]; then
+        printf '%s\n' "$preferred"
+        return 0
+    fi
+    while IFS= read -r cache; do
+        local build_directory candidate
+        build_directory="$(dirname -- "$cache")"
+        candidate="$build_directory/agentari-benchmark"
+        if grep -qx 'CMAKE_BUILD_TYPE:STRING=Release' "$cache" && [[ -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done < <(find "$PROJECT_ROOT" -maxdepth 2 -name CMakeCache.txt -print | sort)
 }
 
-BENCHMARK="$(latest_benchmark)"
+BENCHMARK="$(release_benchmark)"
 if [[ -z "$BENCHMARK" ]]; then
     printf '%s\n' 'AgentAri benchmark build not found.' >&2
     printf '%s\n' "Build it with: cmake --build $PROJECT_ROOT/build-agentari --parallel" >&2

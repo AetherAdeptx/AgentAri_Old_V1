@@ -24,13 +24,6 @@ require_command() {
     fi
 }
 
-find_latest() {
-    local root="$1"
-    local name="$2"
-    find "$root" -type f -name "$name" -perm -111 -printf '%T@ %p\n' 2>/dev/null |
-        sort -nr | sed -n '1s/^[^ ]* //p'
-}
-
 find_latest_checkpoint() {
     local root="$1"
     find "$root" -type f -name '*.checkpoint' -printf '%T@ %p\n' 2>/dev/null |
@@ -49,8 +42,8 @@ else
     report ninja 'optional missing (CMake fallback is available)'
 fi
 
-CONSOLE="$(find_latest "$PROJECT_ROOT" agentari-console)"
-TRAINER="$(find_latest "$PROJECT_ROOT" agentari-trainer)"
+CONSOLE="$(agentari_release_binary agentari-console)"
+TRAINER="$(agentari_release_binary agentari-trainer)"
 if [[ -n "$CONSOLE" ]]; then
     report console "ok ($CONSOLE)"
 else

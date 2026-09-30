@@ -21,8 +21,9 @@ For a direct build:
 ./build-agentari/agentari-console --workers 0
 ```
 
-The launcher discovers the newest local console and defaults to the
-`dense-700m-12k` training/checkpoint area. Use `agentari --help` or the binary
+The launcher prefers the canonical `build-agentari` Release console and
+defaults to the `dense-700m-12k` training/checkpoint area. Debug and sanitizer
+test builds are never selected automatically. Use `agentari --help` or the binary
 help output when working with a different checkout.
 
 ## Console commands

@@ -58,8 +58,9 @@ end-to-end trainer also improves.
 
 `agentari-benchmark` is a path command once
 `tools/install_and_run.sh --install-path-commands` has been run. It chooses
-the newest locally built benchmark executable without changing checkpoints or
-training state.
+the canonical `build-agentari` Release executable (or another Release fallback)
+without changing checkpoints or training state. Debug/sanitizer test builds
+must be selected explicitly with `AGENTARI_BUILD_DIRECTORY`.
 
 ## Reference in-memory smoke run
 

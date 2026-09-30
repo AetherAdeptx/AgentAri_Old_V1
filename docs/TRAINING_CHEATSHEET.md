@@ -16,6 +16,11 @@ large profile. The default profile is approximately 700M parameters with a
 12K model context, but the default trainer uses 256-token micro-sequences and
 four sequential micro-sequences per optimizer update.
 
+Path commands always prefer the canonical `build-agentari` Release binaries.
+They never auto-select a debug or sanitizer tree just because it was built
+more recently. Set `AGENTARI_BUILD_DIRECTORY` only to intentionally choose a
+different Release build.
+
 ## Start, inspect, stop, resume
 
 ```bash

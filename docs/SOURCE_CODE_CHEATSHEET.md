@@ -33,7 +33,7 @@ Git.
 | Memory and retrieval | `include/agentari/MemoryDatabase.hpp`, `HybridMemory.hpp`, `LosslessRag.hpp`; matching `src/` files | Opt-in memory records, program chunks, lossless local retrieval and provenance |
 | Runtime/platform | `Parallel.hpp`, `System.hpp`, `Hardware.hpp`, `Kernel.hpp`, `VulkanBackend.hpp`, `Profiler.hpp` | Worker policy, feature detection, bounded CPU budgets, process-local profiling, portable kernel policies, optional Vulkan |
 | User interfaces | `tools/AgentAriConsole.cpp`, `src/main.cpp`, `src/SdlWindow.cpp` | SSH console, commands, status UI, SDL shell |
-| Automation | `tools/agentari-train-*`, `tools/agentari`, `tools/agentari-doctor` | Start/stop/status, profile selection, corpus discovery, launch and diagnostics |
+| Automation | `tools/agentari-train-*`, `tools/agentari`, `tools/agentari-doctor`, `tools/agentari-benchmark` | Release-first launch selection, start/stop/status, profile selection, corpus discovery, diagnostics, and microbenchmarks |
 | Fixtures/tests | `tests/` | Regression coverage for tensors, training, model, tokenizer, memory and worker behavior |
 
 ## Two data flows
@@ -105,3 +105,6 @@ cancellation; Ctrl-C saves and exits.
 - A checkpoint is only compatible with the same model shape and profile.
 - `--no-checkpoint` smoke runs must use a separate run directory so no active
   checkpoint, status file, or provenance log is overwritten.
+- Path commands select `build-agentari` Release by default; debug and sanitizer
+  builds are test artifacts unless explicitly selected with
+  `AGENTARI_BUILD_DIRECTORY`.
