@@ -128,9 +128,9 @@ AGENTARI_TRAIN_RUN_ROOT=/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/long-cont
 agentari-train-start --seed 424242 --evaluation-every-cycles 100
 ```
 
-The historical `agentari-train-512` and `agentari-512` names remain as
-compatibility aliases for the active dense 12K model. They no longer select a
-separate small training run.
+The `agentari-train-512` and `agentari-512` aliases select the dedicated
+750M model shape with a 512-token training window. Training data is read from
+the T7 while model and runtime state are kept on the internal SSD.
 
 Useful environment overrides are `AGENTARI_TRAIN_CORPUS_ROOT`,
 `AGENTARI_TRAIN_RUN_ROOT`, `AGENTARI_TRAIN_CHECKPOINT`,

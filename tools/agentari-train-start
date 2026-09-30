@@ -20,7 +20,7 @@ Environment overrides:
   AGENTARI_TRAIN_CHECKPOINT   Explicit checkpoint to resume/write
   AGENTARI_TRAIN_PROFILE      Profile; defaults to dense-700m-12k
   AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY
-                              T7/internal path for streamed FP32 moments
+                              Path for streamed FP32 moments
   AGENTARI_TRAIN_REQUIRE_T7   1 refuses internal-storage fallback (default: 0)
   AGENTARI_TRAIN_NICE         Process niceness; defaults to 19 (lowest CPU priority)
   AGENTARI_TRAIN_IONICE_CLASS I/O class; defaults to 3 (idle I/O)

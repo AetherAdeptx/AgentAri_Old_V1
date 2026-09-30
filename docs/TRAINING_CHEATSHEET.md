@@ -49,8 +49,8 @@ agentari-512
 ```
 
 That alias uses the `dense-750m-16k` model shape with a 512-token training
-window. Small status, sample, manifest, and log files use the internal SSD;
-the T7 retains the corpus, checkpoint, and streamed optimizer moments.
+window. Runtime files, the checkpoint, and streamed optimizer moments use the
+internal SSD; the T7 retains the corpus and prepared training data.
 
 Useful environment controls include `AGENTARI_TRAIN_CORPUS_ROOT`,
 `AGENTARI_TRAIN_RUN_ROOT`, `AGENTARI_TRAIN_CHECKPOINT`,

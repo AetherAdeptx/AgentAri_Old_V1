@@ -162,9 +162,9 @@ agentari-train-stop
 agentari-512
 ```
 
-`agentari-train-512` keeps small runtime files on the internal SSD while
-placing the checkpoint and streamed optimizer moments on the T7. The corpus
-remains on the T7. `agentari-512` opens the matching checkpoint when it exists.
+`agentari-train-512` keeps all runtime files, the checkpoint, and streamed
+optimizer moments on the internal SSD while reading the corpus from the T7.
+`agentari-512` opens the matching internal checkpoint when it exists.
 
 Add supported text files anywhere under
 `/var/mnt/Storage/AI-Data/AgentAri/TrainingData`; the next cycle discovers them
