@@ -10,9 +10,17 @@ agentari
 ```
 
 For the long-running 750M experiment with a 512-token training window, use
-`agentari-train-512`; its small runtime state is local while the corpus and
-all model state stay on the internal SSD. Use `agentari-512` to open that
-internal checkpoint.
+`agentari-train-512`; its corpus and prepared training data stay on the T7,
+while all model and runtime state stays on the internal SSD. Use `agentari-512`
+to open that internal checkpoint.
+
+The current 750M/512-token layout is:
+
+- T7: `TrainingData/`, `CuratedData/`, and `AgenticData/`
+- Internal SSD: `TrainingRuns/dense-750m-16k-512/`, including logs, optimizer
+  state, checkpoints, manifests, and the Wikipedia RAG sidecar
+- Periodic checkpoints: every 100 passes; a graceful stop also saves a final
+  resumable checkpoint
 
 `agentari-doctor` is read-only and does not use a package manager or network.
 For a fresh disconnected checkout, build the console and tests with:

@@ -167,9 +167,11 @@ optimizer moments on the internal SSD while reading the corpus from the T7.
 `agentari-512` opens the matching internal checkpoint when it exists.
 
 Add supported text files anywhere under
-`/var/mnt/Storage/AI-Data/AgentAri/TrainingData`; the next cycle discovers them
+`/var/mnt/T7-AI/GGUF/AgentAri-Data/TrainingData`; the next cycle discovers them
 automatically. Books, conversations, dictionaries, and the compressed English
-Wikipedia dump are separated there without copying the original data. See
+Wikipedia dump are separated there without copying the original data. If the
+T7 is unavailable, `AGENTARI_TRAIN_CORPUS_ROOT` can point to another corpus.
+See
 [`docs/AUTOMATED_TRAINING.md`](docs/AUTOMATED_TRAINING.md) for sampling and
 resume options. Common C/C++, Python, Rust, Go, JavaScript/TypeScript, shell,
 and other source files are supported. Add extra suffixes to

@@ -22,7 +22,7 @@ agentari_path_is_mounted_t7() {
 if [[ -n "${AGENTARI_STORAGE_ROOT:-}" ]]; then
     :
 elif agentari_path_is_mounted_t7 "$AGENTARI_T7_PRIMARY_ROOT"; then
-    # Prefer the mounted T7 for large corpora and checkpoints. A marker file is
+    # Prefer the mounted T7 for large corpora and default training storage. A marker file is
     # useful inventory metadata but is not required for normal operation.
     AGENTARI_STORAGE_ROOT="$AGENTARI_T7_PRIMARY_ROOT"
 elif agentari_path_is_mounted_t7 "$AGENTARI_T7_STORAGE_ROOT"; then
