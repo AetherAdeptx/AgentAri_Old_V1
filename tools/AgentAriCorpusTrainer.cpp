@@ -1,6 +1,7 @@
 #include "agentari/ByteLanguageModel.hpp"
 #include "agentari/LosslessRag.hpp"
 #include "agentari/Parallel.hpp"
+#include "agentari/Profiler.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,7 @@
 #include <vector>
 
 #if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -121,6 +123,8 @@ struct TrainerOptions final {
     bool include_compressed{true};
     bool checkpoint_enabled{true};
     bool prefetch_enabled{true};
+    bool profiling_enabled{false};
+    bool persist_samples{false};
     bool stream_optimizer_state{false};
     std::filesystem::path optimizer_state_directory{};
 };
@@ -130,11 +134,17 @@ struct TrainerStatus final {
     std::uint64_t process_id{0U};
     std::size_t cycle{0U};
     std::size_t total_updates{0U};
+    std::uint64_t total_training_tokens{0U};
     std::size_t cycle_updates{0U};
     std::size_t sample_bytes{0U};
     std::size_t source_offset{0U};
     float loss{0.0F};
     float validation_loss{-1.0F};
+    double tokens_per_second{0.0};
+    double bytes_per_second{0.0};
+    double updates_per_hour{0.0};
+    double mean_update_milliseconds{0.0};
+    std::uint64_t peak_rss_bytes{0U};
     std::filesystem::path source{};
     std::filesystem::path checkpoint{};
     std::string message{};
@@ -200,13 +210,10 @@ bool is_wikipedia_source(const std::filesystem::path& path) {
            normalized.find("enwiki") != std::string::npos;
 }
 
-std::string exact_bytes(const std::vector<std::size_t>& bytes) {
+std::string exact_bytes(const std::vector<std::uint8_t>& bytes) {
     std::string result;
     result.reserve(bytes.size());
-    for (const std::size_t value : bytes) {
-        if (value > 255U) {
-            throw std::invalid_argument("sample byte exceeds the byte vocabulary");
-        }
+    for (const std::uint8_t value : bytes) {
         result.push_back(static_cast<char>(static_cast<unsigned char>(value)));
     }
     return result;
@@ -512,7 +519,7 @@ public:
     SequentialCompressedSampler(const SequentialCompressedSampler&) = delete;
     SequentialCompressedSampler& operator=(const SequentialCompressedSampler&) = delete;
 
-    std::vector<std::size_t> sample(const std::filesystem::path& path,
+    std::vector<std::uint8_t> sample(const std::filesystem::path& path,
                                     const std::size_t maximum_bytes,
                                     const std::uint64_t resume_offset,
                                     std::size_t& offset) {
@@ -520,7 +527,7 @@ public:
             open(path, resume_offset);
         }
         offset = static_cast<std::size_t>(offset_);
-        std::vector<std::size_t> result = read(maximum_bytes);
+        std::vector<std::uint8_t> result = read(maximum_bytes);
         if (result.empty()) {
             // The final partial block has already been delivered. Wrap only
             // after the complete compressed source has been traversed.
@@ -585,8 +592,8 @@ private:
         offset_ = bytes;
     }
 
-    std::vector<std::size_t> read(const std::size_t maximum_bytes) {
-        std::vector<std::size_t> result;
+    std::vector<std::uint8_t> read(const std::size_t maximum_bytes) {
+        std::vector<std::uint8_t> result;
         result.reserve(maximum_bytes);
         std::array<unsigned char, 8192U> buffer{};
         while (result.size() < maximum_bytes) {
@@ -594,7 +601,7 @@ private:
             const std::size_t count = std::fread(buffer.data(), sizeof(unsigned char), requested,
                                                   stream_);
             for (std::size_t index = 0U; index < count; ++index) {
-                result.push_back(static_cast<std::size_t>(buffer[index]));
+                result.push_back(buffer[index]);
             }
             if (count < requested) {
                 break;
@@ -641,7 +648,7 @@ bool write_compressed_cursor_state(const std::filesystem::path& path,
     return true;
 }
 
-std::vector<std::size_t> read_plain_sample(const std::filesystem::path& path,
+std::vector<std::uint8_t> read_plain_sample(const std::filesystem::path& path,
                                            const std::size_t offset,
                                            const std::size_t maximum_bytes) {
     std::ifstream input(path, std::ios::binary);
@@ -652,11 +659,11 @@ std::vector<std::size_t> read_plain_sample(const std::filesystem::path& path,
     if (!input) {
         throw std::runtime_error("could not seek corpus source: " + path.string());
     }
-    std::vector<std::size_t> result;
+    std::vector<std::uint8_t> result;
     result.reserve(maximum_bytes);
     char value = '\0';
     while (result.size() < maximum_bytes && input.get(value)) {
-        result.push_back(static_cast<std::size_t>(static_cast<unsigned char>(value)));
+        result.push_back(static_cast<std::uint8_t>(static_cast<unsigned char>(value)));
     }
     return result;
 }
@@ -700,12 +707,13 @@ std::size_t align_plain_sample_offset(const std::filesystem::path& path,
     return 0U;
 }
 
-std::vector<std::size_t> sample_source(const std::filesystem::path& path,
+std::vector<std::uint8_t> sample_source(const std::filesystem::path& path,
                                        const TrainerOptions& options,
                                        std::mt19937_64& random,
                                        SequentialCompressedSampler& compressed_sampler,
                                        const std::uint64_t compressed_resume_offset,
                                        std::size_t& offset) {
+    agentari::profile::Scope profile_scope(agentari::profile::Event::corpus_read);
     if (is_compressed(path)) {
         return compressed_sampler.sample(path, options.sample_bytes,
                                          compressed_resume_offset, offset);
@@ -727,7 +735,7 @@ std::vector<std::size_t> sample_source(const std::filesystem::path& path,
 
 struct PrefetchedSample final {
     std::filesystem::path source;
-    std::vector<std::size_t> bytes;
+    std::vector<std::uint8_t> bytes;
     std::size_t source_offset{0U};
     CompressedCursorState compressed_cursor{};
     bool advances_compressed_cursor{false};
@@ -757,12 +765,12 @@ PrefetchedSample prepare_sample(
 }
 
 bool write_sample(const std::filesystem::path& path,
-                  const std::vector<std::size_t>& sample) {
+                  const std::vector<std::uint8_t>& sample) {
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     if (!output) {
         return false;
     }
-    for (const std::size_t value : sample) {
+    for (const std::uint8_t value : sample) {
         output.put(static_cast<char>(static_cast<unsigned char>(value)));
     }
     return output.good();
@@ -784,10 +792,16 @@ bool write_status(const std::filesystem::path& path, const TrainerStatus& status
            << "pid=" << status.process_id << '\n'
            << "cycle=" << status.cycle << '\n'
            << "total_updates=" << status.total_updates << '\n'
+           << "total_training_tokens=" << status.total_training_tokens << '\n'
            << "cycle_updates=" << status.cycle_updates << '\n'
            << "sample_bytes=" << status.sample_bytes << '\n'
            << "source_offset=" << status.source_offset << '\n'
            << "loss=" << std::setprecision(8) << status.loss << '\n'
+           << "tokens_per_second=" << status.tokens_per_second << '\n'
+           << "bytes_per_second=" << status.bytes_per_second << '\n'
+           << "updates_per_hour=" << status.updates_per_hour << '\n'
+           << "mean_update_ms=" << status.mean_update_milliseconds << '\n'
+           << "peak_rss_bytes=" << status.peak_rss_bytes << '\n'
            << "validation_loss=" << std::setprecision(8) << status.validation_loss << '\n'
            << "source=" << status.source.string() << '\n'
            << "checkpoint=" << status.checkpoint.string() << '\n'
@@ -802,6 +816,57 @@ bool write_status(const std::filesystem::path& path, const TrainerStatus& status
         return false;
     }
     return true;
+}
+
+std::uint64_t peak_resident_bytes() noexcept {
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+    rusage usage{};
+    if (::getrusage(RUSAGE_SELF, &usage) != 0 || usage.ru_maxrss < 0) {
+        return 0U;
+    }
+#if defined(__APPLE__)
+    return static_cast<std::uint64_t>(usage.ru_maxrss);
+#else
+    return static_cast<std::uint64_t>(usage.ru_maxrss) * 1024U;
+#endif
+#else
+    return 0U;
+#endif
+}
+
+bool write_profile_report(const std::filesystem::path& path,
+                          const agentari::profile::Snapshot& snapshot) {
+    const std::filesystem::path temporary = path.string() + ".tmp";
+    std::ofstream output(temporary, std::ios::out | std::ios::trunc);
+    if (!output) {
+        return false;
+    }
+    output << "AGENTARI_PROFILE_V1\n"
+           << "training_tokens=" << snapshot.training_tokens << '\n'
+           << "training_bytes=" << snapshot.training_bytes << '\n'
+           << "optimizer_updates=" << snapshot.optimizer_updates << '\n'
+           << "update_nanoseconds=" << snapshot.update_nanoseconds << '\n'
+           << "peak_rss_bytes=" << peak_resident_bytes() << '\n'
+           << "event\tcalls\tnanoseconds\tbytes\n";
+    for (std::size_t index = 0U; index < agentari::profile::event_count; ++index) {
+        const auto event = static_cast<agentari::profile::Event>(index);
+        const agentari::profile::Counter& counter = snapshot.events[index];
+        output << agentari::profile::event_name(event) << '\t'
+               << counter.calls << '\t' << counter.nanoseconds << '\t'
+               << counter.bytes << '\n';
+    }
+    output.flush();
+    if (!output.good()) {
+        return false;
+    }
+    std::error_code error;
+    std::filesystem::rename(temporary, path, error);
+    if (error) {
+        std::filesystem::remove(path, error);
+        error.clear();
+        std::filesystem::rename(temporary, path, error);
+    }
+    return !error;
 }
 
 void append_log(const std::filesystem::path& path, const std::string_view message) {
@@ -832,6 +897,8 @@ void print_usage(const char* program) {
               << "  --checkpoint-every-cycles N   Save periodically and on graceful stop\n"
               << "  --cycle-delay-ms N            Pause between cycles\n"
               << "  --no-prefetch                 Disable one-sample asynchronous read-ahead\n"
+              << "  --profile                     Enable low-overhead hot-path counters\n"
+              << "  --persist-samples             Keep the latest exact sample.bin for reproduction\n"
               << "  --stream-optimizer-state     Keep exact FP32 AdamW moments on disk to reduce RAM\n"
               << "  --optimizer-state-directory PATH  Directory for streamed optimizer moments\n"
               << "  --in-memory-optimizer        Keep AdamW moments in RAM (default)\n"
@@ -872,6 +939,14 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
             }
             if (argument == "--no-prefetch") {
                 options.prefetch_enabled = false;
+                continue;
+            }
+            if (argument == "--profile") {
+                options.profiling_enabled = true;
+                continue;
+            }
+            if (argument == "--persist-samples") {
+                options.persist_samples = true;
                 continue;
             }
             if (argument == "--no-checkpoint") {
@@ -1043,6 +1118,8 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_stop_signal);
     agentari::parallel::set_default_worker_count(options.workers);
     agentari::parallel::set_max_cpu_usage_percent(options.max_cpu_usage_percent);
+    agentari::profile::reset();
+    agentari::profile::set_enabled(options.profiling_enabled);
 
     TrainerStatus status;
     status.process_id = current_process_id();
@@ -1144,11 +1221,15 @@ int main(int argc, char** argv) {
         }
 
         while (!stop_requested.load(std::memory_order_acquire)) {
-            PrefetchedSample prepared = options.prefetch_enabled
-                                            ? prefetched_sample.get()
-                                            : prepare_sample(training_sources, options, random,
-                                                             compressed_sampler,
-                                                             compressed_cursor);
+            PrefetchedSample prepared;
+            if (options.prefetch_enabled) {
+                agentari::profile::Scope wait_profile(
+                    agentari::profile::Event::prefetch_wait);
+                prepared = prefetched_sample.get();
+            } else {
+                prepared = prepare_sample(training_sources, options, random,
+                                          compressed_sampler, compressed_cursor);
+            }
             if (prepared.advances_compressed_cursor) {
                 compressed_cursor = prepared.compressed_cursor;
                 if (!write_compressed_cursor_state(compressed_cursor_path, compressed_cursor)) {
@@ -1161,18 +1242,26 @@ int main(int argc, char** argv) {
                 // using CPU for forward/backward computation.
                 prefetched_sample = launch_prefetch();
             }
-            if (prepared.bytes.size() < 2U ||
-                !write_sample(sample_path, prepared.bytes)) {
+            if (prepared.bytes.size() < 2U) {
                 append_log(options.log_path,
                            "sample failed source=" + prepared.source.string());
                 continue;
             }
-            if (wikipedia_rag.healthy() && is_wikipedia_source(prepared.source) &&
-                !wikipedia_rag.append(prepared.source.string(),
-                                      static_cast<std::uint64_t>(prepared.source_offset),
-                                      exact_bytes(prepared.bytes))) {
+            if (options.persist_samples && !write_sample(sample_path, prepared.bytes)) {
                 append_log(options.log_path,
-                           "wikipedia RAG append failed: " + wikipedia_rag.error());
+                           "sample persistence failed source=" + prepared.source.string());
+                continue;
+            }
+            if (wikipedia_rag.healthy() && is_wikipedia_source(prepared.source) &&
+                !prepared.bytes.empty()) {
+                agentari::profile::Scope rag_profile(agentari::profile::Event::rag_append,
+                                                      prepared.bytes.size());
+                if (!wikipedia_rag.append(prepared.source.string(),
+                                          static_cast<std::uint64_t>(prepared.source_offset),
+                                          exact_bytes(prepared.bytes))) {
+                    append_log(options.log_path,
+                               "wikipedia RAG append failed: " + wikipedia_rag.error());
+                }
             }
 
             status.cycle += 1U;
@@ -1185,7 +1274,6 @@ int main(int argc, char** argv) {
             (void)write_status(options.status_path, status);
 
             agentari::nn::ByteTrainingConfig training;
-            training.source_files = {sample_path};
             training.maximum_bytes_per_file = prepared.bytes.size();
             training.maximum_windows_per_file = options.windows_per_sample;
             training.maximum_updates = options.updates_per_cycle;
@@ -1198,11 +1286,37 @@ int main(int argc, char** argv) {
             // this false makes the recorded source offset faithful and lets a
             // sequential Wikipedia cursor eventually expose every block.
             training.randomize_source_offsets = false;
-            const agentari::nn::ByteTrainingReport report = model.train(training, stop_requested);
+            const agentari::nn::ByteTrainingReport report =
+                model.train_bytes(prepared.bytes, training, stop_requested);
             status.cycle_updates = report.optimizer_updates;
             status.total_updates = model.optimizer_update_count();
+            if (report.token_count >
+                std::numeric_limits<std::uint64_t>::max() - status.total_training_tokens) {
+                throw std::overflow_error("trainer total token count overflow");
+            }
+            status.total_training_tokens += report.token_count;
             checkpoint_dirty = checkpoint_dirty || report.optimizer_updates > 0U;
             status.loss = report.mean_loss;
+            const agentari::profile::Snapshot profile = agentari::profile::snapshot();
+            status.peak_rss_bytes = peak_resident_bytes();
+            if (profile.update_nanoseconds > 0U) {
+                const double elapsed_seconds =
+                    static_cast<double>(profile.update_nanoseconds) / 1.0e9;
+                status.tokens_per_second =
+                    static_cast<double>(profile.training_tokens) / elapsed_seconds;
+                status.bytes_per_second =
+                    static_cast<double>(profile.training_bytes) / elapsed_seconds;
+                status.updates_per_hour =
+                    static_cast<double>(profile.optimizer_updates) * 3600.0 /
+                    elapsed_seconds;
+                status.mean_update_milliseconds =
+                    static_cast<double>(profile.update_nanoseconds) /
+                    static_cast<double>(profile.optimizer_updates) / 1.0e6;
+            }
+            if (options.profiling_enabled &&
+                !write_profile_report(options.run_directory / "profile.status", profile)) {
+                append_log(options.log_path, "could not write profiling status");
+            }
             status.validation_loss = -1.0F;
             if (!report.stopped && !validation_sources.empty() &&
                 options.evaluation_every_cycles > 0U &&

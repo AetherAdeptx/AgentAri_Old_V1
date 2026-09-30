@@ -133,6 +133,7 @@ private:
     std::size_t head_dimension_;
     std::size_t rotary_dimension_;
     float rope_theta_;
+    std::shared_ptr<const RopeTable> rope_table_;
     Linear query_;
     Linear key_;
     Linear value_;

@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -81,6 +82,10 @@ public:
 
     [[nodiscard]] ByteTrainingReport train(const ByteTrainingConfig& config,
                                            std::atomic_bool& stop_requested);
+    [[nodiscard]] ByteTrainingReport train_bytes(
+        std::span<const std::uint8_t> bytes,
+        const ByteTrainingConfig& config,
+        std::atomic_bool& stop_requested);
     [[nodiscard]] ByteEvaluationReport evaluate(const ByteEvaluationConfig& config) const;
     void save_checkpoint(const std::string& path) const;
     void load_checkpoint(const std::string& path);
@@ -118,6 +123,10 @@ private:
     std::string loaded_checkpoint_path_;
 
     TransformerTrainer& ensure_trainer();
+    [[nodiscard]] ByteTrainingReport train_impl(
+        const ByteTrainingConfig& config,
+        std::atomic_bool& stop_requested,
+        std::span<const std::uint8_t> source_bytes);
 
     [[nodiscard]] static std::vector<std::uint8_t> read_bytes(
         const std::filesystem::path& path,

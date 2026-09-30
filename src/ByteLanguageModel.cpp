@@ -1,4 +1,5 @@
 #include "agentari/ByteLanguageModel.hpp"
+#include "agentari/Profiler.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -438,6 +439,7 @@ std::vector<std::uint8_t> ByteLanguageModel::read_bytes(
     const std::size_t maximum_bytes,
     std::size_t& bytes_read,
     std::mt19937_64* random) {
+    profile::Scope profile_scope(profile::Event::corpus_read);
     if (maximum_bytes < 2U) {
         throw std::invalid_argument("maximum training bytes per file must be at least two");
     }
@@ -474,9 +476,29 @@ std::vector<std::uint8_t> ByteLanguageModel::read_bytes(
 
 ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
                                             std::atomic_bool& stop_requested) {
+    return train_impl(config, stop_requested, {});
+}
+
+ByteTrainingReport ByteLanguageModel::train_bytes(
+    const std::span<const std::uint8_t> bytes,
+    const ByteTrainingConfig& config,
+    std::atomic_bool& stop_requested) {
+    if (bytes.size() < 2U) {
+        throw std::invalid_argument("in-memory byte training requires at least two bytes");
+    }
+    return train_impl(config, stop_requested, bytes);
+}
+
+ByteTrainingReport ByteLanguageModel::train_impl(
+    const ByteTrainingConfig& config,
+    std::atomic_bool& stop_requested,
+    const std::span<const std::uint8_t> source_bytes) {
     TransformerTrainer& trainer = ensure_trainer();
-    if (config.source_files.empty()) {
+    if (config.source_files.empty() && source_bytes.empty()) {
         throw std::invalid_argument("byte training requires at least one source file");
+    }
+    if (!config.source_files.empty() && !source_bytes.empty()) {
+        throw std::invalid_argument("byte training accepts files or in-memory bytes, not both");
     }
     if (config.maximum_updates == 0U || config.epochs == 0U) {
         throw std::invalid_argument("byte training updates and epochs must be non-zero");
@@ -582,7 +604,8 @@ ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
     for (std::size_t epoch = 0U; epoch < config.epochs &&
                                   report.optimizer_updates < config.maximum_updates;
          ++epoch) {
-        for (const std::filesystem::path& path : config.source_files) {
+        const std::size_t source_count = source_bytes.empty() ? config.source_files.size() : 1U;
+        for (std::size_t source_index = 0U; source_index < source_count; ++source_index) {
             if (stop_requested.load(std::memory_order_acquire) ||
                 time_limit_reached() ||
                 report.optimizer_updates >= config.maximum_updates) {
@@ -592,9 +615,19 @@ ByteTrainingReport ByteLanguageModel::train(const ByteTrainingConfig& config,
                 break;
             }
             std::size_t bytes_read = 0U;
-            std::mt19937_64* random_source = config.randomize_source_offsets ? &random : nullptr;
-            const std::vector<std::uint8_t> bytes = read_bytes(
-                path, config.maximum_bytes_per_file, bytes_read, random_source);
+            std::vector<std::uint8_t> owned_bytes;
+            std::span<const std::uint8_t> bytes;
+            if (source_bytes.empty()) {
+                std::mt19937_64* random_source =
+                    config.randomize_source_offsets ? &random : nullptr;
+                owned_bytes = read_bytes(config.source_files[source_index],
+                                         config.maximum_bytes_per_file,
+                                         bytes_read, random_source);
+                bytes = owned_bytes;
+            } else {
+                bytes = source_bytes;
+                bytes_read = bytes.size();
+            }
             if (epoch == 0U) {
                 if (report.source_bytes > std::numeric_limits<std::size_t>::max() - bytes_read) {
                     throw std::overflow_error("byte training source byte count overflow");

@@ -771,7 +771,7 @@ public:
         return library;
     }
     [[nodiscard]] std::vector<StaticMemoryEntry> search(const std::string_view query, const std::size_t maximum_results=8U) const {
-        std::vector<StaticMemoryEntry> matches; if(query.empty()) return matches;
+        std::vector<StaticMemoryEntry> matches; if(query.empty() || maximum_results == 0U) return matches;
         std::string needle(query); for(char& c:needle) if(c>='A'&&c<='Z') c=static_cast<char>(c-'A'+'a');
         for (const StaticMemoryEntry& entry : entries()) { std::string haystack(entry.key); haystack.push_back(' '); haystack.append(entry.category); for(char& c:haystack) if(c>='A'&&c<='Z') c=static_cast<char>(c-'A'+'a'); if(haystack.find(needle)!=std::string::npos) { matches.push_back(entry); if(matches.size()>=maximum_results) break; } }
         return matches;

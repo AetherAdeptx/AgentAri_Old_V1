@@ -353,7 +353,7 @@ private:
         const std::size_t center = (layer_count - 1U) / 2U;
         order.push_back(center);
         for (std::size_t offset = 1U; offset < layer_count; ++offset) {
-            if (center + offset < layer_count) {
+            if (offset < layer_count - center) {
                 order.push_back(center + offset);
             }
             if (center >= offset) {

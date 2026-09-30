@@ -1,19 +1,24 @@
 #include "agentari/Tensor.hpp"
+#include "agentari/CheckedMath.hpp"
 #include "agentari/Kernel.hpp"
 #include "agentari/Parallel.hpp"
+#include "agentari/Profiler.hpp"
 #include "agentari/System.hpp"
 #include "agentari/VulkanBackend.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
+#include <unordered_map>
 #include <utility>
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -103,9 +108,41 @@ void scaled_add(float* output, const float* values, const float scalar,
     }
 }
 
+#if defined(__x86_64__) || defined(__i386__)
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+void scale_in_place_avx2(float* values, const float scalar,
+                         const std::size_t count) noexcept {
+    const __m256 multiplier = _mm256_set1_ps(scalar);
+    std::size_t index = 0U;
+    for (; index + 8U <= count; index += 8U) {
+        _mm256_storeu_ps(values + index,
+                         _mm256_mul_ps(_mm256_loadu_ps(values + index), multiplier));
+    }
+    for (; index < count; ++index) {
+        values[index] *= scalar;
+    }
+}
+#endif
+#endif
+
+void scale_in_place(float* values, const float scalar, const std::size_t count) noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+#if defined(__GNUC__) || defined(__clang__)
+    if (agentari::system::cpu_capabilities().avx2) {
+        scale_in_place_avx2(values, scalar, count);
+        return;
+    }
+#endif
+#endif
+    for (std::size_t index = 0U; index < count; ++index) {
+        values[index] *= scalar;
+    }
+}
+
 void tiled_matmul(const float* left, const float* right, float* output,
                   const std::size_t rows, const std::size_t inner,
-                  const std::size_t columns) {
+                  const std::size_t columns, const float* bias = nullptr) {
     // 64 x 128 FP32 tiles keep a right-hand block near L1/L2 size while each
     // worker exclusively owns its output row. This is exact ordinary FP32
     // GEMM arithmetic, with no model-weight packing or duplicate storage.
@@ -134,6 +171,11 @@ void tiled_matmul(const float* left, const float* right, float* output,
                 }
             }
         }
+        if (bias != nullptr) {
+            for (std::size_t column = 0U; column < columns; ++column) {
+                output_row[column] += bias[column];
+            }
+        }
     }, parallel_config);
 }
 
@@ -148,10 +190,7 @@ std::size_t element_count(const Shape& shape) {
             count = 0U;
             continue;
         }
-        if (count != 0U && count > std::numeric_limits<std::size_t>::max() / dimension) {
-            throw std::overflow_error("tensor shape is too large");
-        }
-        count *= dimension;
+        count = agentari::checked_mul_size(count, dimension, "tensor shape is too large");
     }
     return count;
 }
@@ -444,6 +483,10 @@ Tensor::Tensor(Shape shape, float value, bool requires_grad, bool allocate_gradi
     if (requires_grad && allocate_gradient) {
         implementation_->grad.assign(implementation_->data.size(), 0.0F);
     }
+    const std::size_t buffers = 1U + (requires_grad && allocate_gradient ? 1U : 0U);
+    profile::record(profile::Event::tensor_allocation, 0U,
+                    static_cast<std::uint64_t>(implementation_->data.size()) *
+                        sizeof(float) * buffers);
 }
 
 Tensor::Tensor(Shape shape, std::vector<float> values, bool requires_grad,
@@ -459,6 +502,10 @@ Tensor::Tensor(Shape shape, std::vector<float> values, bool requires_grad,
     if (requires_grad && allocate_gradient) {
         implementation_->grad.assign(implementation_->data.size(), 0.0F);
     }
+    const std::size_t buffers = 1U + (requires_grad && allocate_gradient ? 1U : 0U);
+    profile::record(profile::Event::tensor_allocation, 0U,
+                    static_cast<std::uint64_t>(implementation_->data.size()) *
+                        sizeof(float) * buffers);
 }
 
 Tensor::Tensor(std::shared_ptr<detail::TensorImpl> implementation)
@@ -583,6 +630,7 @@ void Tensor::backward() const {
 }
 
 void Tensor::backward(const Tensor& gradient) const {
+    profile::Scope profile_scope(profile::Event::backward);
     require_defined(*this, "backward");
     require_defined(gradient, "backward");
     if (!requires_grad()) {
@@ -835,6 +883,7 @@ Tensor operator/(const Tensor& value, float scalar) {
 }
 
 Tensor matmul(const Tensor& left, const Tensor& right) {
+    profile::Scope profile_scope(profile::Event::matmul_forward);
     require_defined(left, "matmul");
     require_defined(right, "matmul");
     if (left.ndim() != 2U || right.ndim() != 2U || left.shape()[0] == 0U ||
@@ -882,6 +931,7 @@ Tensor matmul(const Tensor& left, const Tensor& right) {
                     parallel::Config gradient_config;
                     gradient_config.minimum_parallel_work = 64U;
                     if (left_impl->requires_grad) {
+                        profile::Scope input_profile(profile::Event::matmul_backward_input);
                         parallel::parallel_for(0U, rows, [&](std::size_t row) {
                             const float* output_gradient =
                                 result->grad.data() + row * columns;
@@ -894,6 +944,7 @@ Tensor matmul(const Tensor& left, const Tensor& right) {
                         }, gradient_config);
                     }
                     if (right_impl->requires_grad) {
+                        profile::Scope weight_profile(profile::Event::matmul_backward_weight);
                         parallel::parallel_for(0U, inner, [&](std::size_t index) {
                             float* right_gradient = right_impl->grad.data() + index * columns;
                             for (std::size_t row = 0U; row < rows; ++row) {
@@ -904,6 +955,98 @@ Tensor matmul(const Tensor& left, const Tensor& right) {
                         }, gradient_config);
                     }
                 });
+    return output;
+}
+
+Tensor linear_with_bias(const Tensor& input,
+                        const Tensor& weight,
+                        const Tensor& bias) {
+    profile::Scope profile_scope(profile::Event::matmul_forward);
+    require_defined(input, "linear_with_bias");
+    require_defined(weight, "linear_with_bias");
+    require_defined(bias, "linear_with_bias");
+    if (input.ndim() != 2U || weight.ndim() != 2U || bias.ndim() != 1U ||
+        input.shape()[0] == 0U || input.shape()[1] == 0U || weight.shape()[1] == 0U ||
+        input.shape()[1] != weight.shape()[0] || bias.shape()[0] != weight.shape()[1]) {
+        throw std::invalid_argument(
+            "linear_with_bias requires [rows, inputs], [inputs, outputs], and [outputs]");
+    }
+    const std::size_t rows = input.shape()[0];
+    const std::size_t inner = input.shape()[1];
+    const std::size_t columns = weight.shape()[1];
+    const std::size_t output_count = agentari::checked_mul_size(
+        rows, columns, "linear output shape is too large");
+    std::vector<float> output_data(output_count, 0.0F);
+    bool used_vulkan = false;
+    if (tensor_backend() == TensorBackend::vulkan) {
+        if (gpu::VulkanComputeBackend* backend =
+                selected_vulkan_backend.load(std::memory_order_acquire);
+            backend != nullptr) {
+            used_vulkan = backend->matmul(input.values().data(), rows, inner,
+                                          weight.values().data(), columns,
+                                          output_data.data());
+        }
+    }
+    if (used_vulkan) {
+        parallel::Config bias_config;
+        bias_config.minimum_parallel_work = 16U;
+        parallel::parallel_for(0U, rows, [&](const std::size_t row) {
+            float* output_row = output_data.data() + row * columns;
+            for (std::size_t column = 0U; column < columns; ++column) {
+                output_row[column] += bias.values()[column];
+            }
+        }, bias_config);
+    } else {
+        tiled_matmul(input.values().data(), weight.values().data(), output_data.data(),
+                     rows, inner, columns, bias.values().data());
+    }
+
+    Tensor output(Shape{rows, columns}, std::move(output_data),
+                  should_track(input, weight) || should_track(bias), false);
+    const auto input_impl = input.internal();
+    const auto weight_impl = weight.internal();
+    const auto bias_impl = bias.internal();
+    const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
+    attach_node(output, {input_impl, weight_impl, bias_impl},
+                [input_impl, weight_impl, bias_impl, output_impl,
+                 rows, inner, columns]() {
+        const auto result = output_impl.lock();
+        if (result == nullptr) {
+            return;
+        }
+        parallel::Config gradient_config;
+        gradient_config.minimum_parallel_work = 64U;
+        if (input_impl->requires_grad) {
+            profile::Scope input_profile(profile::Event::matmul_backward_input);
+            parallel::parallel_for(0U, rows, [&](const std::size_t row) {
+                const float* output_gradient = result->grad.data() + row * columns;
+                for (std::size_t index = 0U; index < inner; ++index) {
+                    input_impl->grad[row * inner + index] += dot_product(
+                        output_gradient, weight_impl->data.data() + index * columns,
+                        columns);
+                }
+            }, gradient_config);
+        }
+        if (weight_impl->requires_grad) {
+            profile::Scope weight_profile(profile::Event::matmul_backward_weight);
+            parallel::parallel_for(0U, inner, [&](const std::size_t index) {
+                float* weight_gradient = weight_impl->grad.data() + index * columns;
+                for (std::size_t row = 0U; row < rows; ++row) {
+                    scaled_add(weight_gradient, result->grad.data() + row * columns,
+                               input_impl->data[row * inner + index], columns);
+                }
+            }, gradient_config);
+        }
+        if (bias_impl->requires_grad) {
+            parallel::parallel_for(0U, columns, [&](const std::size_t column) {
+                float gradient = 0.0F;
+                for (std::size_t row = 0U; row < rows; ++row) {
+                    gradient += result->grad[row * columns + column];
+                }
+                bias_impl->grad[column] += gradient;
+            }, gradient_config);
+        }
+    });
     return output;
 }
 
@@ -925,6 +1068,52 @@ Tensor silu(const Tensor& value) {
                                  return sigmoid_value * (1.0F + input * (1.0F - sigmoid_value));
                              },
                              gpu::ElementwiseOperation::silu);
+}
+
+Tensor swiglu_product(const Tensor& gate_pre_activation, const Tensor& value) {
+    require_defined(gate_pre_activation, "swiglu_product");
+    require_defined(value, "swiglu_product");
+    if (gate_pre_activation.shape() != value.shape() || gate_pre_activation.numel() == 0U) {
+        throw std::invalid_argument("swiglu_product requires equal non-empty tensor shapes");
+    }
+    std::vector<float> output_data(value.numel(), 0.0F);
+    parallel::Config parallel_config;
+    parallel_config.minimum_parallel_work = 2048U;
+    parallel::parallel_for(0U, output_data.size(), [&](const std::size_t index) {
+        const float gate = gate_pre_activation.values()[index];
+        const float sigmoid_value = 1.0F / (1.0F + std::exp(-gate));
+        output_data[index] = gate * sigmoid_value * value.values()[index];
+    }, parallel_config);
+
+    Tensor output(value.shape(), std::move(output_data),
+                  should_track(gate_pre_activation, value), false);
+    const auto gate_impl = gate_pre_activation.internal();
+    const auto value_impl = value.internal();
+    const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
+    attach_node(output, {gate_impl, value_impl},
+                [gate_impl, value_impl, output_impl]() {
+        const auto result = output_impl.lock();
+        if (result == nullptr) {
+            return;
+        }
+        parallel::Config gradient_config;
+        gradient_config.minimum_parallel_work = 2048U;
+        parallel::parallel_for(0U, result->data.size(), [&](const std::size_t index) {
+            const float gate = gate_impl->data[index];
+            const float sigmoid_value = 1.0F / (1.0F + std::exp(-gate));
+            const float output_gradient = result->grad[index];
+            if (gate_impl->requires_grad) {
+                const float silu_derivative =
+                    sigmoid_value * (1.0F + gate * (1.0F - sigmoid_value));
+                gate_impl->grad[index] +=
+                    output_gradient * silu_derivative * value_impl->data[index];
+            }
+            if (value_impl->requires_grad) {
+                value_impl->grad[index] += output_gradient * gate * sigmoid_value;
+            }
+        }, gradient_config);
+    });
+    return output;
 }
 
 Tensor gelu(const Tensor& value) {
@@ -1180,27 +1369,26 @@ Tensor embedding(const Tensor& weights, const std::vector<std::size_t>& token_id
 }
 
 Tensor rms_norm(const Tensor& value, const Tensor& weight, float epsilon) {
+    profile::Scope profile_scope(profile::Event::rms_norm_forward);
     require_defined(value, "rms_norm");
     require_defined(weight, "rms_norm");
-    if (value.ndim() != 2U || value.shape()[1] == 0U || weight.ndim() != 1U ||
-        weight.shape()[0] == 0U || value.shape()[1] != weight.shape()[0]) {
-        throw std::invalid_argument("rms_norm requires [rows, features] input and [features] weight");
+    if (value.ndim() == 0U || value.shape().back() == 0U || weight.ndim() != 1U ||
+        weight.shape()[0] == 0U || value.shape().back() != weight.shape()[0]) {
+        throw std::invalid_argument(
+            "rms_norm requires a non-empty final input dimension matching [features] weight");
     }
     if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) {
         throw std::invalid_argument("rms_norm epsilon must be positive");
     }
 
-    const std::size_t rows = value.shape()[0];
-    const std::size_t features = value.shape()[1];
+    const std::size_t features = value.shape().back();
+    const std::size_t rows = value.numel() / features;
     std::vector<float> output_data(value.numel(), 0.0F);
     parallel::Config parallel_config;
     parallel_config.minimum_parallel_work = 64U;
     parallel::parallel_for(0U, rows, [&](std::size_t row) {
-        float mean_square = 0.0F;
-        for (std::size_t feature = 0U; feature < features; ++feature) {
-            const float input = value.values()[row * features + feature];
-            mean_square += input * input;
-        }
+        const float* input_row = value.values().data() + row * features;
+        const float mean_square = dot_product(input_row, input_row, features);
         const float inverse_rms = 1.0F / std::sqrt(mean_square / static_cast<float>(features) + epsilon);
         for (std::size_t feature = 0U; feature < features; ++feature) {
             output_data[row * features + feature] = value.values()[row * features + feature] *
@@ -1214,17 +1402,15 @@ Tensor rms_norm(const Tensor& value, const Tensor& weight, float epsilon) {
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {value_impl, weight_impl},
                 [value_impl, weight_impl, output_impl, features, epsilon]() {
+                    profile::Scope backward_profile(profile::Event::rms_norm_backward);
                     const auto result = output_impl.lock();
                     if (result == nullptr) {
                         return;
                     }
                     const std::size_t gradient_rows = value_impl->data.size() / features;
                     for (std::size_t row = 0U; row < gradient_rows; ++row) {
-                        float mean_square = 0.0F;
-                        for (std::size_t feature = 0U; feature < features; ++feature) {
-                            const float input = value_impl->data[row * features + feature];
-                            mean_square += input * input;
-                        }
+                        const float* input_row = value_impl->data.data() + row * features;
+                        const float mean_square = dot_product(input_row, input_row, features);
                         const float inverse_rms = 1.0F /
                                                   std::sqrt(mean_square / static_cast<float>(features) + epsilon);
                         float correction = 0.0F;
@@ -1254,26 +1440,102 @@ Tensor rms_norm(const Tensor& value, const Tensor& weight, float epsilon) {
     return output;
 }
 
+RopeTable::RopeTable(const std::size_t maximum_positions,
+                     const std::size_t rotary_dimension,
+                     const float theta)
+    : maximum_positions_(maximum_positions),
+      rotary_dimension_(rotary_dimension),
+      theta_(theta),
+      cosines_(),
+      sines_() {
+    if (maximum_positions_ == 0U || rotary_dimension_ == 0U ||
+        rotary_dimension_ % 2U != 0U || !(theta_ > 1.0F) || !std::isfinite(theta_)) {
+        throw std::invalid_argument("RoPE table dimensions and theta must be valid");
+    }
+    const std::size_t pair_count = rotary_dimension_ / 2U;
+    const std::size_t table_size = agentari::checked_mul_size(
+        maximum_positions_, pair_count, "RoPE table is too large");
+    cosines_.resize(table_size);
+    sines_.resize(table_size);
+    std::vector<float> inverse_frequencies(pair_count, 0.0F);
+    for (std::size_t pair = 0U; pair < pair_count; ++pair) {
+        const float exponent = static_cast<float>(pair * 2U) /
+                               static_cast<float>(rotary_dimension_);
+        inverse_frequencies[pair] = 1.0F / std::pow(theta_, exponent);
+    }
+    for (std::size_t position = 0U; position < maximum_positions_; ++position) {
+        for (std::size_t pair = 0U; pair < pair_count; ++pair) {
+            const std::size_t index = position * pair_count + pair;
+            const float angle = static_cast<float>(position) * inverse_frequencies[pair];
+            cosines_[index] = std::cos(angle);
+            sines_[index] = std::sin(angle);
+        }
+    }
+}
+
+std::size_t RopeTable::maximum_positions() const noexcept { return maximum_positions_; }
+std::size_t RopeTable::rotary_dimension() const noexcept { return rotary_dimension_; }
+float RopeTable::theta() const noexcept { return theta_; }
+const float* RopeTable::cosine_data() const noexcept { return cosines_.data(); }
+const float* RopeTable::sine_data() const noexcept { return sines_.data(); }
+
+float RopeTable::cosine(const std::size_t position, const std::size_t pair) const {
+    if (position >= maximum_positions_ || pair >= rotary_dimension_ / 2U) {
+        throw std::out_of_range("RoPE cosine index is outside the table");
+    }
+    return cosines_[position * (rotary_dimension_ / 2U) + pair];
+}
+
+float RopeTable::sine(const std::size_t position, const std::size_t pair) const {
+    if (position >= maximum_positions_ || pair >= rotary_dimension_ / 2U) {
+        throw std::out_of_range("RoPE sine index is outside the table");
+    }
+    return sines_[position * (rotary_dimension_ / 2U) + pair];
+}
+
+std::shared_ptr<const RopeTable> shared_rope_table(const std::size_t maximum_positions,
+                                                  const std::size_t rotary_dimension,
+                                                  const float theta) {
+    static std::mutex cache_mutex;
+    static std::unordered_map<std::string, std::weak_ptr<const RopeTable>> cache;
+    const std::string key = std::to_string(maximum_positions) + ':' +
+                            std::to_string(rotary_dimension) + ':' +
+                            std::to_string(std::bit_cast<std::uint32_t>(theta));
+    std::scoped_lock lock(cache_mutex);
+    if (const auto found = cache.find(key); found != cache.end()) {
+        if (auto existing = found->second.lock()) {
+            return existing;
+        }
+    }
+    auto created = std::make_shared<const RopeTable>(
+        maximum_positions, rotary_dimension, theta);
+    cache[key] = created;
+    return created;
+}
+
 Tensor apply_rope(const Tensor& value,
-                  std::size_t rotary_dimension,
-                  float theta,
-                  std::size_t position_offset) {
+                  std::shared_ptr<const RopeTable> table,
+                  const std::size_t position_offset) {
+    profile::Scope profile_scope(profile::Event::rope_forward);
     require_defined(value, "apply_rope");
     if (value.ndim() != 4U || value.shape()[0] == 0U || value.shape()[1] == 0U ||
-        value.shape()[2] == 0U || value.shape()[3] == 0U || rotary_dimension == 0U ||
-        rotary_dimension > value.shape()[3] ||
-        rotary_dimension % 2U != 0U || !(theta > 1.0F)) {
-        throw std::invalid_argument("apply_rope requires rank-4 input, an even rotary dimension, and theta > 1");
+        value.shape()[2] == 0U || value.shape()[3] == 0U || table == nullptr ||
+        table->rotary_dimension() > value.shape()[3]) {
+        throw std::invalid_argument("apply_rope requires rank-4 input and a compatible table");
     }
 
     const std::size_t batch = value.shape()[0];
     const std::size_t heads = value.shape()[1];
     const std::size_t sequence = value.shape()[2];
     const std::size_t features = value.shape()[3];
-    if (!std::isfinite(theta) || position_offset >
-                                      std::numeric_limits<std::size_t>::max() - (sequence - 1U)) {
+    const std::size_t rotary_dimension = table->rotary_dimension();
+    if (position_offset > std::numeric_limits<std::size_t>::max() - sequence ||
+        position_offset + sequence > table->maximum_positions()) {
         throw std::invalid_argument("rotary position or theta is invalid");
     }
+    const std::size_t pair_count = rotary_dimension / 2U;
+    const float* cosine_table = table->cosine_data();
+    const float* sine_table = table->sine_data();
     std::vector<float> output_data = value.values();
     parallel::Config parallel_config;
     parallel_config.minimum_parallel_work = 32U;
@@ -1283,12 +1545,10 @@ Tensor apply_rope(const Tensor& value,
         const std::size_t batch_index = flat_index / (heads * sequence);
         const std::size_t absolute_position = position_offset + position;
         for (std::size_t dimension = 0U; dimension < rotary_dimension; dimension += 2U) {
-            const float exponent = static_cast<float>(dimension) /
-                                   static_cast<float>(rotary_dimension);
-            const float angle = static_cast<float>(absolute_position) /
-                                std::pow(theta, exponent);
-            const float cosine = std::cos(angle);
-            const float sine = std::sin(angle);
+            const std::size_t pair = dimension / 2U;
+            const std::size_t table_index = absolute_position * pair_count + pair;
+            const float cosine = cosine_table[table_index];
+            const float sine = sine_table[table_index];
             const std::size_t base = ((batch_index * heads + head) * sequence + position) * features;
             const float first = value.values()[base + dimension];
             const float second = value.values()[base + dimension + 1U];
@@ -1300,7 +1560,10 @@ Tensor apply_rope(const Tensor& value,
     Tensor output(value.shape(), std::move(output_data), should_track(value), false);
     const auto value_impl = value.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
-    attach_node(output, {value_impl}, [value_impl, output_impl, rotary_dimension, theta, position_offset]() {
+    attach_node(output, {value_impl},
+                [value_impl, output_impl, table = std::move(table),
+                 rotary_dimension, position_offset, pair_count]() {
+        profile::Scope backward_profile(profile::Event::rope_backward);
         const auto result = output_impl.lock();
         if (result == nullptr || !value_impl->requires_grad) {
             return;
@@ -1309,6 +1572,8 @@ Tensor apply_rope(const Tensor& value,
         const std::size_t gradient_heads = value_impl->shape[1];
         const std::size_t gradient_sequence = value_impl->shape[2];
         const std::size_t gradient_features = value_impl->shape[3];
+        const float* gradient_cosines = table->cosine_data();
+        const float* gradient_sines = table->sine_data();
         parallel::Config rope_gradient_config;
         rope_gradient_config.minimum_parallel_work = 32U;
         parallel::parallel_for(0U, gradient_batch * gradient_heads * gradient_sequence,
@@ -1320,12 +1585,10 @@ Tensor apply_rope(const Tensor& value,
             const std::size_t base =
                 ((batch_index * gradient_heads + head) * gradient_sequence + position) * gradient_features;
             for (std::size_t dimension = 0U; dimension < rotary_dimension; dimension += 2U) {
-                const float exponent = static_cast<float>(dimension) /
-                                       static_cast<float>(rotary_dimension);
-                const float angle = static_cast<float>(absolute_position) /
-                                    std::pow(theta, exponent);
-                const float cosine = std::cos(angle);
-                const float sine = std::sin(angle);
+                const std::size_t pair = dimension / 2U;
+                const std::size_t table_index = absolute_position * pair_count + pair;
+                const float cosine = gradient_cosines[table_index];
+                const float sine = gradient_sines[table_index];
                 const float gradient_first = result->grad[base + dimension];
                 const float gradient_second = result->grad[base + dimension + 1U];
                 value_impl->grad[base + dimension] += gradient_first * cosine +
@@ -1341,12 +1604,28 @@ Tensor apply_rope(const Tensor& value,
     return output;
 }
 
+Tensor apply_rope(const Tensor& value,
+                  const std::size_t rotary_dimension,
+                  const float theta,
+                  const std::size_t position_offset) {
+    require_defined(value, "apply_rope");
+    if (value.ndim() != 4U || value.shape()[2] == 0U ||
+        position_offset > std::numeric_limits<std::size_t>::max() - value.shape()[2]) {
+        throw std::invalid_argument("apply_rope requires valid rank-4 positions");
+    }
+    return apply_rope(value,
+                      shared_rope_table(position_offset + value.shape()[2],
+                                        rotary_dimension, theta),
+                      position_offset);
+}
+
 Tensor scaled_dot_product_attention(const Tensor& query,
                                     const Tensor& key,
                                     const Tensor& value,
                                     bool causal,
                                     std::size_t query_position_offset,
                                     std::size_t active_key_length) {
+    profile::Scope profile_scope(profile::Event::attention_forward);
     require_defined(query, "scaled_dot_product_attention");
     require_defined(key, "scaled_dot_product_attention");
     require_defined(value, "scaled_dot_product_attention");
@@ -1392,6 +1671,18 @@ Tensor scaled_dot_product_attention(const Tensor& query,
                         query_length, "attention output shape is too large"),
         value_dimension, "attention output shape is too large");
     std::vector<float> output_data(output_count, 0.0F);
+    const bool track_attention = should_track(query, key) || should_track(value);
+    const std::size_t query_row_count = checked_product(
+        checked_product(batch, query_heads, "attention row count is too large"),
+        query_length, "attention row count is too large");
+    auto softmax_maximum = track_attention
+                               ? std::make_shared<std::vector<float>>(
+                                     query_row_count, -std::numeric_limits<float>::infinity())
+                               : std::shared_ptr<std::vector<float>>{};
+    auto softmax_inverse_denominator = track_attention
+                                           ? std::make_shared<std::vector<float>>(
+                                                 query_row_count, 0.0F)
+                                           : std::shared_ptr<std::vector<float>>{};
 
     parallel::Config parallel_config;
     parallel_config.minimum_parallel_work = 16U;
@@ -1425,12 +1716,9 @@ Tensor scaled_dot_product_attention(const Tensor& query,
             const std::size_t key_offset =
                 ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
                 head_dimension;
-            float score = 0.0F;
-            for (std::size_t dimension = 0U; dimension < head_dimension; ++dimension) {
-                score += query.values()[query_offset + dimension] *
-                         key.values()[key_offset + dimension];
-            }
-            score *= scale;
+            const float score = dot_product(query.values().data() + query_offset,
+                                            key.values().data() + key_offset,
+                                            head_dimension) * scale;
             const float next_maximum = std::max(running_maximum, score);
             const float previous_scale = std::isfinite(running_maximum)
                                              ? std::exp(running_maximum - next_maximum)
@@ -1440,32 +1728,36 @@ Tensor scaled_dot_product_attention(const Tensor& query,
             const std::size_t value_offset =
                 ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
                 value_dimension;
-            for (std::size_t dimension = 0U; dimension < value_dimension; ++dimension) {
-                output_data[output_offset + dimension] =
-                    output_data[output_offset + dimension] * previous_scale +
-                    current_weight * value.values()[value_offset + dimension];
-            }
+            float* output_row = output_data.data() + output_offset;
+            scale_in_place(output_row, previous_scale, value_dimension);
+            scaled_add(output_row, value.values().data() + value_offset,
+                       current_weight, value_dimension);
             running_maximum = next_maximum;
         }
         if (!(denominator > 0.0F) || !std::isfinite(denominator)) {
             throw std::runtime_error("attention softmax denominator is invalid");
         }
-        for (std::size_t dimension = 0U; dimension < value_dimension; ++dimension) {
-            output_data[output_offset + dimension] /= denominator;
+        scale_in_place(output_data.data() + output_offset, 1.0F / denominator,
+                       value_dimension);
+        if (track_attention) {
+            (*softmax_maximum)[flat_index] = running_maximum;
+            (*softmax_inverse_denominator)[flat_index] = 1.0F / denominator;
         }
                            }, parallel_config);
 
     Tensor output(Shape{batch, query_heads, query_length, value_dimension},
-                  std::move(output_data), should_track(query, key) || should_track(value), false);
+                  std::move(output_data), track_attention, false);
     const auto query_impl = query.internal();
     const auto key_impl = key.internal();
     const auto value_impl = value.internal();
     const std::weak_ptr<detail::TensorImpl> output_impl = output.internal();
     attach_node(output, {query_impl, key_impl, value_impl},
-                [query_impl, key_impl, value_impl, output_impl, causal,
+                [query_impl, key_impl, value_impl, output_impl,
+                 softmax_maximum, softmax_inverse_denominator, causal,
                  query_position_offset, batch, query_heads, key_value_heads,
                  query_length, key_length, key_storage_length, head_dimension,
                  value_dimension, scale]() {
+                    profile::Scope backward_profile(profile::Event::attention_backward);
                     const auto result = output_impl.lock();
                     if (result == nullptr) {
                         return;
@@ -1485,90 +1777,48 @@ Tensor scaled_dot_product_attention(const Tensor& query,
                                 const std::size_t output_offset =
                                     ((batch_index * query_heads + head) * query_length + query_index) *
                                     value_dimension;
-
-                                float maximum = -std::numeric_limits<float>::infinity();
-                                for (std::size_t key_index = 0U; key_index < last_key; ++key_index) {
-                                    const std::size_t key_offset =
-                                        ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
-                                        head_dimension;
-                                    float score = 0.0F;
-                                    for (std::size_t dimension = 0U; dimension < head_dimension; ++dimension) {
-                                        score += query_impl->data[query_offset + dimension] *
-                                                 key_impl->data[key_offset + dimension];
-                                    }
-                                    maximum = std::max(maximum, score * scale);
-                                }
-                                float denominator = 0.0F;
-                                for (std::size_t key_index = 0U; key_index < last_key; ++key_index) {
-                                    const std::size_t key_offset =
-                                        ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
-                                        head_dimension;
-                                    float score = 0.0F;
-                                    for (std::size_t dimension = 0U; dimension < head_dimension; ++dimension) {
-                                        score += query_impl->data[query_offset + dimension] *
-                                                 key_impl->data[key_offset + dimension];
-                                    }
-                                    denominator += std::exp(score * scale - maximum);
-                                }
-                                if (!(denominator > 0.0F) || !std::isfinite(denominator)) {
-                                    throw std::runtime_error("attention backward softmax denominator is invalid");
-                                }
-                                const auto probability_for = [&](const std::size_t key_index) {
-                                    const std::size_t key_offset =
-                                        ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
-                                        head_dimension;
-                                    float score = 0.0F;
-                                    for (std::size_t dimension = 0U; dimension < head_dimension; ++dimension) {
-                                        score += query_impl->data[query_offset + dimension] *
-                                                 key_impl->data[key_offset + dimension];
-                                    }
-                                    return std::exp(score * scale - maximum) / denominator;
-                                };
-                                float weighted_gradient = 0.0F;
+                                const std::size_t row_index =
+                                    (batch_index * query_heads + head) * query_length + query_index;
+                                const float maximum = (*softmax_maximum)[row_index];
+                                const float inverse_denominator =
+                                    (*softmax_inverse_denominator)[row_index];
+                                const float weighted_gradient = dot_product(
+                                    result->grad.data() + output_offset,
+                                    result->data.data() + output_offset,
+                                    value_dimension);
                                 for (std::size_t key_index = 0U; key_index < last_key; ++key_index) {
                                     const std::size_t value_offset =
-                                        ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
-                                        value_dimension;
-                                    const float probability = probability_for(key_index);
-                                    float probability_gradient = 0.0F;
-                                    for (std::size_t dimension = 0U; dimension < value_dimension; ++dimension) {
-                                        const float output_gradient = result->grad[output_offset + dimension];
-                                        if (value_impl->requires_grad) {
-                                            value_impl->grad[value_offset + dimension] +=
-                                                probability * output_gradient;
-                                        }
-                                        probability_gradient += output_gradient * value_impl->data[value_offset + dimension];
-                                    }
-                                    weighted_gradient += probability_gradient * probability;
-                                }
-                                for (std::size_t key_index = 0U; key_index < last_key; ++key_index) {
-                                    const float probability_gradient = [&]() {
-                                        float dot_product = 0.0F;
-                                        const std::size_t value_offset =
-                                            ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
-                                            value_dimension;
-                                        for (std::size_t dimension = 0U; dimension < value_dimension; ++dimension) {
-                                            dot_product += result->grad[output_offset + dimension] *
-                                                           value_impl->data[value_offset + dimension];
-                                        }
-                                        return dot_product;
-                                    }();
-                                    const float score_gradient = probability_for(key_index) *
-                                                                 (probability_gradient - weighted_gradient);
+                                        ((batch_index * key_value_heads + key_value_head) *
+                                             key_storage_length + key_index) * value_dimension;
                                     const std::size_t key_offset =
-                                        ((batch_index * key_value_heads + key_value_head) * key_storage_length + key_index) *
-                                        head_dimension;
+                                        ((batch_index * key_value_heads + key_value_head) *
+                                             key_storage_length + key_index) * head_dimension;
+                                    const float score = dot_product(
+                                        query_impl->data.data() + query_offset,
+                                        key_impl->data.data() + key_offset,
+                                        head_dimension) * scale;
+                                    const float probability =
+                                        std::exp(score - maximum) * inverse_denominator;
+                                    const float probability_gradient = dot_product(
+                                        result->grad.data() + output_offset,
+                                        value_impl->data.data() + value_offset,
+                                        value_dimension);
+                                    if (value_impl->requires_grad) {
+                                        scaled_add(value_impl->grad.data() + value_offset,
+                                                   result->grad.data() + output_offset,
+                                                   probability, value_dimension);
+                                    }
+                                    const float score_gradient = probability *
+                                                                 (probability_gradient - weighted_gradient);
                                     if (query_impl->requires_grad) {
-                                        for (std::size_t dimension = 0U; dimension < head_dimension; ++dimension) {
-                                            query_impl->grad[query_offset + dimension] +=
-                                                score_gradient * key_impl->data[key_offset + dimension] * scale;
-                                        }
+                                        scaled_add(query_impl->grad.data() + query_offset,
+                                                   key_impl->data.data() + key_offset,
+                                                   score_gradient * scale, head_dimension);
                                     }
                                     if (key_impl->requires_grad) {
-                                        for (std::size_t dimension = 0U; dimension < head_dimension; ++dimension) {
-                                            key_impl->grad[key_offset + dimension] +=
-                                                score_gradient * query_impl->data[query_offset + dimension] * scale;
-                                        }
+                                        scaled_add(key_impl->grad.data() + key_offset,
+                                                   query_impl->data.data() + query_offset,
+                                                   score_gradient * scale, head_dimension);
                                     }
                                 }
                             }

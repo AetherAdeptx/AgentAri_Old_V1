@@ -187,7 +187,7 @@ bool MemoryDatabase::read_u8(const std::span<const std::byte> bytes, std::size_t
 
 bool MemoryDatabase::read_u16(const std::span<const std::byte> bytes, std::size_t& cursor,
                               std::uint16_t& value) noexcept {
-    if (bytes.size() - cursor < 2U) {
+    if (cursor > bytes.size() || bytes.size() - cursor < 2U) {
         return false;
     }
     value = static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(bytes[cursor])) |
@@ -198,7 +198,7 @@ bool MemoryDatabase::read_u16(const std::span<const std::byte> bytes, std::size_
 
 bool MemoryDatabase::read_u32(const std::span<const std::byte> bytes, std::size_t& cursor,
                               std::uint32_t& value) noexcept {
-    if (bytes.size() - cursor < 4U) {
+    if (cursor > bytes.size() || bytes.size() - cursor < 4U) {
         return false;
     }
     value = 0U;
@@ -211,7 +211,7 @@ bool MemoryDatabase::read_u32(const std::span<const std::byte> bytes, std::size_
 
 bool MemoryDatabase::read_u64(const std::span<const std::byte> bytes, std::size_t& cursor,
                               std::uint64_t& value) noexcept {
-    if (bytes.size() - cursor < 8U) {
+    if (cursor > bytes.size() || bytes.size() - cursor < 8U) {
         return false;
     }
     value = 0U;
@@ -398,8 +398,9 @@ bool MemoryDatabase::load(std::string& error) {
         }
         id_index_.emplace(record.id, records_.size());
         records_.push_back(std::move(record));
-        if (records_.back().id >= next_id_ && records_.back().id <
-                                                std::numeric_limits<std::uint64_t>::max()) {
+        if (records_.back().id == std::numeric_limits<std::uint64_t>::max()) {
+            next_id_ = std::numeric_limits<std::uint64_t>::max();
+        } else if (records_.back().id >= next_id_) {
             next_id_ = records_.back().id + 1U;
         }
     }

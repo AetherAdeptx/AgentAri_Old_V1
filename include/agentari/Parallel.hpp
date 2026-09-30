@@ -187,8 +187,11 @@ private:
     const std::size_t usage = std::clamp(
         configured_max_cpu_usage_percent.load(std::memory_order_acquire),
         std::size_t{1U}, hard_max_cpu_usage_percent);
-    const std::size_t limited =
-        (available * usage + 99U) / 100U;
+    // Ceiling division without multiplying a potentially large processor
+    // count before reducing it. The remainder is below 100 and usage is
+    // hard-capped, so this cannot overflow size_t.
+    const std::size_t limited = available / 100U * usage +
+                                ((available % 100U * usage) + 99U) / 100U;
     return std::max<std::size_t>(1U, std::min(available, limited));
 }
 

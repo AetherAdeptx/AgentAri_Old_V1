@@ -8,6 +8,21 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(AGENTARI_BUILD_APP "Build the SDL realtime application" OFF)
 option(AGENTARI_ENABLE_VULKAN "Build the Vulkan compute backend when the SDK is available" ON)
+option(AGENTARI_NATIVE_OPTIMIZED "Tune generated code for the build host" OFF)
+option(AGENTARI_ENABLE_IPO "Enable link-time/interprocedural optimization" OFF)
+
+if(AGENTARI_NATIVE_OPTIMIZED AND NOT MSVC)
+    add_compile_options(-march=native -mtune=native)
+endif()
+
+if(AGENTARI_ENABLE_IPO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT AGENTARI_IPO_SUPPORTED OUTPUT AGENTARI_IPO_ERROR)
+    if(NOT AGENTARI_IPO_SUPPORTED)
+        message(FATAL_ERROR "AGENTARI_ENABLE_IPO requested but unavailable: ${AGENTARI_IPO_ERROR}")
+    endif()
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+endif()
 
 # Keep warning policy strict without passing GCC-only switches to MSVC.
 if(MSVC)
@@ -113,6 +128,7 @@ add_library(agentari-nn STATIC
     src/Hardware.cpp
     src/NeuralNetwork.cpp
     src/NeuronGuidance.cpp
+    src/Profiler.cpp
     src/RunLog.cpp
     src/Tensor.cpp
     src/Tokenizer.cpp
@@ -255,6 +271,12 @@ target_compile_definitions(agentari-trainer PRIVATE
 )
 target_link_libraries(agentari-trainer PRIVATE agentari-nn)
 target_compile_options(agentari-trainer PRIVATE ${AGENTARI_WARNING_FLAGS})
+
+add_executable(agentari-benchmark
+    tools/AgentAriBenchmark.cpp
+)
+target_link_libraries(agentari-benchmark PRIVATE agentari-nn)
+target_compile_options(agentari-benchmark PRIVATE ${AGENTARI_WARNING_FLAGS})
 
 add_executable(agentari-teacher-demo
     tools/TeacherFeedbackDemo.cpp

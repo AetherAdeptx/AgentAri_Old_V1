@@ -1,5 +1,7 @@
 #include "agentari/NeuralNetwork.hpp"
+#include "agentari/CheckedMath.hpp"
 #include "agentari/Kernel.hpp"
+#include "agentari/Profiler.hpp"
 #include "agentari/VulkanBackend.hpp"
 
 #include <cmath>
@@ -155,6 +157,193 @@ void normalization_and_attention() {
     const Tensor loss = mean(attended) + mean(normalized);
     loss.backward();
     require(input.has_grad(), "attention and normalization did not produce gradients");
+}
+
+void rank_generic_rms_norm_matches_flattened_reference() {
+    using namespace agentari::nn;
+    std::vector<float> values(2U * 3U * 5U * 7U);
+    for (std::size_t index = 0U; index < values.size(); ++index) {
+        values[index] = static_cast<float>(static_cast<int>(index % 17U) - 8) * 0.125F;
+    }
+    const std::vector<float> weights{0.75F, 1.0F, 1.25F, 0.5F, 1.5F, 0.9F, 1.1F};
+    Tensor rank_four({2U, 3U, 5U, 7U}, values, true);
+    Tensor flattened({30U, 7U}, values, true);
+    Tensor rank_four_weight({7U}, weights, true);
+    Tensor flattened_weight({7U}, weights, true);
+
+    const Tensor direct = rms_norm(rank_four, rank_four_weight, 1.0e-5F);
+    const Tensor reference = rms_norm(flattened, flattened_weight, 1.0e-5F);
+    require(direct.shape() == Shape{2U, 3U, 5U, 7U},
+            "rank-generic RMSNorm changed the input shape");
+    for (std::size_t index = 0U; index < values.size(); ++index) {
+        require_near(direct.values()[index], reference.values()[index], 1.0e-6F,
+                     "rank-generic RMSNorm forward differs from flattened reference");
+    }
+    sum(direct).backward();
+    sum(reference).backward();
+    for (std::size_t index = 0U; index < values.size(); ++index) {
+        require_near(rank_four.grad_values()[index], flattened.grad_values()[index], 1.0e-5F,
+                     "rank-generic RMSNorm input gradient differs from reference");
+    }
+    for (std::size_t index = 0U; index < weights.size(); ++index) {
+        require_near(rank_four_weight.grad_values()[index],
+                     flattened_weight.grad_values()[index], 1.0e-5F,
+                     "rank-generic RMSNorm weight gradient differs from reference");
+    }
+}
+
+void precomputed_rope_matches_formula_and_reuses_tables() {
+    using namespace agentari::nn;
+    constexpr std::size_t maximum_positions = 16384U;
+    constexpr std::size_t rotary_dimension = 6U;
+    constexpr float theta = 10000.0F;
+    const auto table = shared_rope_table(maximum_positions, rotary_dimension, theta);
+    require(table == shared_rope_table(maximum_positions, rotary_dimension, theta),
+            "identical RoPE configurations did not share one table");
+
+    const std::vector<float> values{
+        0.25F, -0.5F, 0.75F, 1.0F, -1.25F, 1.5F, 7.0F,
+        -0.1F, 0.2F, -0.3F, 0.4F, -0.5F, 0.6F, -9.0F,
+    };
+    Tensor input({1U, 1U, 2U, 7U}, values, true);
+    const std::size_t offset = maximum_positions - 2U;
+    const Tensor rotated = apply_rope(input, table, offset);
+    for (std::size_t position = 0U; position < 2U; ++position) {
+        const std::size_t base = position * 7U;
+        for (std::size_t dimension = 0U; dimension < rotary_dimension; dimension += 2U) {
+            const float exponent = static_cast<float>(dimension) /
+                                   static_cast<float>(rotary_dimension);
+            const float angle = static_cast<float>(offset + position) /
+                                std::pow(theta, exponent);
+            const float cosine = std::cos(angle);
+            const float sine = std::sin(angle);
+            require_near(rotated.values()[base + dimension],
+                         values[base + dimension] * cosine -
+                             values[base + dimension + 1U] * sine,
+                         1.0e-4F, "precomputed RoPE first component differs from formula");
+            require_near(rotated.values()[base + dimension + 1U],
+                         values[base + dimension] * sine +
+                             values[base + dimension + 1U] * cosine,
+                         1.0e-4F, "precomputed RoPE second component differs from formula");
+        }
+        require(rotated.values()[base + 6U] == values[base + 6U],
+                "RoPE changed a non-rotary feature");
+    }
+    sum(rotated).backward();
+    for (std::size_t position = 0U; position < 2U; ++position) {
+        const std::size_t base = position * 7U;
+        for (std::size_t dimension = 0U; dimension < rotary_dimension; dimension += 2U) {
+            const float exponent = static_cast<float>(dimension) /
+                                   static_cast<float>(rotary_dimension);
+            const float angle = static_cast<float>(offset + position) /
+                                std::pow(theta, exponent);
+            const float cosine = std::cos(angle);
+            const float sine = std::sin(angle);
+            require_near(input.grad_values()[base + dimension], cosine + sine, 1.0e-4F,
+                         "precomputed RoPE first gradient differs from formula");
+            require_near(input.grad_values()[base + dimension + 1U], cosine - sine, 1.0e-4F,
+                         "precomputed RoPE second gradient differs from formula");
+        }
+        require_near(input.grad_values()[base + 6U], 1.0F, 1.0e-7F,
+                     "RoPE passthrough gradient changed");
+    }
+}
+
+void checked_size_helpers_reject_overflow() {
+    require(agentari::checked_add_size(7U, 9U) == 16U,
+            "checked addition changed a valid value");
+    require(agentari::checked_offset(3U, 11U, 4U) == 37U,
+            "checked offset changed a valid value");
+    bool rejected = false;
+    try {
+        (void)agentari::checked_mul_size(std::numeric_limits<std::size_t>::max(), 2U);
+    } catch (const std::overflow_error&) {
+        rejected = true;
+    }
+    require(rejected, "checked multiplication accepted an overflowing value");
+}
+
+void profiler_is_switchable_and_records_hot_paths() {
+    using namespace agentari;
+    using namespace agentari::nn;
+    profile::reset();
+    profile::set_enabled(true);
+    Tensor left({3U, 5U}, 0.25F, true);
+    Tensor right({5U, 7U}, -0.5F, true);
+    sum(matmul(left, right)).backward();
+    const profile::Snapshot enabled = profile::snapshot();
+    require(enabled.events[static_cast<std::size_t>(profile::Event::matmul_forward)].calls == 1U,
+            "profiler did not record matmul forward");
+    require(enabled.events[static_cast<std::size_t>(profile::Event::matmul_backward_input)].calls == 1U &&
+                enabled.events[static_cast<std::size_t>(profile::Event::matmul_backward_weight)].calls == 1U,
+            "profiler did not record matmul backward kernels");
+    profile::set_enabled(false);
+    (void)matmul(Tensor({1U, 1U}, 1.0F), Tensor({1U, 1U}, 1.0F));
+    const profile::Snapshot disabled = profile::snapshot();
+    require(disabled.events[static_cast<std::size_t>(profile::Event::matmul_forward)].calls ==
+                enabled.events[static_cast<std::size_t>(profile::Event::matmul_forward)].calls,
+            "disabled profiler continued recording events");
+    profile::reset();
+}
+
+void fused_linear_and_swiglu_match_reference_graphs() {
+    using namespace agentari::nn;
+    const std::vector<float> input_values{
+        0.25F, -0.5F, 0.75F, 1.0F, -1.25F, 1.5F,
+    };
+    const std::vector<float> weight_values{
+        0.1F, -0.2F, 0.3F, 0.4F,
+        -0.5F, 0.6F, -0.7F, 0.8F,
+        0.9F, -1.0F, 1.1F, -1.2F,
+    };
+    const std::vector<float> bias_values{0.05F, -0.1F, 0.15F, -0.2F};
+    Tensor fused_input({2U, 3U}, input_values, true);
+    Tensor reference_input({2U, 3U}, input_values, true);
+    Tensor fused_weight({3U, 4U}, weight_values, true);
+    Tensor reference_weight({3U, 4U}, weight_values, true);
+    Tensor fused_bias({4U}, bias_values, true);
+    Tensor reference_bias({4U}, bias_values, true);
+    const Tensor fused_linear = linear_with_bias(fused_input, fused_weight, fused_bias);
+    const Tensor reference_linear = matmul(reference_input, reference_weight) + reference_bias;
+    for (std::size_t index = 0U; index < fused_linear.numel(); ++index) {
+        require_near(fused_linear.values()[index], reference_linear.values()[index], 1.0e-7F,
+                     "fused linear forward differs from reference");
+    }
+    sum(fused_linear).backward();
+    sum(reference_linear).backward();
+    for (std::size_t index = 0U; index < fused_input.numel(); ++index) {
+        require_near(fused_input.grad_values()[index], reference_input.grad_values()[index],
+                     1.0e-6F, "fused linear input gradient differs from reference");
+    }
+    for (std::size_t index = 0U; index < fused_weight.numel(); ++index) {
+        require_near(fused_weight.grad_values()[index], reference_weight.grad_values()[index],
+                     1.0e-6F, "fused linear weight gradient differs from reference");
+    }
+    for (std::size_t index = 0U; index < fused_bias.numel(); ++index) {
+        require_near(fused_bias.grad_values()[index], reference_bias.grad_values()[index],
+                     1.0e-6F, "fused linear bias gradient differs from reference");
+    }
+
+    const std::vector<float> gate_values{-4.0F, -1.0F, 0.0F, 0.5F, 2.0F, 5.0F};
+    const std::vector<float> value_values{1.5F, -2.0F, 0.25F, 3.0F, -0.75F, 0.1F};
+    Tensor fused_gate({2U, 3U}, gate_values, true);
+    Tensor reference_gate({2U, 3U}, gate_values, true);
+    Tensor fused_value({2U, 3U}, value_values, true);
+    Tensor reference_value({2U, 3U}, value_values, true);
+    const Tensor fused_product = swiglu_product(fused_gate, fused_value);
+    const Tensor reference_product = silu(reference_gate) * reference_value;
+    for (std::size_t index = 0U; index < fused_product.numel(); ++index) {
+        require_near(fused_product.values()[index], reference_product.values()[index], 1.0e-7F,
+                     "fused SwiGLU forward differs from reference");
+    }
+    sum(fused_product).backward();
+    sum(reference_product).backward();
+    for (std::size_t index = 0U; index < fused_gate.numel(); ++index) {
+        require_near(fused_gate.grad_values()[index], reference_gate.grad_values()[index],
+                     1.0e-6F, "fused SwiGLU gate gradient differs from reference");
+        require_near(fused_value.grad_values()[index], reference_value.grad_values()[index],
+                     1.0e-6F, "fused SwiGLU value gradient differs from reference");
+    }
 }
 
 void memory_efficient_attention_is_exact() {
@@ -456,6 +645,11 @@ int main() {
         tiled_matmul_preserves_forward_and_backward_values();
         policy_matrix_components();
         normalization_and_attention();
+        rank_generic_rms_norm_matches_flattened_reference();
+        precomputed_rope_matches_formula_and_reuses_tables();
+        checked_size_helpers_reject_overflow();
+        profiler_is_switchable_and_records_hot_paths();
+        fused_linear_and_swiglu_match_reference_graphs();
         memory_efficient_attention_is_exact();
         transformer_forward_backward_and_generation();
         rejects_non_finite_cross_entropy_input();

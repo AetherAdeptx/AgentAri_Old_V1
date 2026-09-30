@@ -190,6 +190,66 @@ void randomized_source_windows_are_seeded() {
     std::filesystem::remove(second_checkpoint, error);
 }
 
+void in_memory_training_matches_file_training() {
+    using namespace agentari::nn;
+    const std::filesystem::path source =
+        std::filesystem::temp_directory_path() / "agentari-byte-memory-source.bin";
+    const std::filesystem::path file_checkpoint =
+        std::filesystem::temp_directory_path() / "agentari-byte-file-path.bin";
+    const std::filesystem::path memory_checkpoint =
+        std::filesystem::temp_directory_path() / "agentari-byte-memory-path.bin";
+    std::vector<std::uint8_t> bytes(128U);
+    for (std::size_t index = 0U; index < bytes.size(); ++index) {
+        bytes[index] = static_cast<std::uint8_t>((index * 29U + 7U) & 0xFFU);
+    }
+    {
+        std::ofstream output(source, std::ios::binary | std::ios::trunc);
+        output.write(reinterpret_cast<const char*>(bytes.data()),
+                     static_cast<std::streamsize>(bytes.size()));
+        require(output.good(), "could not create in-memory parity source");
+    }
+
+    ByteTrainingConfig config;
+    config.maximum_bytes_per_file = bytes.size();
+    config.maximum_windows_per_file = 2U;
+    config.maximum_updates = 1U;
+    config.epochs = 1U;
+    config.checkpoint_every_updates = 1U;
+    config.randomize_source_offsets = false;
+    config.shuffle_training_windows = false;
+    config.random_seed = 123U;
+    std::atomic_bool stop_requested{false};
+
+    ByteLanguageModel file_model(tiny_model_config(), tiny_trainer_config());
+    config.source_files = {source};
+    config.checkpoint_path = file_checkpoint.string();
+    const ByteTrainingReport file_report = file_model.train(config, stop_requested);
+
+    ByteLanguageModel memory_model(tiny_model_config(), tiny_trainer_config());
+    config.source_files.clear();
+    config.checkpoint_path = memory_checkpoint.string();
+    const ByteTrainingReport memory_report =
+        memory_model.train_bytes(bytes, config, stop_requested);
+    require(file_report.optimizer_updates == memory_report.optimizer_updates &&
+                file_report.example_count == memory_report.example_count &&
+                file_report.token_count == memory_report.token_count &&
+                file_report.source_bytes == memory_report.source_bytes &&
+                file_report.mean_loss == memory_report.mean_loss,
+            "in-memory training report differs from file training");
+
+    std::ifstream file_input(file_checkpoint, std::ios::binary);
+    std::ifstream memory_input(memory_checkpoint, std::ios::binary);
+    const std::vector<char> file_state((std::istreambuf_iterator<char>(file_input)), {});
+    const std::vector<char> memory_state((std::istreambuf_iterator<char>(memory_input)), {});
+    require(!file_state.empty() && file_state == memory_state,
+            "in-memory training changed model or optimizer arithmetic");
+
+    std::error_code error;
+    std::filesystem::remove(source, error);
+    std::filesystem::remove(file_checkpoint, error);
+    std::filesystem::remove(memory_checkpoint, error);
+}
+
 void byte_model_honors_pre_requested_stop() {
     using namespace agentari::nn;
     const std::filesystem::path source =
@@ -223,6 +283,7 @@ int main() {
         high_intelligence_profile_is_memory_bounded();
         byte_model_trains_stops_and_resumes();
         randomized_source_windows_are_seeded();
+        in_memory_training_matches_file_training();
         byte_model_honors_pre_requested_stop();
         std::cout << "agentari byte language model tests passed\n";
         return EXIT_SUCCESS;

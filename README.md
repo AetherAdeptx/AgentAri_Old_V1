@@ -24,6 +24,11 @@ prototype created with Codex AI—not a pretrained LLM or production system.
 - SDL3 application shell and an SSH-friendly interactive console.
 - Hardware-aware worker selection, tiled CPU matmul, lazy autograd gradients,
   and fused optimizer clipping.
+- Shared precomputed RoPE tables, rank-generic RMSNorm, SIMD attention, direct
+  in-memory corpus samples, and switchable per-kernel profiling.
+- Checked allocation/index arithmetic and bounded parsing for tensor, memory,
+  RAG, and worker-scheduling paths; malformed local data fails safely instead
+  of being treated as model input.
 - MIT licensed.
 
 The current word predictor is intentionally simple. It learns from observed
@@ -165,6 +170,12 @@ agentari-512
 `agentari-train-512` keeps all runtime files, the checkpoint, and streamed
 optimizer moments on the internal SSD while reading the corpus from the T7.
 `agentari-512` opens the matching internal checkpoint when it exists.
+
+For an isolated performance or memory smoke test, use `--no-checkpoint` with a
+separate run directory. The trainer keeps AdamW moments in RAM by default and
+will not read or alter the normal resumable checkpoint in that mode. See
+[`docs/OPTIMIZATION.md`](docs/OPTIMIZATION.md) for the measured reference
+smoke result and its comparison caveats.
 
 Add supported text files anywhere under
 `/var/mnt/T7-AI/GGUF/AgentAri-Data/TrainingData`; the next cycle discovers them

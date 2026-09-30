@@ -38,7 +38,10 @@ struct HybridResidencyPlan {
 
 [[nodiscard]] constexpr std::size_t pages_for(const std::size_t bytes,
                                                const std::size_t page_bytes) noexcept {
-    return bytes == 0U ? 0U : 1U + (bytes - 1U) / page_bytes;
+    // Keep this low-level helper total even when called directly. The planner
+    // below normalizes zero page sizes to one byte, but callers of pages_for
+    // should never be able to trigger a division by zero.
+    return bytes == 0U || page_bytes == 0U ? 0U : 1U + (bytes - 1U) / page_bytes;
 }
 
 [[nodiscard]] inline HybridResidencyPlan plan_hybrid_residency(

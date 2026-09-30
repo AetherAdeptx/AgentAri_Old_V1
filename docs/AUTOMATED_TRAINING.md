@@ -154,3 +154,10 @@ The console's `/rag QUERY` command searches this local index, and relevant
 excerpts are automatically added to chat prompts. The RAG index grows as the
 sequential Wikipedia sampler reaches new blocks; it does not pretend the whole
 25 GB archive is indexed immediately.
+
+The sampled bytes remain in memory through window construction; normal runs
+no longer write and reread `sample.bin`. Pass `--persist-samples` only when an
+exact latest-sample artifact is useful for debugging or reproduction. Pass
+`--profile` for cumulative hot-path counters and throughput fields in
+`trainer.status` plus the detailed `profile.status` report. See
+[`OPTIMIZATION.md`](OPTIMIZATION.md).

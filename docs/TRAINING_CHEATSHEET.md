@@ -59,6 +59,30 @@ Useful environment controls include `AGENTARI_TRAIN_CORPUS_ROOT`,
 `AGENTARI_TRAIN_IONICE_CLASS`. Pass `--help` to the launcher for the complete
 current option list.
 
+## Isolated in-memory smoke test
+
+The normal trainer keeps exact FP32 AdamW moments in memory. To prove a build
+can train without changing the resumable checkpoint, use a separate temporary
+run directory and `--no-checkpoint`:
+
+```bash
+smoke_dir=$(mktemp -d /var/tmp/agentari-memory-smoke.XXXXXX)
+timeout --signal=INT --kill-after=5s 40s \
+  ./build-agentari/agentari-trainer \
+  --corpus /var/mnt/T7-AI/GGUF/AgentAri-Data/TrainingData \
+  --run-directory "$smoke_dir" --no-checkpoint --profile \
+  --model-profile context-512 --sample-bytes 65536 \
+  --windows-per-sample 64 --updates-per-cycle 2 \
+  --evaluation-every-cycles 0 --max-cpu-usage 90
+cat "$smoke_dir/trainer.status"
+cat "$smoke_dir/profile.status"
+```
+
+`--no-checkpoint` means there is deliberately no resume state; this is for
+verification only. A normal stop writes `state=stopped` and reports no
+checkpoint path. Do not point a smoke test at the active training run
+directory.
+
 ## Profiles
 
 | Profile | Purpose |
@@ -101,6 +125,9 @@ the measurements to improve next.
   hold out source identities and keep fixed prompts for comparison.
 - Watch resident RAM, swap, update time, and checkpoint time. Lower worker or
   CPU budgets before the machine begins swapping.
+- `tokens_per_second`, `updates_per_hour`, `mean_update_milliseconds`, and
+  `peak_rss_bytes` are cumulative process measurements when `--profile` is
+  enabled. They measure throughput, not intelligence or loss quality.
 
 ## Safe progression
 

@@ -44,6 +44,7 @@ BUILD_APP=OFF
 ENABLE_VULKAN="${AGENTARI_ENABLE_VULKAN:-ON}"
 RUN_TARGET=agentari-console
 NO_RUN=0
+INSTALL_PATH_COMMANDS=0
 RUN_ARGS=()
 
 usage() {
@@ -56,6 +57,7 @@ and launches the console. All remaining options are passed to the executable.
   --console       Build and run the SSH-friendly console (default)
   --app           Build and run the SDL application
   --no-run        Install, build, and test without launching the executable
+  --install-path-commands  Link AgentAri launchers into ~/.local/bin
   --offline       Never install packages, create a Toolbox, or contact a repository
   --help          Show this help
 
@@ -64,6 +66,7 @@ Examples:
   tools/install_and_run.sh --console --resume-state --state agentari-state.txt
   tools/install_and_run.sh --app --vulkan
   tools/install_and_run.sh --no-run
+  tools/install_and_run.sh --offline --no-run --install-path-commands
 
 Environment:
   AGENTARI_BUILD_DIR, AGENTARI_BUILD_TYPE, AGENTARI_BUILD_JOBS
@@ -85,6 +88,10 @@ while (($# > 0)); do
         ;;
     --no-run)
         NO_RUN=1
+        shift
+        ;;
+    --install-path-commands)
+        INSTALL_PATH_COMMANDS=1
         shift
         ;;
     --offline)
@@ -199,6 +206,18 @@ cmake -S "$PROJECT_ROOT" -B "$BUILD_DIR" "${CMAKE_GENERATOR_ARGS[@]}" \
     -DAGENTARI_ENABLE_VULKAN="$ENABLE_VULKAN"
 cmake --build "$BUILD_DIR" --parallel "$BUILD_JOBS"
 ctest --test-dir "$BUILD_DIR" --output-on-failure
+
+if ((INSTALL_PATH_COMMANDS)); then
+    PATH_COMMAND_DIRECTORY="${AGENTARI_PATH_COMMAND_DIRECTORY:-$HOME/.local/bin}"
+    mkdir -p -- "$PATH_COMMAND_DIRECTORY"
+    for PATH_COMMAND in agentari agentari-benchmark agentari-doctor \
+        agentari-train-start agentari-train-status agentari-train-stop \
+        agentari-train-512 agentari-512; do
+        ln -sfn -- "$PROJECT_ROOT/tools/$PATH_COMMAND" \
+            "$PATH_COMMAND_DIRECTORY/$PATH_COMMAND"
+    done
+    printf 'Installed AgentAri path commands in %s\n' "$PATH_COMMAND_DIRECTORY"
+fi
 
 if ((NO_RUN)); then
     printf 'AgentAri is built and tested in %s\n' "$BUILD_DIR"

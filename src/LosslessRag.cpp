@@ -206,6 +206,15 @@ bool LosslessRagStore::append(const std::string_view source,
         healthy_ = false;
         return false;
     }
+    constexpr std::uint64_t record_header_bytes = sizeof(std::uint64_t) * 3U;
+    const std::uint64_t source_size = static_cast<std::uint64_t>(source.size());
+    if (record_file_offset > std::numeric_limits<std::uint64_t>::max() - record_header_bytes ||
+        source_size > std::numeric_limits<std::uint64_t>::max() -
+                          record_file_offset - record_header_bytes) {
+        error_ = "RAG store offset space is exhausted";
+        healthy_ = false;
+        return false;
+    }
     std::ofstream output(path_, std::ios::binary | std::ios::app);
     if (!output) {
         error_ = "could not append RAG store";
@@ -215,7 +224,7 @@ bool LosslessRagStore::append(const std::string_view source,
     if (create_header) {
         output.write(magic.data(), static_cast<std::streamsize>(magic.size()));
     }
-    write_u64(output, static_cast<std::uint64_t>(source.size()));
+    write_u64(output, source_size);
     write_u64(output, source_offset);
     write_u64(output, static_cast<std::uint64_t>(exact_text.size()));
     output.write(source.data(), static_cast<std::streamsize>(source.size()));
@@ -228,9 +237,8 @@ bool LosslessRagStore::append(const std::string_view source,
     }
     identities_.insert(key);
     if (chunks_.size() < maximum_loaded_chunks_) {
-        const std::uint64_t text_file_offset = record_file_offset +
-                                               (sizeof(std::uint64_t) * 3U) +
-                                               static_cast<std::uint64_t>(source.size());
+        const std::uint64_t text_file_offset =
+            record_file_offset + record_header_bytes + source_size;
         chunks_.push_back(Chunk{std::string(source), source_offset,
                                 text_file_offset,
                                 static_cast<std::uint64_t>(exact_text.size())});
@@ -284,7 +292,7 @@ std::string LosslessRagStore::context(const std::string_view text,
         const std::string header = "[retrieved source=" + hit.source + " offset=" +
                                    std::to_string(hit.source_offset) + " score=" +
                                    std::to_string(hit.score) + "]\n";
-        if (result.size() + header.size() >= byte_budget) {
+        if (result.size() > byte_budget || header.size() >= byte_budget - result.size()) {
             break;
         }
         result.append(header);

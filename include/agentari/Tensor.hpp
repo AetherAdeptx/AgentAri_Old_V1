@@ -108,8 +108,10 @@ private:
     friend Tensor operator*(float, const Tensor&);
     friend Tensor operator/(const Tensor&, float);
     friend Tensor matmul(const Tensor&, const Tensor&);
+    friend Tensor linear_with_bias(const Tensor&, const Tensor&, const Tensor&);
     friend Tensor relu(const Tensor&);
     friend Tensor silu(const Tensor&);
+    friend Tensor swiglu_product(const Tensor&, const Tensor&);
     friend Tensor gelu(const Tensor&);
     friend Tensor sigmoid(const Tensor&);
     friend Tensor sum(const Tensor&);
@@ -154,8 +156,13 @@ private:
 [[nodiscard]] Tensor operator/(const Tensor& value, float scalar);
 
 [[nodiscard]] Tensor matmul(const Tensor& left, const Tensor& right);
+[[nodiscard]] Tensor linear_with_bias(const Tensor& input,
+                                      const Tensor& weight,
+                                      const Tensor& bias);
 [[nodiscard]] Tensor relu(const Tensor& value);
 [[nodiscard]] Tensor silu(const Tensor& value);
+[[nodiscard]] Tensor swiglu_product(const Tensor& gate_pre_activation,
+                                    const Tensor& value);
 [[nodiscard]] Tensor gelu(const Tensor& value);
 [[nodiscard]] Tensor sigmoid(const Tensor& value);
 [[nodiscard]] Tensor sum(const Tensor& value);
@@ -167,11 +174,43 @@ private:
                                const std::vector<std::size_t>& token_ids);
 [[nodiscard]] Tensor rms_norm(const Tensor& value, const Tensor& weight, float epsilon);
 
+// Immutable precomputed rotary-position coefficients. Tables are shared by
+// layers with the same context ceiling, rotary width, and theta.
+class RopeTable {
+public:
+    RopeTable(std::size_t maximum_positions,
+              std::size_t rotary_dimension,
+              float theta);
+
+    [[nodiscard]] std::size_t maximum_positions() const noexcept;
+    [[nodiscard]] std::size_t rotary_dimension() const noexcept;
+    [[nodiscard]] float theta() const noexcept;
+    [[nodiscard]] const float* cosine_data() const noexcept;
+    [[nodiscard]] const float* sine_data() const noexcept;
+    [[nodiscard]] float cosine(std::size_t position, std::size_t pair) const;
+    [[nodiscard]] float sine(std::size_t position, std::size_t pair) const;
+
+private:
+    std::size_t maximum_positions_;
+    std::size_t rotary_dimension_;
+    float theta_;
+    std::vector<float> cosines_;
+    std::vector<float> sines_;
+};
+
+[[nodiscard]] std::shared_ptr<const RopeTable> shared_rope_table(
+    std::size_t maximum_positions,
+    std::size_t rotary_dimension,
+    float theta);
+
 // Rotates pairs of features in the final dimension. The position offset is
 // used by incremental decoding so cached keys and new queries share positions.
 [[nodiscard]] Tensor apply_rope(const Tensor& value,
                                 std::size_t rotary_dimension,
                                 float theta,
+                                std::size_t position_offset = 0U);
+[[nodiscard]] Tensor apply_rope(const Tensor& value,
+                                std::shared_ptr<const RopeTable> table,
                                 std::size_t position_offset = 0U);
 
 // q: [batch, query_heads, query_length, head_dimension]

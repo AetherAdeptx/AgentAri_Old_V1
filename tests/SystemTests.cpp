@@ -136,6 +136,7 @@ void topology_and_parallel_execution() {
 
 void hybrid_memory_residency_is_bounded_and_deterministic() {
     using agentari::memory::HybridResidencyConfig;
+    using agentari::memory::pages_for;
     using agentari::memory::plan_hybrid_residency;
     constexpr std::size_t mib = 1024U * 1024U;
     const HybridResidencyConfig config{
@@ -154,6 +155,14 @@ void hybrid_memory_residency_is_bounded_and_deterministic() {
     require(plan.unavailable_bytes == 1U * mib && plan.gpu_pages == 2U &&
                 plan.cpu_pages == 3U && plan.unavailable_pages == 1U,
             "hybrid residency page accounting was incorrect");
+    require(pages_for(1U, 0U) == 0U,
+            "zero-sized direct page calculation did not remain safe");
+
+    HybridResidencyConfig zero_page_size = config;
+    zero_page_size.page_bytes = 0U;
+    const auto normalized_page_plan = plan_hybrid_residency(zero_page_size, 4U * mib, 8U * mib);
+    require(normalized_page_plan.page_bytes == 1U && normalized_page_plan.gpu_pages == 3U * mib,
+            "hybrid residency planner did not normalize a zero page size");
 
     HybridResidencyConfig no_fallback = config;
     no_fallback.allow_cpu_fallback = false;
@@ -419,8 +428,9 @@ void capability_library_contracts() {
 
     StaticMemoryNeuron static_memory(0U);
     require(!static_memory.search("raycast").empty() &&
+                static_memory.search("raycast", 0U).empty() &&
                 static_memory.invoke({}, "not-present").status == CapabilityStatus::no_match,
-            "static memory capability could not find a known entry");
+            "static memory capability did not honor its exact result bounds");
 
     const std::array<float, 3U> unsorted{3.0F, 1.0F, 2.0F};
     require(AlgorithmLibrary::stable_sort(unsorted) == std::vector<float>({1.0F, 2.0F, 3.0F}) &&

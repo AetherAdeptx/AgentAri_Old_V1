@@ -1,9 +1,11 @@
 #include "agentari/TransformerTraining.hpp"
+#include "agentari/Profiler.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -497,6 +499,7 @@ float TransformerTrainer::learning_rate_for_update(const std::size_t next_update
 
 TrainingMetrics TransformerTrainer::train_batch(
     const std::span<const TrainingExample> examples) {
+    const auto update_start = std::chrono::steady_clock::now();
     if (examples.empty()) {
         throw std::invalid_argument("cannot train an empty batch");
     }
@@ -528,7 +531,11 @@ TrainingMetrics TransformerTrainer::train_batch(
         }
 
         const auto parameters = model_->parameters();
-        const float unclipped_gradient_norm = l2_norm(parameters);
+        float unclipped_gradient_norm = 0.0F;
+        {
+            profile::Scope gradient_profile(profile::Event::gradient_norm);
+            unclipped_gradient_norm = l2_norm(parameters);
+        }
         if (!std::isfinite(unclipped_gradient_norm)) {
             throw std::runtime_error("training produced a non-finite gradient");
         }
@@ -543,6 +550,17 @@ TrainingMetrics TransformerTrainer::train_batch(
         // pass over the parameter-gradient bank.
         optimizer_.step(gradient_scale);
         optimizer_.zero_grad();
+        const auto elapsed = std::chrono::steady_clock::now() - update_start;
+        const std::uint64_t token_count = static_cast<std::uint64_t>(token_total);
+        const std::uint64_t profiled_bytes =
+            token_count > std::numeric_limits<std::uint64_t>::max() / sizeof(std::size_t)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : token_count * sizeof(std::size_t);
+        profile::record_training(
+            token_count,
+            profiled_bytes,
+            static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));
         return TrainingMetrics{
             .optimizer_update = optimizer_.update_count(),
             .example_count = examples.size(),
@@ -642,6 +660,7 @@ const AdamW& TransformerTrainer::optimizer() const noexcept {
 }
 
 void TransformerTrainer::save_checkpoint(const std::string& path) const {
+    profile::Scope profile_scope(profile::Event::checkpoint_save);
     if (path.empty()) {
         throw std::invalid_argument("checkpoint path must not be empty");
     }
@@ -690,6 +709,7 @@ void TransformerTrainer::save_checkpoint(const std::string& path) const {
 }
 
 void TransformerTrainer::load_checkpoint(const std::string& path) {
+    profile::Scope profile_scope(profile::Event::checkpoint_load);
     if (path.empty()) {
         throw std::invalid_argument("checkpoint path must not be empty");
     }

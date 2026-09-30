@@ -1,6 +1,7 @@
 #include "agentari/NeuralNetwork.hpp"
 #include "agentari/NeuronGuidance.hpp"
 #include "agentari/Parallel.hpp"
+#include "agentari/Profiler.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -253,12 +254,7 @@ Tensor normalize_attention_heads(const Tensor& value, const RMSNorm& norm) {
     if (value.ndim() != 4U || value.shape()[3] == 0U) {
         throw std::invalid_argument("QK normalization requires rank-4 attention heads");
     }
-    const Shape original_shape = value.shape();
-    const std::size_t rows = checked_size_product(
-        checked_size_product(original_shape[0U], original_shape[1U],
-                             "QK normalization shape is too large"),
-        original_shape[2U], "QK normalization shape is too large");
-    return norm.forward(value.reshape({rows, original_shape[3U]})).reshape(original_shape);
+    return norm.forward(value);
 }
 
 }  // namespace
@@ -282,11 +278,7 @@ Tensor Linear::forward(const Tensor& input) const {
     if (input.ndim() != 2U || input.shape()[1] != input_features_) {
         throw std::invalid_argument("Linear input must have shape [rows, input_features]");
     }
-    Tensor result = matmul(input, weight_);
-    if (with_bias_) {
-        result = result + bias_;
-    }
-    return result;
+    return with_bias_ ? linear_with_bias(input, weight_, bias_) : matmul(input, weight_);
 }
 
 std::vector<Tensor*> Linear::parameters() noexcept {
@@ -355,9 +347,10 @@ SwiGLU::SwiGLU(std::size_t model_dimension,
       output_(hidden_dimension, model_dimension, mix_seed(seed, 0x33ULL), true, trainable) {}
 
 Tensor SwiGLU::forward(const Tensor& input) const {
-    const Tensor gated = silu(gate_.forward(input));
+    profile::Scope profile_scope(profile::Event::swiglu);
+    const Tensor gate = gate_.forward(input);
     const Tensor value = value_.forward(input);
-    return output_.forward(gated * value);
+    return output_.forward(swiglu_product(gate, value));
 }
 
 std::vector<Tensor*> SwiGLU::parameters() noexcept {
@@ -454,6 +447,7 @@ MultiHeadSelfAttention::MultiHeadSelfAttention(const TransformerConfig& config,
       head_dimension_(validated_head_dimension(config)),
       rotary_dimension_(validated_rotary_dimension(config)),
       rope_theta_(config.rope_theta),
+      rope_table_(shared_rope_table(maximum_sequence_length_, rotary_dimension_, rope_theta_)),
       query_(config.model_dimension,
              config.attention_head_count * validated_head_dimension(config),
              mix_seed(seed, 0x41ULL), true, config.trainable_parameters),
@@ -486,8 +480,8 @@ Tensor MultiHeadSelfAttention::forward(const Tensor& input) const {
         query = normalize_attention_heads(query, *query_norm_);
         key = normalize_attention_heads(key, *key_norm_);
     }
-    query = apply_rope(query, rotary_dimension_, rope_theta_);
-    key = apply_rope(key, rotary_dimension_, rope_theta_);
+    query = apply_rope(query, rope_table_);
+    key = apply_rope(key, rope_table_);
     const Tensor attended = scaled_dot_product_attention(query, key, value, true);
     return output_.forward(merge_attention_heads(attended));
 }
@@ -509,8 +503,8 @@ Tensor MultiHeadSelfAttention::forward_step(const Tensor& input,
         query = normalize_attention_heads(query, *query_norm_);
         key = normalize_attention_heads(key, *key_norm_);
     }
-    query = apply_rope(query, rotary_dimension_, rope_theta_, position);
-    key = apply_rope(key, rotary_dimension_, rope_theta_, position);
+    query = apply_rope(query, rope_table_, position);
+    key = apply_rope(key, rope_table_, position);
 
     cache.append(key, value, maximum_sequence_length_);
     const Tensor attended = scaled_dot_product_attention(
@@ -595,6 +589,7 @@ Tensor TransformerModel::project_to_vocabulary(const Tensor& hidden) const {
 }
 
 Tensor TransformerModel::forward(const std::vector<std::size_t>& token_ids) const {
+    profile::Scope profile_scope(profile::Event::forward);
     if (token_ids.empty() || token_ids.size() > config_.maximum_sequence_length) {
         throw std::invalid_argument("input sequence is empty or exceeds the model context length");
     }
@@ -888,6 +883,8 @@ std::vector<float> AdamW::read_streamed_moment(const std::size_t parameter_index
         throw std::out_of_range("streamed AdamW parameter index is outside the optimizer");
     }
     std::vector<float> values(parameters_[parameter_index]->numel(), 0.0F);
+    profile::Scope profile_scope(profile::Event::optimizer_moment_read,
+                                 values.size() * sizeof(float));
     const std::filesystem::path path = moment_path(parameter_index, second);
     std::ifstream input(path, std::ios::binary);
     if (!input) {
@@ -911,6 +908,8 @@ void AdamW::write_streamed_moment(const std::size_t parameter_index,
         values.size() != parameters_[parameter_index]->numel()) {
         throw std::invalid_argument("streamed AdamW state shape does not match parameter");
     }
+    profile::Scope profile_scope(profile::Event::optimizer_moment_write,
+                                 values.size() * sizeof(float));
     const std::filesystem::path path = moment_path(parameter_index, second);
     std::fstream output(path, std::ios::binary | std::ios::in | std::ios::out);
     if (!output) {
@@ -931,6 +930,7 @@ void AdamW::write_streamed_moment(const std::size_t parameter_index,
 }
 
 void AdamW::step(const float gradient_scale) {
+    profile::Scope profile_scope(profile::Event::optimizer);
     if (!(gradient_scale >= 0.0F) || !std::isfinite(gradient_scale)) {
         throw std::invalid_argument("AdamW gradient scale must be finite and non-negative");
     }
@@ -1097,6 +1097,7 @@ void AdamW::step_streamed(const float gradient_scale) {
 }
 
 void AdamW::zero_grad() {
+    profile::Scope profile_scope(profile::Event::gradient_clear);
     parallel::Config parallel_config;
     parallel_config.minimum_parallel_work = 1U;
     parallel::parallel_for(0U, parameters_.size(), [&](std::size_t parameter_index) {

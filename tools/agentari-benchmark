@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
+
+latest_benchmark() {
+    # Search only generated build trees; this launcher itself has the same
+    # basename as the executable and must never select/exec itself.
+    find "$PROJECT_ROOT" -type f -path "$PROJECT_ROOT/build*/agentari-benchmark" -perm -111 \
+        -printf '%T@ %p\n' 2>/dev/null | sort -nr | sed -n '1s/^[^ ]* //p' || true
+}
+
+BENCHMARK="$(latest_benchmark)"
+if [[ -z "$BENCHMARK" ]]; then
+    printf '%s\n' 'AgentAri benchmark build not found.' >&2
+    printf '%s\n' "Build it with: cmake --build $PROJECT_ROOT/build-agentari --parallel" >&2
+    exit 127
+fi
+
+exec "$BENCHMARK" "$@"

@@ -22,7 +22,7 @@ Git.
 
 | Area | Files | Responsibility |
 | --- | --- | --- |
-| Tensors/autograd | `include/agentari/Tensor.hpp`, `src/Tensor.cpp` | Shapes, storage, reverse-mode gradients, matmul, attention helpers, normalization, RoPE, CPU kernels |
+| Tensors/autograd | `include/agentari/Tensor.hpp`, `src/Tensor.cpp`, `CheckedMath.hpp` | Shapes, checked storage sizes, reverse-mode gradients, matmul, attention helpers, normalization, RoPE, CPU kernels |
 | Neural modules | `include/agentari/NeuralNetwork.hpp`, `src/NeuralNetwork.cpp` | Linear/embedding layers, RMSNorm, GQA, SwiGLU, Transformer blocks, KV cache, AdamW |
 | Training | `include/agentari/TransformerTraining.hpp`, `src/TransformerTraining.cpp` | Token windows, mini-batch accumulation, clipping, schedules, evaluation, checkpoints |
 | Byte model | `include/agentari/ByteLanguageModel.hpp`, `src/ByteLanguageModel.cpp` | Byte vocabulary, profiles, corpus sampling, train/generate/chat wrapper |
@@ -31,7 +31,7 @@ Git.
 | Custom neurons | `include/agentari/Neuron.hpp`, `NeuronMix.hpp`, `FunctionalNeurons.hpp`, `MemoryNeurons.hpp` | Inheritable scalar neuron types, mix allocation, immutable capability catalog |
 | Spatial/network layout | `include/agentari/SpatialNeuronMap.hpp`, `src/SpatialNeuronMap.cpp`, `NeuralNetwork.*` | Deterministic 3D placement and one-neuron-per-cell allocation |
 | Memory and retrieval | `include/agentari/MemoryDatabase.hpp`, `HybridMemory.hpp`, `LosslessRag.hpp`; matching `src/` files | Opt-in memory records, program chunks, lossless local retrieval and provenance |
-| Runtime/platform | `Parallel.hpp`, `System.hpp`, `Hardware.hpp`, `Kernel.hpp`, `VulkanBackend.hpp` | Worker policy, feature detection, portable kernel policies, optional Vulkan |
+| Runtime/platform | `Parallel.hpp`, `System.hpp`, `Hardware.hpp`, `Kernel.hpp`, `VulkanBackend.hpp`, `Profiler.hpp` | Worker policy, feature detection, bounded CPU budgets, process-local profiling, portable kernel policies, optional Vulkan |
 | User interfaces | `tools/AgentAriConsole.cpp`, `src/main.cpp`, `src/SdlWindow.cpp` | SSH console, commands, status UI, SDL shell |
 | Automation | `tools/agentari-train-*`, `tools/agentari`, `tools/agentari-doctor` | Start/stop/status, profile selection, corpus discovery, launch and diagnostics |
 | Fixtures/tests | `tests/` | Regression coverage for tensors, training, model, tokenizer, memory and worker behavior |
@@ -103,4 +103,5 @@ cancellation; Ctrl-C saves and exits.
 - Custom scalar-neuron guidance is detached from exact tensor gradients.
 - The default trainer is CPU-first; optional GPU kernels must prove parity.
 - A checkpoint is only compatible with the same model shape and profile.
-
+- `--no-checkpoint` smoke runs must use a separate run directory so no active
+  checkpoint, status file, or provenance log is overwritten.

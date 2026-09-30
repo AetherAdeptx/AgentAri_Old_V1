@@ -24,8 +24,27 @@ cmake --build build-agentari --parallel
 ctest --test-dir build-agentari --output-on-failure
 ```
 
+For an additional standard-library bounds-assertion pass on GNU libstdc++, use:
+
+```bash
+cmake -S . -B build-debug-checked -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_CXX_FLAGS='-D_GLIBCXX_ASSERTIONS'
+cmake --build build-debug-checked --parallel
+ctest --test-dir build-debug-checked --output-on-failure
+```
+
+The archive does not include a compiler, build output, models, checkpoints, or
+the training corpus. The included CMake files, source, tests, data fixtures,
+configuration, and `tools/` launchers are sufficient to rebuild the AI core
+on a supported Linux machine.
+
 To build the SDL application when SDL3 is available, configure with
 `-DAGENTARI_BUILD_APP=ON`.
+
+For a local host-tuned release, add `-DAGENTARI_NATIVE_OPTIMIZED=ON` and
+`-DAGENTARI_ENABLE_IPO=ON`. These are opt-in because the resulting executable
+is not guaranteed to run on a different CPU. AgentAri deliberately does not
+enable `-ffast-math`.
 
 ## Use the local launchers
 
@@ -38,6 +57,13 @@ ln -sf "$PWD/tools/agentari" "$HOME/.local/bin/agentari"
 ln -sf "$PWD/tools/agentari-train-start" "$HOME/.local/bin/agentari-train-start"
 ln -sf "$PWD/tools/agentari-train-status" "$HOME/.local/bin/agentari-train-status"
 ln -sf "$PWD/tools/agentari-train-stop" "$HOME/.local/bin/agentari-train-stop"
+ln -sf "$PWD/tools/agentari-benchmark" "$HOME/.local/bin/agentari-benchmark"
+```
+
+Or let the installer create/update the same links after a verified build:
+
+```bash
+./tools/install_and_run.sh --offline --no-run --install-path-commands
 ```
 
 Set `AGENTARI_PROJECT_ROOT` if the checkout is not in the default location.
