@@ -4,6 +4,7 @@
 #include "agentari/Profiler.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <fstream>
 #include <filesystem>
@@ -15,6 +16,17 @@
 
 namespace agentari::nn {
 namespace {
+
+std::uint16_t float_to_bf16(const float value) noexcept {
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
+    // Round-to-nearest-even before retaining the IEEE-754 BF16 high word.
+    const std::uint32_t round_bias = 0x7FFFU + ((bits >> 16U) & 1U);
+    return static_cast<std::uint16_t>((bits + round_bias) >> 16U);
+}
+
+float bf16_to_float(const std::uint16_t value) noexcept {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(value) << 16U);
+}
 
 std::uint64_t mix_seed(std::uint64_t seed, std::uint64_t salt) {
     std::uint64_t value = seed + salt + 0x9E37'79B9'7F4A'7C15ULL;
@@ -585,6 +597,9 @@ TransformerModel::TransformerModel(TransformerConfig config)
 
 Tensor TransformerModel::project_to_vocabulary(const Tensor& hidden) const {
     // Weight tying shares the token embedding matrix with the output head.
+    // Keep this on the general matrix-multiply path: it dispatches to the
+    // configured BLAS backend on CPU.  A bespoke dot-product loop here was
+    // substantially slower for the large vocabulary projection.
     return matmul(hidden, token_embedding_.weight().transpose());
 }
 
@@ -821,7 +836,7 @@ AdamW::AdamW(std::vector<Tensor*> parameters,
             throw std::invalid_argument("AdamW requires non-null trainable parameters");
         }
     }
-    if (state_storage_ == StateStorage::streamed_fp32) {
+    if (uses_streamed_state()) {
         initialize_streamed_state();
     } else {
         for (const Tensor* parameter : parameters_) {
@@ -841,64 +856,136 @@ void AdamW::initialize_streamed_state() {
         throw std::runtime_error("could not create streamed AdamW state directory: " +
                                  error.message());
     }
-    for (std::size_t index = 0U; index < parameters_.size(); ++index) {
-        const std::size_t element_count = parameters_[index]->numel();
-        if (element_count > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+    streamed_moment_offsets_.clear();
+    streamed_moment_offsets_.reserve(parameters_.size());
+    std::uint64_t total_bytes = 0U;
+    for (const Tensor* parameter : parameters_) {
+        const std::size_t element_count = parameter->numel();
+        const std::size_t element_bytes = streamed_moment_element_bytes();
+        if (element_count > std::numeric_limits<std::uint64_t>::max() / element_bytes) {
             throw std::overflow_error("streamed AdamW state size overflow");
         }
-        const std::size_t byte_count = element_count * sizeof(float);
-        for (const bool second : {false, true}) {
-            const std::filesystem::path path = moment_path(index, second);
-            std::ofstream output(path, std::ios::binary | std::ios::trunc);
-            if (!output) {
-                throw std::runtime_error("could not create streamed AdamW state file: " +
-                                         path.string());
-            }
-            if (byte_count > 0U) {
-                if (byte_count - 1U >
-                    static_cast<std::size_t>(std::numeric_limits<std::streamoff>::max())) {
-                    throw std::overflow_error("streamed AdamW state file is too large");
-                }
-                output.seekp(static_cast<std::streamoff>(byte_count - 1U));
-                output.put('\0');
-            }
-            output.flush();
-            if (!output) {
-                throw std::runtime_error("could not initialize streamed AdamW state file: " +
-                                         path.string());
-            }
+        const std::uint64_t byte_count =
+            static_cast<std::uint64_t>(element_count) * element_bytes;
+        if (byte_count > std::numeric_limits<std::uint64_t>::max() - total_bytes) {
+            throw std::overflow_error("streamed AdamW state size overflow");
         }
+        streamed_moment_offsets_.push_back(total_bytes);
+        total_bytes += byte_count;
+    }
+    if (total_bytes >
+        static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+        throw std::overflow_error("streamed AdamW state file is too large");
+    }
+
+    const auto initialize_file = [total_bytes](const std::filesystem::path& path) {
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            throw std::runtime_error("could not create streamed AdamW state file: " +
+                                     path.string());
+        }
+        if (total_bytes > 0U) {
+            output.seekp(static_cast<std::streamoff>(total_bytes - 1U));
+            output.put('\0');
+        }
+        output.flush();
+        if (!output) {
+            throw std::runtime_error("could not initialize streamed AdamW state file: " +
+                                     path.string());
+        }
+    };
+    initialize_file(streamed_moment_path(false));
+    initialize_file(streamed_moment_path(true));
+
+    constexpr std::size_t io_buffer_bytes = 1024U * 1024U;
+    first_moment_io_buffer_.assign(io_buffer_bytes, '\0');
+    second_moment_io_buffer_.assign(io_buffer_bytes, '\0');
+    // pubsetbuf must be called before open. It is a bounded staging buffer,
+    // not an additional copy of the optimizer state.
+    (void)first_moment_stream_.rdbuf()->pubsetbuf(first_moment_io_buffer_.data(),
+                                                   static_cast<std::streamsize>(io_buffer_bytes));
+    (void)second_moment_stream_.rdbuf()->pubsetbuf(second_moment_io_buffer_.data(),
+                                                    static_cast<std::streamsize>(io_buffer_bytes));
+    first_moment_stream_.open(streamed_moment_path(false),
+                              std::ios::binary | std::ios::in | std::ios::out);
+    second_moment_stream_.open(streamed_moment_path(true),
+                               std::ios::binary | std::ios::in | std::ios::out);
+    if (!first_moment_stream_ || !second_moment_stream_) {
+        throw std::runtime_error("could not open streamed AdamW moment files");
     }
 }
 
-std::filesystem::path AdamW::moment_path(const std::size_t parameter_index,
-                                         const bool second) const {
-    const std::string prefix = second ? "second" : "first";
-    return state_directory_ / (prefix + "-moment-" + std::to_string(parameter_index) + ".fp32");
+std::filesystem::path AdamW::streamed_moment_path(const bool second) const {
+    const char* extension = uses_bf16_streamed_state() ? "bf16" : "fp32";
+    return state_directory_ /
+           (std::string(second ? "second-moments." : "first-moments.") + extension);
+}
+
+std::uint64_t AdamW::streamed_moment_offset(const std::size_t parameter_index) const {
+    if (parameter_index >= streamed_moment_offsets_.size()) {
+        throw std::out_of_range("streamed AdamW parameter index is outside the optimizer");
+    }
+    return streamed_moment_offsets_[parameter_index];
+}
+
+std::fstream& AdamW::streamed_moment_stream(const bool second) const {
+    std::fstream& stream = second ? second_moment_stream_ : first_moment_stream_;
+    if (!stream.is_open()) {
+        throw std::runtime_error("streamed AdamW moment file is not open");
+    }
+    return stream;
+}
+
+bool AdamW::uses_bf16_streamed_state() const noexcept {
+    return state_storage_ == StateStorage::streamed_bf16;
+}
+
+std::size_t AdamW::streamed_moment_element_bytes() const noexcept {
+    return uses_bf16_streamed_state() ? sizeof(std::uint16_t) : sizeof(float);
 }
 
 std::vector<float> AdamW::read_streamed_moment(const std::size_t parameter_index,
                                                const bool second) const {
+    std::vector<float> values;
+    read_streamed_moment_into(parameter_index, second, values);
+    return values;
+}
+
+void AdamW::read_streamed_moment_into(const std::size_t parameter_index,
+                                      const bool second,
+                                      std::vector<float>& values) const {
     if (parameter_index >= parameters_.size()) {
         throw std::out_of_range("streamed AdamW parameter index is outside the optimizer");
     }
-    std::vector<float> values(parameters_[parameter_index]->numel(), 0.0F);
-    profile::Scope profile_scope(profile::Event::optimizer_moment_read,
-                                 values.size() * sizeof(float));
-    const std::filesystem::path path = moment_path(parameter_index, second);
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        throw std::runtime_error("could not open streamed AdamW state file: " + path.string());
-    }
+    // The following read overwrites every element. resize() retains an
+    // existing shard without redundantly clearing it between optimizer steps.
+    values.resize(parameters_[parameter_index]->numel());
+    const std::size_t byte_count = values.size() * streamed_moment_element_bytes();
+    profile::Scope profile_scope(profile::Event::optimizer_moment_read, byte_count);
     if (!values.empty()) {
-        const std::size_t byte_count = values.size() * sizeof(float);
-        input.read(reinterpret_cast<char*>(values.data()),
-                   static_cast<std::streamsize>(byte_count));
-        if (input.gcount() != static_cast<std::streamsize>(byte_count)) {
-            throw std::runtime_error("streamed AdamW state file is truncated: " + path.string());
+        std::fstream& input = streamed_moment_stream(second);
+        input.clear();
+        input.seekg(static_cast<std::streamoff>(streamed_moment_offset(parameter_index)),
+                    std::ios::beg);
+        if (uses_bf16_streamed_state()) {
+            streamed_bf16_scratch_.resize(values.size());
+            input.read(reinterpret_cast<char*>(streamed_bf16_scratch_.data()),
+                       static_cast<std::streamsize>(byte_count));
+            parallel::Config conversion_config;
+            conversion_config.grain_size = 32768U;
+            conversion_config.minimum_parallel_work = 262144U;
+            parallel::parallel_for(0U, values.size(), [&](const std::size_t index) {
+                values[index] = bf16_to_float(streamed_bf16_scratch_[index]);
+            }, conversion_config);
+        } else {
+            input.read(reinterpret_cast<char*>(values.data()),
+                       static_cast<std::streamsize>(byte_count));
+        }
+        if (input.gcount() != static_cast<std::streamsize>(byte_count) || !input) {
+            throw std::runtime_error("streamed AdamW state file is truncated: " +
+                                     streamed_moment_path(second).string());
         }
     }
-    return values;
 }
 
 void AdamW::write_streamed_moment(const std::size_t parameter_index,
@@ -908,33 +995,44 @@ void AdamW::write_streamed_moment(const std::size_t parameter_index,
         values.size() != parameters_[parameter_index]->numel()) {
         throw std::invalid_argument("streamed AdamW state shape does not match parameter");
     }
-    profile::Scope profile_scope(profile::Event::optimizer_moment_write,
-                                 values.size() * sizeof(float));
-    const std::filesystem::path path = moment_path(parameter_index, second);
-    std::fstream output(path, std::ios::binary | std::ios::in | std::ios::out);
-    if (!output) {
-        throw std::runtime_error("could not open streamed AdamW state for writing: " +
-                                 path.string());
-    }
+    const std::size_t byte_count = values.size() * streamed_moment_element_bytes();
+    profile::Scope profile_scope(profile::Event::optimizer_moment_write, byte_count);
     if (!values.empty()) {
-        const std::size_t byte_count = values.size() * sizeof(float);
-        output.seekp(0, std::ios::beg);
-        output.write(reinterpret_cast<const char*>(values.data()),
-                     static_cast<std::streamsize>(byte_count));
-        output.flush();
+        std::fstream& output = streamed_moment_stream(second);
+        output.clear();
+        output.seekp(static_cast<std::streamoff>(streamed_moment_offset(parameter_index)),
+                     std::ios::beg);
+        if (uses_bf16_streamed_state()) {
+            streamed_bf16_scratch_.resize(values.size());
+            parallel::Config conversion_config;
+            conversion_config.grain_size = 32768U;
+            conversion_config.minimum_parallel_work = 262144U;
+            parallel::parallel_for(0U, values.size(), [&](const std::size_t index) {
+                streamed_bf16_scratch_[index] = float_to_bf16(values[index]);
+            }, conversion_config);
+            output.write(reinterpret_cast<const char*>(streamed_bf16_scratch_.data()),
+                         static_cast<std::streamsize>(byte_count));
+        } else {
+            output.write(reinterpret_cast<const char*>(values.data()),
+                         static_cast<std::streamsize>(byte_count));
+        }
         if (!output) {
             throw std::runtime_error("could not write streamed AdamW state file: " +
-                                     path.string());
+                                     streamed_moment_path(second).string());
         }
     }
 }
 
 void AdamW::step(const float gradient_scale) {
     profile::Scope profile_scope(profile::Event::optimizer);
+    if (requires_reload_) {
+        throw std::logic_error(
+            "AdamW is poisoned by a failed update; reload a known-good checkpoint first");
+    }
     if (!(gradient_scale >= 0.0F) || !std::isfinite(gradient_scale)) {
         throw std::invalid_argument("AdamW gradient scale must be finite and non-negative");
     }
-    if (state_storage_ == StateStorage::streamed_fp32) {
+    if (uses_streamed_state()) {
         step_streamed(gradient_scale);
         return;
     }
@@ -989,27 +1087,36 @@ void AdamW::step(const float gradient_scale) {
         }
     }
 
-    update_count_ = next_update_count;
     parallel::Config parallel_config;
     parallel_config.minimum_parallel_work = 1U;
-    parallel::parallel_for(0U, parameters_.size(), [&](std::size_t parameter_index) {
-        Tensor& parameter = *parameters_[parameter_index];
-        const auto& gradient = parameter.grad_values();
-        auto& first = first_moment_[parameter_index];
-        auto& second = second_moment_[parameter_index];
-        for (std::size_t value_index = 0U; value_index < parameter.numel(); ++value_index) {
-            const float gradient_value = gradient[value_index] * gradient_scale;
-            first[value_index] = beta1_ * first[value_index] +
-                                 (1.0F - beta1_) * gradient_value;
-            second[value_index] = beta2_ * second[value_index] +
-                                  (1.0F - beta2_) * gradient_value * gradient_value;
-            const float first_hat = first[value_index] / first_correction;
-            const float second_hat = second[value_index] / second_correction;
-            const float adaptive_update = first_hat / (std::sqrt(second_hat) + epsilon_);
-            parameter.mutable_values()[value_index] *= decay_factor;
-            parameter.mutable_values()[value_index] -= learning_rate_ * adaptive_update;
+    bool mutation_started = false;
+    try {
+        mutation_started = true;
+        parallel::parallel_for(0U, parameters_.size(), [&](std::size_t parameter_index) {
+            Tensor& parameter = *parameters_[parameter_index];
+            const auto& gradient = parameter.grad_values();
+            auto& first = first_moment_[parameter_index];
+            auto& second = second_moment_[parameter_index];
+            for (std::size_t value_index = 0U; value_index < parameter.numel(); ++value_index) {
+                const float gradient_value = gradient[value_index] * gradient_scale;
+                first[value_index] = beta1_ * first[value_index] +
+                                     (1.0F - beta1_) * gradient_value;
+                second[value_index] = beta2_ * second[value_index] +
+                                      (1.0F - beta2_) * gradient_value * gradient_value;
+                const float first_hat = first[value_index] / first_correction;
+                const float second_hat = second[value_index] / second_correction;
+                const float adaptive_update = first_hat / (std::sqrt(second_hat) + epsilon_);
+                parameter.mutable_values()[value_index] *= decay_factor;
+                parameter.mutable_values()[value_index] -= learning_rate_ * adaptive_update;
+            }
+        }, parallel_config);
+        update_count_ = next_update_count;
+    } catch (...) {
+        if (mutation_started) {
+            requires_reload_ = true;
         }
-    }, parallel_config);
+        throw;
+    }
 }
 
 void AdamW::step_streamed(const float gradient_scale) {
@@ -1032,68 +1139,70 @@ void AdamW::step_streamed(const float gradient_scale) {
     // splitting large, element-independent scans across the persistent worker
     // pool. A coarse grain avoids an atomic scheduling operation per scalar.
     parallel::Config value_parallel_config;
-    value_parallel_config.grain_size = 4096U;
-    value_parallel_config.minimum_parallel_work = 16384U;
+    // One pool rendezvous per small/medium parameter tensor costs more than
+    // the scalar AdamW arithmetic. Reserve parallel workers for genuinely
+    // large contiguous shards; this does not alter the independent update
+    // formula or its storage format.
+    value_parallel_config.grain_size = 32768U;
+    value_parallel_config.minimum_parallel_work = 262144U;
 
-    // Keep the same all-parameter preflight guarantee as the in-memory path.
-    // Only one parameter's moment pair is resident at a time.
-    for (std::size_t parameter_index = 0U; parameter_index < parameters_.size();
-         ++parameter_index) {
-        const Tensor& parameter = *parameters_[parameter_index];
-        const auto& gradient = parameter.grad_values();
-        std::vector<float> first = read_streamed_moment(parameter_index, false);
-        std::vector<float> second = read_streamed_moment(parameter_index, true);
-        if (gradient.size() != parameter.numel() || first.size() != parameter.numel() ||
-            second.size() != parameter.numel()) {
-            throw std::runtime_error("AdamW parameter, gradient, or moment sizes disagree");
-        }
-        parallel::parallel_for(0U, parameter.numel(), [&](const std::size_t value_index) {
-            const float current = parameter.values()[value_index];
-            const float gradient_value = gradient[value_index] * gradient_scale;
-            const float previous_first = first[value_index];
-            const float previous_second = second[value_index];
-            if (!std::isfinite(current) || !std::isfinite(gradient_value) ||
-                !std::isfinite(previous_first) || !std::isfinite(previous_second)) {
-                throw std::runtime_error("AdamW encountered a non-finite parameter, gradient, or moment");
+    // The trainer already rejects non-finite aggregate gradients before this
+    // point.  Re-reading every 5+ GiB moment bank solely for a redundant
+    // preflight made each update storage-bound.  Validate each shard while it
+    // is loaded for the update; if an unexpected I/O or numeric failure occurs
+    // after mutation begins, the fail-stop guard below requires a checkpoint
+    // reload rather than allowing mixed optimizer state to continue.
+    bool mutation_started = false;
+    try {
+        for (std::size_t parameter_index = 0U; parameter_index < parameters_.size();
+             ++parameter_index) {
+            Tensor& parameter = *parameters_[parameter_index];
+            const auto& gradient = parameter.grad_values();
+            maybe_inject_failure(FailureInjectionPoint::streamed_update_read);
+            read_streamed_moment_into(parameter_index, false, streamed_first_scratch_);
+            maybe_inject_failure(FailureInjectionPoint::streamed_update_read);
+            read_streamed_moment_into(parameter_index, true, streamed_second_scratch_);
+            std::vector<float>& first = streamed_first_scratch_;
+            std::vector<float>& second = streamed_second_scratch_;
+            if (gradient.size() != parameter.numel() || first.size() != parameter.numel() ||
+                second.size() != parameter.numel()) {
+                throw std::runtime_error("AdamW parameter, gradient, or moment sizes disagree");
             }
-            const float next_first = beta1_ * previous_first +
+            mutation_started = true;
+            parallel::parallel_for(0U, parameter.numel(), [&](const std::size_t value_index) {
+                const float gradient_value = gradient[value_index] * gradient_scale;
+                const float current = parameter.values()[value_index];
+                if (!std::isfinite(current) || !std::isfinite(gradient_value) ||
+                    !std::isfinite(first[value_index]) || !std::isfinite(second[value_index])) {
+                    throw std::runtime_error("AdamW encountered a non-finite parameter, gradient, or moment");
+                }
+                first[value_index] = beta1_ * first[value_index] +
                                      (1.0F - beta1_) * gradient_value;
-            const float next_second = beta2_ * previous_second +
-                                      (1.0F - beta2_) * gradient_value * gradient_value;
-            const float first_hat = next_first / first_correction;
-            const float second_hat = next_second / second_correction;
-            const float adaptive_update = first_hat / (std::sqrt(second_hat) + epsilon_);
-            const float next_value = current * decay_factor - learning_rate_ * adaptive_update;
-            if (!std::isfinite(next_first) || !std::isfinite(next_second) ||
-                !std::isfinite(first_hat) || !std::isfinite(second_hat) ||
-                !std::isfinite(adaptive_update) || !std::isfinite(next_value)) {
-                throw std::runtime_error("AdamW update became non-finite");
-            }
-        }, value_parallel_config);
-    }
-
-    for (std::size_t parameter_index = 0U; parameter_index < parameters_.size();
-         ++parameter_index) {
-        Tensor& parameter = *parameters_[parameter_index];
-        const auto& gradient = parameter.grad_values();
-        std::vector<float> first = read_streamed_moment(parameter_index, false);
-        std::vector<float> second = read_streamed_moment(parameter_index, true);
-        parallel::parallel_for(0U, parameter.numel(), [&](const std::size_t value_index) {
-            const float gradient_value = gradient[value_index] * gradient_scale;
-            first[value_index] = beta1_ * first[value_index] +
-                                 (1.0F - beta1_) * gradient_value;
-            second[value_index] = beta2_ * second[value_index] +
+                second[value_index] = beta2_ * second[value_index] +
                                   (1.0F - beta2_) * gradient_value * gradient_value;
-            const float first_hat = first[value_index] / first_correction;
-            const float second_hat = second[value_index] / second_correction;
-            const float adaptive_update = first_hat / (std::sqrt(second_hat) + epsilon_);
-            parameter.mutable_values()[value_index] *= decay_factor;
-            parameter.mutable_values()[value_index] -= learning_rate_ * adaptive_update;
-        }, value_parallel_config);
-        write_streamed_moment(parameter_index, false, first);
-        write_streamed_moment(parameter_index, true, second);
+                const float first_hat = first[value_index] / first_correction;
+                const float second_hat = second[value_index] / second_correction;
+                const float adaptive_update = first_hat / (std::sqrt(second_hat) + epsilon_);
+                const float next_value = current * decay_factor - learning_rate_ * adaptive_update;
+                if (!std::isfinite(first[value_index]) || !std::isfinite(second[value_index]) ||
+                    !std::isfinite(first_hat) || !std::isfinite(second_hat) ||
+                    !std::isfinite(adaptive_update) || !std::isfinite(next_value)) {
+                    throw std::runtime_error("AdamW update became non-finite");
+                }
+                parameter.mutable_values()[value_index] = next_value;
+            }, value_parallel_config);
+            maybe_inject_failure(FailureInjectionPoint::streamed_update_write);
+            write_streamed_moment(parameter_index, false, first);
+            maybe_inject_failure(FailureInjectionPoint::streamed_update_write);
+            write_streamed_moment(parameter_index, true, second);
+        }
+        update_count_ = next_update_count;
+    } catch (...) {
+        if (mutation_started) {
+            requires_reload_ = true;
+        }
+        throw;
     }
-    update_count_ = next_update_count;
 }
 
 void AdamW::zero_grad() {
@@ -1118,6 +1227,38 @@ void AdamW::set_learning_rate(const float learning_rate) {
 
 std::size_t AdamW::update_count() const noexcept {
     return update_count_;
+}
+
+bool AdamW::requires_reload() const noexcept {
+    return requires_reload_;
+}
+
+void AdamW::mark_reload_required() noexcept {
+    requires_reload_ = true;
+}
+
+void AdamW::mark_reload_complete() noexcept {
+    requires_reload_ = false;
+}
+
+void AdamW::set_failure_injection_for_tests(
+    const std::optional<FailureInjection> injection) noexcept {
+    failure_injection_ = injection;
+    failure_injection_count_ = 0U;
+}
+
+void AdamW::maybe_inject_failure(const FailureInjectionPoint point) {
+    if (!failure_injection_.has_value() || failure_injection_->point != point) {
+        return;
+    }
+    if (failure_injection_count_ == std::numeric_limits<std::size_t>::max()) {
+        throw std::overflow_error("AdamW failure injection counter overflow");
+    }
+    ++failure_injection_count_;
+    if (failure_injection_->occurrence != 0U &&
+        failure_injection_count_ == failure_injection_->occurrence) {
+        throw std::runtime_error("injected streamed AdamW I/O failure");
+    }
 }
 
 AdamW::State AdamW::state() const {
@@ -1172,7 +1313,8 @@ std::vector<float> AdamW::second_moment_copy(const std::size_t parameter_index) 
 }
 
 bool AdamW::uses_streamed_state() const noexcept {
-    return state_storage_ == StateStorage::streamed_fp32;
+    return state_storage_ == StateStorage::streamed_fp32 ||
+           state_storage_ == StateStorage::streamed_bf16;
 }
 
 void AdamW::load_moment_pair(const std::size_t parameter_index,
@@ -1238,6 +1380,7 @@ void AdamW::load_state(State state) {
         first_moment_ = std::move(state.first_moment);
         second_moment_ = std::move(state.second_moment);
     }
+    mark_reload_complete();
 }
 
 }  // namespace agentari::nn

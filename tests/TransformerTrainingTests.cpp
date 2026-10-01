@@ -115,6 +115,8 @@ void trainer_updates_and_round_trips_losslessly() {
     require(metrics.optimizer_update == 1U, "trainer update count mismatch");
     require(metrics.example_count == 2U && metrics.token_count == 6U,
             "trainer batch accounting mismatch");
+    require(trainer.lifetime_training_token_count() == 6U,
+            "trainer lifetime token accounting mismatch");
     require(metrics.learning_rate > 0.0F && metrics.learning_rate < trainer_config.learning_rate,
             "warmup learning rate was not applied");
     require(std::isfinite(metrics.gradient_norm), "trainer gradient norm is not finite");
@@ -138,6 +140,21 @@ void trainer_updates_and_round_trips_losslessly() {
     }
     require(restored_trainer.optimizer_update_count() == 1U,
             "checkpoint did not restore optimizer update count");
+    require(restored_trainer.lifetime_training_token_count() == 6U,
+            "checkpoint did not restore lifetime training tokens");
+
+    TrainerConfig mismatched_config = trainer_config;
+    mismatched_config.beta1 = 0.8F;
+    TransformerModel mismatched_model(tiny_config());
+    TransformerTrainer mismatched_trainer(mismatched_model, mismatched_config);
+    bool rejected_optimizer_mismatch = false;
+    try {
+        mismatched_trainer.load_checkpoint(checkpoint.string());
+    } catch (const std::runtime_error&) {
+        rejected_optimizer_mismatch = true;
+    }
+    require(rejected_optimizer_mismatch,
+            "checkpoint accepted incompatible AdamW/schedule hyperparameters");
     std::filesystem::remove(checkpoint, error);
 }
 

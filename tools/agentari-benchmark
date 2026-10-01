@@ -29,4 +29,54 @@ if [[ -z "$BENCHMARK" ]]; then
     exit 127
 fi
 
-exec "$BENCHMARK" "$@"
+# Benchmark artifacts are diagnostic data, not training state.  Keep them on
+# the mechanical/archive drive so a performance experiment cannot fill the
+# SSD that holds the active checkpoint and exact optimizer moments.
+AGENTARI_BENCHMARK_ROOT="${AGENTARI_BENCHMARK_ROOT:-/var/mnt/Storage/AI-Data/AgentAri/Benchmarks}"
+AGENTARI_BENCHMARK_KEEP_RUNS="${AGENTARI_BENCHMARK_KEEP_RUNS:-2}"
+if [[ ! "$AGENTARI_BENCHMARK_KEEP_RUNS" =~ ^[1-9][0-9]*$ ]]; then
+    printf '%s\n' 'AGENTARI_BENCHMARK_KEEP_RUNS must be a positive integer.' >&2
+    exit 2
+fi
+
+# An offline checkout can still run the microbenchmark when the mechanical
+# drive is absent, but normal installations never fall back silently.
+if [[ ! -d /var/mnt/Storage ]]; then
+    AGENTARI_BENCHMARK_ROOT="$PROJECT_ROOT/data/benchmark-results"
+    printf '%s\n' "Warning: mechanical storage is unavailable; using $AGENTARI_BENCHMARK_ROOT" >&2
+fi
+
+RUNS_DIRECTORY="$AGENTARI_BENCHMARK_ROOT/runs"
+RESULTS_LOG="$AGENTARI_BENCHMARK_ROOT/results.jsonl"
+mkdir -p -- "$RUNS_DIRECTORY"
+
+TIMESTAMP="$(date --iso-8601=seconds)"
+RUN_ID="run-$(date +%Y%m%d-%H%M%S)-$$"
+RUN_DIRECTORY="$RUNS_DIRECTORY/$RUN_ID"
+RESULT_FILE="$RUN_DIRECTORY/benchmark.json"
+mkdir -p -- "$RUN_DIRECTORY"
+
+if "$BENCHMARK" "$@" >"$RESULT_FILE"; then
+    # Preserve a compact, append-only result record even after old per-run
+    # folders are pruned.  agentari-benchmark emits JSON, so the compacted
+    # payload remains valid JSON.
+    RESULT_PAYLOAD="$(tr '\n' ' ' < "$RESULT_FILE" | sed -E 's/[[:space:]]+/ /g')"
+    printf '{"timestamp":"%s","run":"%s","result":%s}\n' \
+        "$TIMESTAMP" "$RUN_ID" "$RESULT_PAYLOAD" >> "$RESULTS_LOG"
+    cat "$RESULT_FILE"
+else
+    EXIT_STATUS=$?
+    printf '{"timestamp":"%s","run":"%s","status":"failed","exit_code":%s}\n' \
+        "$TIMESTAMP" "$RUN_ID" "$EXIT_STATUS" >> "$RESULTS_LOG"
+    exit "$EXIT_STATUS"
+fi
+
+# Only directories created by this launcher are eligible for pruning.  The
+# result log above is never pruned, so every benchmark remains auditable.
+mapfile -t OLD_RUNS < <(find "$RUNS_DIRECTORY" -mindepth 1 -maxdepth 1 -type d \
+    -name 'run-*' -printf '%T@ %p\n' | sort -rn | awk -v keep="$AGENTARI_BENCHMARK_KEEP_RUNS" \
+    'NR > keep { sub(/^[^ ]* /, ""); print }')
+for OLD_RUN in "${OLD_RUNS[@]}"; do
+    [[ "$OLD_RUN" == "$RUNS_DIRECTORY"/run-* ]] || continue
+    rm -rf -- "$OLD_RUN"
+done

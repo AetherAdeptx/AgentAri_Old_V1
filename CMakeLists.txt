@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(AGENTARI_BUILD_APP "Build the SDL realtime application" OFF)
 option(AGENTARI_ENABLE_VULKAN "Build the Vulkan compute backend when the SDK is available" ON)
+option(AGENTARI_ENABLE_OPENBLAS "Use OpenBLAS for exact CPU FP32 matrix products when available" ON)
 option(AGENTARI_NATIVE_OPTIMIZED "Tune generated code for the build host" OFF)
 option(AGENTARI_ENABLE_IPO "Enable link-time/interprocedural optimization" OFF)
 
@@ -38,6 +39,14 @@ find_library(AGENTARI_VULKAN_LIBRARY NAMES vulkan libvulkan.so.1
     PATHS "${AGENTARI_VULKAN_SDK_ROOT}/lib64" /usr/lib64 /usr/lib)
 find_program(AGENTARI_GLSLC_EXECUTABLE NAMES glslc
     PATHS "${AGENTARI_VULKAN_SDK_ROOT}/bin")
+
+# OpenBLAS is optional and open source.  Tensor.cpp contains the small CBLAS
+# declaration itself so builds do not require a separate development-header
+# package; when the shared library is absent the existing SIMD CPU kernels
+# remain the portable fallback.
+find_library(AGENTARI_OPENBLAS_LIBRARY
+    NAMES openblas openblaso libopenblaso.so.0
+    PATHS /usr/lib64 /usr/lib /usr/local/lib)
 
 # CMake caches find_* results. If a package was removed or a system linker
 # alias disappeared, invalidate only that stale cache entry so an offline
@@ -131,6 +140,7 @@ add_library(agentari-nn STATIC
     src/Profiler.cpp
     src/RunLog.cpp
     src/Tensor.cpp
+    src/ThermalControl.cpp
     src/Tokenizer.cpp
     src/TokenizerNeural.cpp
     src/TransformerTraining.cpp
@@ -138,6 +148,12 @@ add_library(agentari-nn STATIC
 
 target_include_directories(agentari-nn PUBLIC include)
 target_link_libraries(agentari-nn PUBLIC agentari-kernels-cpu agentari-kernels-vulkan)
+if(AGENTARI_ENABLE_OPENBLAS AND AGENTARI_OPENBLAS_LIBRARY)
+    target_compile_definitions(agentari-nn PRIVATE AGENTARI_HAS_OPENBLAS=1)
+    target_link_libraries(agentari-nn PRIVATE "${AGENTARI_OPENBLAS_LIBRARY}")
+else()
+    target_compile_definitions(agentari-nn PRIVATE AGENTARI_HAS_OPENBLAS=0)
+endif()
 target_compile_options(agentari-nn PRIVATE ${AGENTARI_WARNING_FLAGS})
 
 if(AGENTARI_BUILD_APP)
@@ -278,6 +294,20 @@ add_executable(agentari-benchmark
 target_link_libraries(agentari-benchmark PRIVATE agentari-nn)
 target_compile_options(agentari-benchmark PRIVATE ${AGENTARI_WARNING_FLAGS})
 
+add_executable(agentari-monitor
+    tools/AgentAriMonitor.cpp
+)
+target_compile_definitions(agentari-monitor PRIVATE
+    AGENTARI_PROJECT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_compile_options(agentari-monitor PRIVATE ${AGENTARI_WARNING_FLAGS})
+
+add_executable(agentari-creator
+    tools/AgentAriCreator.cpp
+)
+target_include_directories(agentari-creator PRIVATE include)
+target_compile_options(agentari-creator PRIVATE ${AGENTARI_WARNING_FLAGS})
+
 add_executable(agentari-teacher-demo
     tools/TeacherFeedbackDemo.cpp
 )
@@ -298,3 +328,4 @@ if(AGENTARI_BUILD_APP)
     install(TARGETS agent-ari RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 install(TARGETS agentari-console RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS agentari-creator RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

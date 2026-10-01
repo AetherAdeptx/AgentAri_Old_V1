@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
+OUTPUT="${1:-$PROJECT_ROOT/AgentAri-offline-source.zip}"
+STAGING="$(mktemp -d)"
+trap 'rm -rf -- "$STAGING"' EXIT
+BUILD_DIRECTORY="${AGENTARI_OFFLINE_RUNTIME_BUILD_DIRECTORY:-$PROJECT_ROOT/build-agentari}"
+EXCLUDE_LIBS="${AGENTARI_OFFLINE_EXCLUDE_LIBS:-0}"
+
+if ! command -v zip >/dev/null 2>&1; then
+    printf '%s\n' 'The zip program is required to create the offline source archive.' >&2
+    exit 1
+fi
+
+BUNDLE_ROOT="$STAGING/AgentAri"
+mkdir -p -- "$BUNDLE_ROOT"
+RSYNC_EXCLUDES=(
+    --exclude '/.git/'
+    --exclude '/build*/'
+    --exclude '/data/local-state/'
+    --exclude '/data/training-runs/' --exclude '/data/training-control/' \
+    --exclude '/data/workspaces/' --exclude '/data/persistence.cfg' \
+    --exclude '*.log' --exclude '/third_party/llama.cpp/.git/' \
+    --exclude '/third_party/llama.cpp/build-vulkan/' \
+    --exclude '/third_party/aria2/usr/bin/aria2c'
+)
+if [[ "$EXCLUDE_LIBS" == "1" ]]; then
+    RSYNC_EXCLUDES+=(--exclude '/third_party/' --exclude '/offline-runtime/')
+fi
+rsync -a "${RSYNC_EXCLUDES[@]}" "$PROJECT_ROOT/" "$BUNDLE_ROOT/"
+
+# Include the current Release artifacts when they exist. These are useful for
+# disconnected inspection and launch, while the source and offline build
+# remain the portable rebuild path. System libc/libstdc++ and OpenBLAS/Vulkan
+# loader libraries are intentionally not copied because they are host-specific
+# and cannot be made universally static for every Linux distribution.
+RUNTIME_ROOT="$BUNDLE_ROOT/offline-runtime/release"
+mkdir -p -- "$RUNTIME_ROOT"
+shopt -s nullglob
+RUNTIME_ARTIFACTS=(
+    "$BUILD_DIRECTORY"/agentari-*
+    "$BUILD_DIRECTORY"/libagentari-*.a
+)
+if [[ "$EXCLUDE_LIBS" != "1" ]] && ((${#RUNTIME_ARTIFACTS[@]} > 0)); then
+    cp -a -- "${RUNTIME_ARTIFACTS[@]}" "$RUNTIME_ROOT/"
+fi
+shopt -u nullglob
+
+if [[ "$EXCLUDE_LIBS" == "1" ]]; then
+    rmdir -- "$RUNTIME_ROOT" 2>/dev/null || true
+    rmdir -- "$BUNDLE_ROOT/offline-runtime" 2>/dev/null || true
+fi
+
+mkdir -p -- "$BUNDLE_ROOT/data"
+printf '%s\n' \
+    "This archive contains AgentAri source, documentation, tests, and $([[ \"$EXCLUDE_LIBS\" == \"1\" ]] && printf 'no bundled vendor libraries or runtime artifacts' || printf 'offline vendor source and (when available) current Release artifacts under offline-runtime/release')." \
+    'It intentionally excludes model checkpoints, optimizer state, training corpora, Git history, and generated upstream build caches.' \
+    'The Release artifacts use host Linux runtime libraries. Run tools/agentari-offline-build after extracting for a disconnected portable CPU rebuild.' > "$BUNDLE_ROOT/OFFLINE_ARCHIVE_README.txt"
+
+mkdir -p -- "$(dirname -- "$OUTPUT")"
+rm -f -- "$OUTPUT"
+(cd -- "$STAGING" && zip -qr "$OUTPUT" AgentAri)
+printf 'Created offline source archive: %s\n' "$OUTPUT"

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+AGENTARI_CREATOR_SOURCE="${BASH_SOURCE[0]}"
+while [[ -h "$AGENTARI_CREATOR_SOURCE" ]]; do
+    AGENTARI_CREATOR_SOURCE_DIRECTORY="$(cd -P -- "$(dirname -- "$AGENTARI_CREATOR_SOURCE")" && pwd)"
+    AGENTARI_CREATOR_SOURCE="$(readlink -- "$AGENTARI_CREATOR_SOURCE")"
+    if [[ "$AGENTARI_CREATOR_SOURCE" != /* ]]; then
+        AGENTARI_CREATOR_SOURCE="$AGENTARI_CREATOR_SOURCE_DIRECTORY/$AGENTARI_CREATOR_SOURCE"
+    fi
+done
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "$AGENTARI_CREATOR_SOURCE")" && pwd)"
+PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
+BUILD_DIRECTORY="${AGENTARI_BUILD_DIRECTORY:-$PROJECT_ROOT/build-agentari}"
+
+release_binary() {
+    local filename="$1"
+    local preferred="$BUILD_DIRECTORY/$filename"
+    if [[ -x "$preferred" ]]; then
+        printf '%s\n' "$preferred"
+        return 0
+    fi
+    while IFS= read -r cache; do
+        local build_directory candidate
+        build_directory="$(dirname -- "$cache")"
+        candidate="$build_directory/$filename"
+        if grep -qx 'CMAKE_BUILD_TYPE:STRING=Release' "$cache" && [[ -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done < <(find "$PROJECT_ROOT" -maxdepth 2 -name CMakeCache.txt -print | sort)
+}
+
+SELECTED="$(release_binary agentari-creator)"
+if [[ -z "$SELECTED" ]]; then
+    printf 'AgentAri Creator Release build not found. Build with: cmake --build %s --target agentari-creator\n' \
+        "$BUILD_DIRECTORY" >&2
+    exit 127
+fi
+exec "$SELECTED" "$@"

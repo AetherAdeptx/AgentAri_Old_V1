@@ -57,9 +57,9 @@ struct TrainerConfig {
     float beta2{0.999F};
     float optimizer_epsilon{1.0e-8F};
     float weight_decay{0.01F};
-    // Stream exact FP32 AdamW moments to a run-local directory instead of
-    // retaining both multi-gigabyte banks in RAM. This changes performance,
-    // not the optimizer arithmetic or model values.
+    // Stream FP32 or BF16 AdamW moments to a run-local directory instead of
+    // retaining both multi-gigabyte banks in RAM. BF16 reduces optimizer
+    // storage but quantizes moment history; weights and gradients remain FP32.
     AdamW::StateStorage optimizer_state_storage{AdamW::StateStorage::in_memory};
     std::filesystem::path optimizer_state_directory{};
     std::optional<agentari::neuron::NeuronGuidanceConfig> neuron_guidance{};
@@ -97,6 +97,7 @@ public:
     [[nodiscard]] float learning_rate_for_update(
         std::size_t next_update) const noexcept;
     [[nodiscard]] std::size_t optimizer_update_count() const noexcept;
+    [[nodiscard]] std::uint64_t lifetime_training_token_count() const noexcept;
     [[nodiscard]] const TrainerConfig& config() const noexcept;
     [[nodiscard]] const AdamW& optimizer() const noexcept;
 
@@ -117,6 +118,7 @@ private:
     TrainerConfig config_;
     AdamW optimizer_;
     std::unique_ptr<agentari::neuron::NeuronGuidance> neuron_guidance_;
+    std::uint64_t lifetime_training_tokens_{0U};
 
     void validate_example(const TrainingExample& example) const;
     [[nodiscard]] Tensor example_loss(const TrainingExample& example) const;

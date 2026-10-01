@@ -259,6 +259,7 @@ TransformerConfig ByteLanguageModel::model_config_for_profile(const std::string_
         config.key_value_head_count = 6U;
         config.feed_forward_dimension = 3072U;
         config.rope_theta = 500'000.0F;
+        config.qk_normalization = true;
         config.activation_checkpointing = true;
         config.seed = 0xA17E'2026'0000'5160ULL;
         return config;
@@ -289,6 +290,8 @@ TransformerConfig ByteLanguageModel::model_config_for_profile(const std::string_
         config.key_value_head_count = 7U;
         config.feed_forward_dimension = 3584U;
         config.rope_theta = 1'000'000.0F;
+        config.qk_normalization = true;
+        config.activation_checkpointing = true;
         config.seed = 0xA17E'2026'0000'7240ULL;
         return config;
     }
@@ -318,6 +321,8 @@ TransformerConfig ByteLanguageModel::model_config_for_profile(const std::string_
         config.key_value_head_count = 8U;
         config.feed_forward_dimension = 4096U;
         config.rope_theta = 1'000'000.0F;
+        config.qk_normalization = true;
+        config.activation_checkpointing = true;
         config.seed = 0xA17E'2026'0001'2400ULL;
         return config;
     }
@@ -464,12 +469,17 @@ std::vector<std::uint8_t> ByteLanguageModel::read_bytes(
     if (!input) {
         throw std::runtime_error("could not seek training source: " + path.string());
     }
-    std::vector<std::uint8_t> tokens;
-    tokens.reserve(maximum_bytes);
-    char value = '\0';
-    while (tokens.size() < maximum_bytes && input.get(value)) {
-        tokens.push_back(static_cast<std::uint8_t>(static_cast<unsigned char>(value)));
+    if (maximum_bytes > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max())) {
+        throw std::overflow_error("training byte sample exceeds stream read range");
     }
+    std::vector<std::uint8_t> tokens(maximum_bytes);
+    input.read(reinterpret_cast<char*>(tokens.data()),
+               static_cast<std::streamsize>(maximum_bytes));
+    const std::streamsize received = input.gcount();
+    if (received < 0 || (!input && !input.eof())) {
+        throw std::runtime_error("could not read training source: " + path.string());
+    }
+    tokens.resize(static_cast<std::size_t>(received));
     bytes_read = tokens.size();
     return tokens;
 }
@@ -576,6 +586,13 @@ ByteTrainingReport ByteLanguageModel::train_impl(
         if (batch.empty()) {
             return;
         }
+        if (config.before_optimizer_update) {
+            config.before_optimizer_update(stop_requested);
+            if (stop_requested.load(std::memory_order_acquire)) {
+                report.stopped = true;
+                return;
+            }
+        }
         const TrainingMetrics metrics = trainer.train_batch(
             std::span<const TrainingExample>(batch.data(), batch.size()));
         ++report.optimizer_updates;
@@ -588,6 +605,7 @@ ByteTrainingReport ByteLanguageModel::train_impl(
         report.example_count += metrics.example_count;
         report.token_count += metrics.token_count;
         report.last_learning_rate = metrics.learning_rate;
+        report.last_gradient_norm = metrics.gradient_norm;
         loss_total += static_cast<double>(metrics.mean_loss) *
                       static_cast<double>(metrics.token_count);
         if (!std::isfinite(loss_total)) {
@@ -885,6 +903,10 @@ std::vector<std::string> ByteLanguageModel::chat_branches(
 std::size_t ByteLanguageModel::optimizer_update_count() const noexcept {
     return trainer_ != nullptr ? trainer_->optimizer_update_count()
                                : loaded_checkpoint_updates_;
+}
+
+std::uint64_t ByteLanguageModel::lifetime_training_token_count() const noexcept {
+    return trainer_ != nullptr ? trainer_->lifetime_training_token_count() : 0U;
 }
 
 std::size_t ByteLanguageModel::parameter_count() const noexcept {

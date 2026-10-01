@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <vector>
 
@@ -235,12 +236,30 @@ public:
     enum class StateStorage : std::uint8_t {
         in_memory,
         streamed_fp32,
+        // BF16 moment banks halve optimizer storage while weights and
+        // gradients stay FP32. This is a deliberate training approximation.
+        streamed_bf16,
     };
 
     struct State {
         std::size_t update_count{0U};
         std::vector<std::vector<float>> first_moment;
         std::vector<std::vector<float>> second_moment;
+    };
+
+    // A deterministic test hook for proving that streamed-state failures
+    // cannot leave a caller training on a partially applied update. It is
+    // inert unless a unit test explicitly enables it.
+    enum class FailureInjectionPoint : std::uint8_t {
+        none,
+        streamed_preflight_read,
+        streamed_update_read,
+        streamed_update_write,
+    };
+
+    struct FailureInjection {
+        FailureInjectionPoint point{FailureInjectionPoint::none};
+        std::size_t occurrence{0U}; // one-based I/O operation occurrence.
     };
     AdamW(std::vector<Tensor*> parameters,
           float learning_rate = 3.0e-4F,
@@ -259,6 +278,13 @@ public:
     [[nodiscard]] float learning_rate() const noexcept;
     void set_learning_rate(float learning_rate);
     [[nodiscard]] std::size_t update_count() const noexcept;
+    // A streamed update that fails after its first mutation must be recovered
+    // by loading a known-good checkpoint. Saving or training in that state is
+    // blocked so a caller cannot silently continue from mixed live state.
+    [[nodiscard]] bool requires_reload() const noexcept;
+    void mark_reload_required() noexcept;
+    void mark_reload_complete() noexcept;
+    void set_failure_injection_for_tests(std::optional<FailureInjection> injection) noexcept;
     // Snapshot APIs are available only for in-memory state. Streamed FP32
     // intentionally refuses a whole-state materialization; callers must use
     // the bounded per-parameter copy methods below when serializing.
@@ -280,22 +306,48 @@ private:
     std::vector<std::vector<float>> second_moment_;
     StateStorage state_storage_{StateStorage::in_memory};
     std::filesystem::path state_directory_{};
+    // Streamed FP32 moments live in two contiguous files rather than one file
+    // per parameter.  It preserves the exact values while avoiding nearly a
+    // thousand open/flush cycles for large transformer updates.
+    std::vector<std::uint64_t> streamed_moment_offsets_;
+    mutable std::fstream first_moment_stream_;
+    mutable std::fstream second_moment_stream_;
+    // Explicit per-file buffering turns many parameter-shard reads/writes
+    // into larger sequential I/O operations. This costs only 2 MiB and keeps
+    // streamed optimizer state off the main model-memory budget.
+    std::vector<char> first_moment_io_buffer_;
+    std::vector<char> second_moment_io_buffer_;
+    // Reused one-parameter shards prevent allocator churn on every streamed
+    // AdamW update. Their capacity is bounded by the largest parameter tensor.
+    mutable std::vector<float> streamed_first_scratch_;
+    mutable std::vector<float> streamed_second_scratch_;
+    mutable std::vector<std::uint16_t> streamed_bf16_scratch_;
     float learning_rate_;
     float beta1_;
     float beta2_;
     float epsilon_;
     float weight_decay_;
     std::size_t update_count_{0U};
+    bool requires_reload_{false};
+    std::optional<FailureInjection> failure_injection_{};
+    std::size_t failure_injection_count_{0U};
 
     void initialize_streamed_state();
-    [[nodiscard]] std::filesystem::path moment_path(std::size_t parameter_index,
-                                                    bool second) const;
+    [[nodiscard]] std::filesystem::path streamed_moment_path(bool second) const;
+    [[nodiscard]] std::uint64_t streamed_moment_offset(std::size_t parameter_index) const;
+    [[nodiscard]] std::fstream& streamed_moment_stream(bool second) const;
+    [[nodiscard]] bool uses_bf16_streamed_state() const noexcept;
+    [[nodiscard]] std::size_t streamed_moment_element_bytes() const noexcept;
+    void read_streamed_moment_into(std::size_t parameter_index,
+                                  bool second,
+                                  std::vector<float>& values) const;
     [[nodiscard]] std::vector<float> read_streamed_moment(std::size_t parameter_index,
                                                           bool second) const;
     void write_streamed_moment(std::size_t parameter_index,
                                bool second,
                                const std::vector<float>& values) const;
     void step_streamed(float gradient_scale);
+    void maybe_inject_failure(FailureInjectionPoint point);
 };
 
 }  // namespace agentari::nn

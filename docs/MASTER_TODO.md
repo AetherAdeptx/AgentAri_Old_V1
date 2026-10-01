@@ -84,9 +84,9 @@ and a regression test plan.
 
 ## P0 — checkpoint and reproducibility contract
 
-- [ ] Version a single checkpoint manifest that records model configuration,
-  vocabulary/tokenizer fingerprints, optimizer state, update count, RNG state,
-  sampler cursor, and relevant feature flags.
+- [-] Checkpoint V3 now records the model fingerprint, optimizer/schedule
+  fingerprint, FP32 moment state, update count, and lifetime training-token
+  count. RNG/sampler state and tokenizer fingerprints remain unfinished.
 - [ ] Add explicit compatibility errors and migrations for changed model or
   tokenizer shapes.
 - [ ] Add deterministic replay tests for a fixed corpus slice, seed, worker
@@ -101,8 +101,10 @@ and a regression test plan.
 - [ ] Add a model/configuration registry so small experiments do not overwrite
   or silently reuse incompatible models.
 - [ ] Implement a streaming/sharded data loader and true batched tensor path.
-- [ ] Add clear train/validation loss reporting, early-stop criteria, learning
-  rate telemetry, gradient norms, clipping counts, and finite-value alarms.
+- [-] Trainer status now reports training/validation loss, learning rate,
+  gradient norm, lineage/process token totals, and optimizer I/O per token when
+  profiling is enabled. Early-stop criteria and clipping-count telemetry remain
+  unfinished.
 - [ ] Increase context length gradually only after baseline tests pass; measure
   memory, latency, and quality at each length.
 - [ ] Add a reproducible decoding suite for temperature, top-k, top-p, and

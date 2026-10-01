@@ -27,6 +27,13 @@ void set_tensor_backend(TensorBackend backend,
                         gpu::VulkanComputeBackend* vulkan_backend = nullptr) noexcept;
 [[nodiscard]] TensorBackend tensor_backend() noexcept;
 
+// Configures the optional OpenBLAS CPU backend.  It is a process-wide
+// performance setting only: it does not alter tensor shapes, weights, or the
+// FP32 training objective.  The portable SIMD implementation remains active
+// when OpenBLAS was not available at build time.
+void set_cpu_blas_thread_count(std::size_t thread_count) noexcept;
+[[nodiscard]] bool cpu_blas_available() noexcept;
+
 namespace detail {
 
 struct AutogradNode;
@@ -159,6 +166,8 @@ private:
 [[nodiscard]] Tensor linear_with_bias(const Tensor& input,
                                       const Tensor& weight,
                                       const Tensor& bias);
+// Projects [rows, features] through a tied embedding matrix laid out as
+// [vocabulary, features], without creating a temporary transposed tensor.
 [[nodiscard]] Tensor relu(const Tensor& value);
 [[nodiscard]] Tensor silu(const Tensor& value);
 [[nodiscard]] Tensor swiglu_product(const Tensor& gate_pre_activation,

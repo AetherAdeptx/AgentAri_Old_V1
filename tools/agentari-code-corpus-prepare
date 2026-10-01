@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+while [[ -h "$SCRIPT_SOURCE" ]]; do
+    SCRIPT_DIRECTORY="$(cd -P -- "$(dirname -- "$SCRIPT_SOURCE")" && pwd)"
+    SCRIPT_SOURCE="$(readlink -- "$SCRIPT_SOURCE")"
+    [[ "$SCRIPT_SOURCE" = /* ]] || SCRIPT_SOURCE="$SCRIPT_DIRECTORY/$SCRIPT_SOURCE"
+done
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "$SCRIPT_SOURCE")" && pwd)"
 PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
 AGENTARI_CODE_RAW_ROOT="${AGENTARI_CODE_RAW_ROOT:-/var/mnt/Storage/AI-Data/AgentAri/Corpora/TheVault/function}"
 AGENTARI_CODE_TEXT_ROOT="${AGENTARI_CODE_TEXT_ROOT:-/var/mnt/Storage/AI-Data/AgentAri/TrainingData/code/the-vault}"

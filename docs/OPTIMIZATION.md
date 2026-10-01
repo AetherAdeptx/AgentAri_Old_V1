@@ -21,6 +21,13 @@ Implemented hot-path changes:
   model. `sample.bin` is written only with `--persist-samples`.
 - Checked size arithmetic is performed at tensor/kernel boundaries; inner
   loops continue to use already-validated offsets.
+- When installed, OpenBLAS handles CPU FP32 matrix products and their two
+  backward products. The prior AVX2 tiled implementation remains the fallback
+  for builds without OpenBLAS.
+- Streamed FP32 AdamW state uses two contiguous moment files. The update path
+  validates each loaded shard and fail-stops on post-mutation failures, which
+  removes the former redundant full state preflight while preserving safe
+  checkpoint recovery.
 
 Profiling is off by default. Enable it on a bounded trainer run with:
 
@@ -51,6 +58,15 @@ Do not distribute a native binary as a portable build: it may contain
 instructions unavailable on another CPU. The source and default build remain
 cross-machine portable.
 
+OpenBLAS is enabled by default and auto-detected. It is used in the local
+Release build when `/usr/lib64/libopenblaso.so.0` is present; no CUDA
+dependency is required. The offline CPU build explicitly disables it. The
+trainer records `cpu_blas=openblas` in its next run manifest.
+Automatic startup keeps OpenBLAS at one thread to avoid oversubscription;
+explicit `--openblas-workers N` selects the BLAS thread count for a controlled
+tuning run. This is independent of the AgentAri worker-pool `--workers N`
+setting.
+
 `agentari-benchmark --iterations 3` emits machine-readable JSON for compact
 GEMM, attention, RMSNorm, and RoPE kernels. Keep the JSON when comparing code
 changes; a microbenchmark improvement is not sufficient unless the profiled
@@ -61,6 +77,16 @@ end-to-end trainer also improves.
 the canonical `build-agentari` Release executable (or another Release fallback)
 without changing checkpoints or training state. Debug/sanitizer test builds
 must be selected explicitly with `AGENTARI_BUILD_DIRECTORY`.
+
+Benchmark storage is separate from model storage. The launcher writes compact
+JSON results and an append-only log under
+`/var/mnt/Storage/AI-Data/AgentAri/Benchmarks/`, retaining only the newest two
+run directories. Do not use a benchmark clone as a training checkpoint or
+leave streamed optimizer banks in the benchmark directory.
+
+The monitor and PATH launchers also use the Release build by default. The
+monitor's `S` and `X` controls invoke the resolved absolute training launchers,
+and stale trainer-control records are treated as stopped rather than live.
 
 ## Reference in-memory smoke run
 

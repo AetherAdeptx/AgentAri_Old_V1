@@ -210,7 +210,8 @@ ctest --test-dir "$BUILD_DIR" --output-on-failure
 if ((INSTALL_PATH_COMMANDS)); then
     PATH_COMMAND_DIRECTORY="${AGENTARI_PATH_COMMAND_DIRECTORY:-$HOME/.local/bin}"
     mkdir -p -- "$PATH_COMMAND_DIRECTORY"
-    for PATH_COMMAND in agentari agentari-benchmark agentari-doctor \
+    for PATH_COMMAND in agentari agentari-creator agentari-benchmark agentari-monitor agentari-doctor \
+        agentari-offline-build agentari-offline-bundle \
         agentari-train-start agentari-train-status agentari-train-stop \
         agentari-train-512 agentari-512; do
         ln -sfn -- "$PROJECT_ROOT/tools/$PATH_COMMAND" \

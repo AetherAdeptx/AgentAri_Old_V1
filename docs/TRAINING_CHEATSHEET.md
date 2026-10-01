@@ -33,14 +33,30 @@ agentari-train-start --workers 0 --max-cpu-usage 50 \
 
 agentari-train-status
 agentari-train-stop
+agentari-monitor
 ```
+
+Training defaults to a 75 C sensor-aware pacing cap. The trainer slows its
+optimizer-update rate from 70 C upward and pauses at 75 C until it cools below
+70 C. Change it for one run with `agentari-train-start --max-temperature 70`,
+or disable it explicitly with `--no-thermal-control` when another controller
+owns thermal policy. The status file reports the current sensor temperature,
+thermal state, and throttle-event count.
+
+The monitor refreshes once per second. Its color-coded vertical sections show
+training state, a rolling past-hour view, CPU/RAM and process disk bandwidth,
+and a sensor table with `MAX SENSOR TEMP` at the top. The rolling averages use
+the actual observed duration when less than an hour has elapsed. Its `S` and
+`X` keys call the normal start/stop path commands; `Q` and Ctrl-C close only
+the monitor. It reads the trainer status/log files and does not change model
+state by itself.
 
 Stopping is cooperative and waits for a safe optimizer-update boundary. Run
 `agentari-train-start` again to resume the newest compatible checkpoint. To
 choose a profile explicitly:
 
 ```bash
-AGENTARI_TRAIN_PROFILE=dense-700m-12k agentari-train-start
+AGENTARI_TRAIN_PROFILE=dense-750m-16k agentari-train-start
 ```
 
 The 750M/512-token experiment has a dedicated path command so it cannot be
@@ -63,6 +79,14 @@ Useful environment controls include `AGENTARI_TRAIN_CORPUS_ROOT`,
 `AGENTARI_TRAIN_INCLUDE_AGENTIC`, `AGENTARI_TRAIN_NICE`, and
 `AGENTARI_TRAIN_IONICE_CLASS`. Pass `--help` to the launcher for the complete
 current option list.
+
+If `data/persistence.cfg` was written by `agentari-creator`, the launcher also
+passes its selected profile, context window, attention heads, layers, width,
+feed-forward width, custom-neuron ratio, preferred drive, and CPU cap to the
+trainer. One-off trainer arguments are appended last and therefore override the
+saved model settings. The creator's parameter count is recorded in the run
+manifest as requested metadata; the trainer records the actual constructed
+parameter count separately.
 
 ## Isolated in-memory smoke test
 
@@ -97,9 +121,9 @@ directory.
 | `ambitious` | Small multi-layer development model |
 | `dense-500m-12k` | Older 0.5B/12K experiment; keep its checkpoint separate |
 | `dense-500m-16k` | Older long-context experiment |
-| `dense-700m-12k` | Current launcher default |
+| `dense-700m-12k` | Prior 0.7B/12K experiment |
 | `dense-700m-24k` | Large-context experiment; measure memory first |
-| `dense-750m-16k` | Alternate larger-width experiment |
+| `dense-750m-16k` | Current launcher default; 750M with bounded 512-token training windows |
 | `dense-1b-24k` | Experimental; not a safe default on constrained RAM |
 
 The profile name controls model shape. It is not enough to change a context

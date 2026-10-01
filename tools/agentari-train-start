@@ -18,9 +18,9 @@ Environment overrides:
   AGENTARI_TRAIN_CORPUS_ROOT  Recursive training corpus
   AGENTARI_TRAIN_RUN_ROOT     Checkpoint, status, and log directory
   AGENTARI_TRAIN_CHECKPOINT   Explicit checkpoint to resume/write
-  AGENTARI_TRAIN_PROFILE      Profile; defaults to dense-700m-12k
+  AGENTARI_TRAIN_PROFILE      Profile; defaults to dense-750m-16k
   AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY
-                              Path for streamed FP32 moments
+                              Path for streamed optimizer moments; defaults to local fast state storage when available
   AGENTARI_TRAIN_REQUIRE_T7   1 refuses internal-storage fallback (default: 0)
   AGENTARI_TRAIN_NICE         Process niceness; defaults to 19 (lowest CPU priority)
   AGENTARI_TRAIN_IONICE_CLASS I/O class; defaults to 3 (idle I/O)
@@ -28,17 +28,27 @@ Environment overrides:
   AGENTARI_TRAIN_APPLY_GENTLE_DEFAULTS 0 disables gentle trainer defaults
   AGENTARI_TRAIN_DEFAULT_WORKERS       Defaults to 0 (automatic, minus two cores)
   AGENTARI_TRAIN_DEFAULT_MAX_CPU_USAGE Defaults to 50
+  AGENTARI_TRAIN_DEFAULT_MAX_TEMPERATURE Defaults to 75 C
+  AGENTARI_TRAIN_THERMAL_CONTROL     0 disables sensor-based pacing
   AGENTARI_TRAIN_DEFAULT_SAMPLE_BYTES      Defaults to 2049
   AGENTARI_TRAIN_DEFAULT_WINDOWS_PER_SAMPLE Defaults to 4
-  AGENTARI_TRAIN_DEFAULT_TRAINING_SEQUENCE Defaults to 256
+  AGENTARI_TRAIN_DEFAULT_TRAINING_SEQUENCE Defaults to 512 for the 750M profile
   AGENTARI_TRAIN_DEFAULT_WINDOW_STRIDE     Defaults to 256
   AGENTARI_TRAIN_DEFAULT_BATCH_SIZE        Defaults to 4
   AGENTARI_TRAIN_DEFAULT_UPDATES_PER_CYCLE Defaults to 1
   AGENTARI_TRAIN_DEFAULT_CHECKPOINT_CYCLES Defaults to 100
   AGENTARI_TRAIN_DEFAULT_CYCLE_DELAY_MS Defaults to 1000
-  AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE 1 enables exact FP32 AdamW moment offload
+  AGENTARI_TRAIN_ENABLE_PROFILING  1 records hot-path throughput counters (default: 1)
+  AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE 1 enables exact FP32 streamed AdamW moments
+  AGENTARI_TRAIN_MODEL_MANIFEST  Creator model.cfg to update with pass/checkpoint metadata
   AGENTARI_TRAIN_INCLUDE_CURATED  1 includes the T7 curated chat view (default)
   AGENTARI_TRAIN_INCLUDE_AGENTIC  1 includes prepared Hermes trajectories (default)
+
+When the project persistence.cfg was created by agentari-creator, its model
+profile, context window, attention heads, layers, width, feed-forward width,
+custom-neuron ratio, preferred drive, CPU cap, and temperature policy are
+passed to the trainer.
+Explicit trainer arguments still override those saved settings.
 
 The default launcher is deliberately gentle for background use: it runs at
 the lowest normal CPU priority, idle disk priority, an automatic worker count,
@@ -81,7 +91,7 @@ fi
 # A profile's checkpoint shape must match exactly. Do not silently choose the
 # newest checkpoint from a different experiment; resume an external one only
 # when the caller explicitly supplies AGENTARI_TRAIN_CHECKPOINT.
-AGENTARI_CHECKPOINT="${AGENTARI_TRAIN_CHECKPOINT:-$AGENTARI_TRAIN_RUN_ROOT/byte-transformer-automated.checkpoint}"
+AGENTARI_CHECKPOINT="${AGENTARI_TRAIN_CHECKPOINT:-${AGENTARI_PERSISTED_CHECKPOINT:-$AGENTARI_TRAIN_RUN_ROOT/byte-transformer-automated.checkpoint}}"
 
 AGENTARI_COMMAND=(
     "$AGENTARI_TRAINER"
@@ -94,15 +104,59 @@ AGENTARI_COMMAND=(
     --model-profile "$AGENTARI_TRAIN_PROFILE"
 )
 
+if [[ -n "${AGENTARI_MODEL_MANIFEST:-}" && -f "$AGENTARI_MODEL_MANIFEST" ]]; then
+    AGENTARI_COMMAND+=(--model-manifest "$AGENTARI_MODEL_MANIFEST")
+fi
+
+# Pass explicit Creator shape settings through to the trainer. They are added
+# before caller arguments so a one-off command-line override remains stronger.
+if [[ "$AGENTARI_PERSISTED_CONTEXT_WINDOW" =~ ^[1-9][0-9]*$ ]]; then
+    AGENTARI_COMMAND+=(--context-window "$AGENTARI_PERSISTED_CONTEXT_WINDOW")
+fi
+if [[ "$AGENTARI_PERSISTED_ATTENTION_HEADS" =~ ^[1-9][0-9]*$ ]]; then
+    AGENTARI_COMMAND+=(--attention-heads "$AGENTARI_PERSISTED_ATTENTION_HEADS")
+fi
+if [[ "$AGENTARI_PERSISTED_LAYER_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+    AGENTARI_COMMAND+=(--layers "$AGENTARI_PERSISTED_LAYER_COUNT")
+fi
+if [[ "$AGENTARI_PERSISTED_MODEL_WIDTH" =~ ^[1-9][0-9]*$ ]]; then
+    AGENTARI_COMMAND+=(--width "$AGENTARI_PERSISTED_MODEL_WIDTH")
+fi
+if [[ "$AGENTARI_PERSISTED_FEED_FORWARD" =~ ^[1-9][0-9]*$ ]]; then
+    AGENTARI_COMMAND+=(--feed-forward-dimension "$AGENTARI_PERSISTED_FEED_FORWARD")
+fi
+if [[ "$AGENTARI_PERSISTED_CUSTOM_RATIO" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    AGENTARI_COMMAND+=(--custom-neuron-ratio "$AGENTARI_PERSISTED_CUSTOM_RATIO")
+fi
+if [[ -n "$AGENTARI_PERSISTED_PREFERRED_DRIVE" ]]; then
+    AGENTARI_COMMAND+=(--preferred-drive "$AGENTARI_PERSISTED_PREFERRED_DRIVE")
+fi
+if [[ "$AGENTARI_PERSISTED_MAX_TEMPERATURE" =~ ^[1-9][0-9]*$ ]]; then
+    AGENTARI_COMMAND+=(--max-temperature "$AGENTARI_PERSISTED_MAX_TEMPERATURE")
+else
+    AGENTARI_COMMAND+=(--max-temperature "${AGENTARI_TRAIN_DEFAULT_MAX_TEMPERATURE:-75}")
+fi
+AGENTARI_EFFECTIVE_THERMAL_CONTROL="${AGENTARI_TRAIN_THERMAL_CONTROL:-${AGENTARI_PERSISTED_THERMAL_CONTROL:-1}}"
+if [[ "$AGENTARI_EFFECTIVE_THERMAL_CONTROL" == "0" ||
+      "$AGENTARI_EFFECTIVE_THERMAL_CONTROL" == "false" ]]; then
+    AGENTARI_COMMAND+=(--no-thermal-control)
+else
+    AGENTARI_COMMAND+=(--thermal-control)
+fi
+
 # The large 750M profile otherwise keeps both multi-gigabyte AdamW moment
-# banks resident. Stream them as exact FP32 files under the run directory by
-# default for that profile. Set AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE=0 or
-# pass --in-memory-optimizer to override this behavior.
+# banks resident. Stream exact FP32 moment banks by default. This avoids the
+# whole-state BF16-to-FP32 conversion passes that can be slower than local SSD
+# I/O on CPU-only systems. BF16 remains an explicit experimental flag.
+# Set AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE=0 or pass --in-memory-optimizer
+# to override this behavior.
+AGENTARI_DEFAULTS_TO_STREAMED_OPTIMIZER=0
 if [[ "${AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE:-auto}" == "1" ||
       ( "${AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE:-auto}" == "auto" &&
         ( "$AGENTARI_TRAIN_PROFILE" == "dense-700m-12k" ||
           "$AGENTARI_TRAIN_PROFILE" == "dense-750m-16k" ) ) ]]; then
     AGENTARI_COMMAND+=(--stream-optimizer-state)
+    AGENTARI_DEFAULTS_TO_STREAMED_OPTIMIZER=1
 fi
 
 # Train on the clean derived chat view and prepared tool-use trajectories when
@@ -125,6 +179,8 @@ fi
 # temperature limit. Explicit command-line options always win.
 AGENTARI_HAS_WORKERS=0
 AGENTARI_HAS_MAX_CPU_USAGE=0
+AGENTARI_HAS_MAX_TEMPERATURE=0
+AGENTARI_HAS_THERMAL_CONTROL=0
 AGENTARI_HAS_UPDATES_PER_CYCLE=0
 AGENTARI_HAS_CYCLE_DELAY_MS=0
 AGENTARI_HAS_SAMPLE_BYTES=0
@@ -135,10 +191,14 @@ AGENTARI_HAS_WINDOW_STRIDE=0
 AGENTARI_HAS_BATCH_SIZE=0
 AGENTARI_HAS_OPTIMIZER_STATE_DIRECTORY=0
 AGENTARI_HAS_IN_MEMORY_OPTIMIZER=0
+AGENTARI_HAS_STREAMED_OPTIMIZER=0
+AGENTARI_HAS_PROFILE=0
 for AGENTARI_ARGUMENT in "$@"; do
     case "$AGENTARI_ARGUMENT" in
     --workers|--workers=*) AGENTARI_HAS_WORKERS=1 ;;
     --max-cpu-usage|--max-cpu-usage=*) AGENTARI_HAS_MAX_CPU_USAGE=1 ;;
+    --max-temperature|--max-temperature=*) AGENTARI_HAS_MAX_TEMPERATURE=1 ;;
+    --thermal-control|--no-thermal-control) AGENTARI_HAS_THERMAL_CONTROL=1 ;;
     --updates-per-cycle|--updates-per-cycle=*) AGENTARI_HAS_UPDATES_PER_CYCLE=1 ;;
     --cycle-delay-ms|--cycle-delay-ms=*) AGENTARI_HAS_CYCLE_DELAY_MS=1 ;;
     --sample-bytes|--sample-bytes=*) AGENTARI_HAS_SAMPLE_BYTES=1 ;;
@@ -149,6 +209,8 @@ for AGENTARI_ARGUMENT in "$@"; do
     --batch-size|--batch-size=*) AGENTARI_HAS_BATCH_SIZE=1 ;;
     --optimizer-state-directory|--optimizer-state-directory=*) AGENTARI_HAS_OPTIMIZER_STATE_DIRECTORY=1 ;;
     --in-memory-optimizer) AGENTARI_HAS_IN_MEMORY_OPTIMIZER=1 ;;
+    --stream-optimizer-state|--stream-optimizer-bf16) AGENTARI_HAS_STREAMED_OPTIMIZER=1 ;;
+    --model-profile|--model-profile=*) AGENTARI_HAS_PROFILE=1 ;;
     esac
 done
 
@@ -167,7 +229,14 @@ if [[ "${AGENTARI_TRAIN_APPLY_GENTLE_DEFAULTS:-1}" != "0" ]]; then
         AGENTARI_DEFAULT_TRAIN_ARGS+=(--windows-per-sample "${AGENTARI_TRAIN_DEFAULT_WINDOWS_PER_SAMPLE:-4}")
     fi
     if ((AGENTARI_HAS_TRAINING_SEQUENCE == 0)); then
-        AGENTARI_DEFAULT_TRAIN_ARGS+=(--training-sequence-length "${AGENTARI_TRAIN_DEFAULT_TRAINING_SEQUENCE:-256}")
+        AGENTARI_DEFAULT_SEQUENCE_LENGTH="${AGENTARI_TRAIN_DEFAULT_TRAINING_SEQUENCE:-}"
+        if [[ -z "$AGENTARI_DEFAULT_SEQUENCE_LENGTH" ]]; then
+            case "$AGENTARI_TRAIN_PROFILE" in
+            dense-750m-16k) AGENTARI_DEFAULT_SEQUENCE_LENGTH=512 ;;
+            *) AGENTARI_DEFAULT_SEQUENCE_LENGTH=256 ;;
+            esac
+        fi
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--training-sequence-length "$AGENTARI_DEFAULT_SEQUENCE_LENGTH")
     fi
     if ((AGENTARI_HAS_WINDOW_STRIDE == 0)); then
         AGENTARI_DEFAULT_TRAIN_ARGS+=(--window-stride "${AGENTARI_TRAIN_DEFAULT_WINDOW_STRIDE:-256}")
@@ -194,10 +263,18 @@ else
     AGENTARI_COMMAND+=("$@")
 fi
 
+# The counters are deliberately lightweight and are the evidence needed to
+# distinguish matrix compute from storage waits on the next long run.
+if ((AGENTARI_HAS_PROFILE == 0)) && [[ "${AGENTARI_TRAIN_ENABLE_PROFILING:-1}" != "0" ]]; then
+    AGENTARI_COMMAND+=(--profile)
+fi
+
 if [[ -n "${AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY:-}" &&
       "${AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE:-auto}" != "0" &&
       "$AGENTARI_HAS_OPTIMIZER_STATE_DIRECTORY" == "0" &&
-      "$AGENTARI_HAS_IN_MEMORY_OPTIMIZER" == "0" ]]; then
+      "$AGENTARI_HAS_IN_MEMORY_OPTIMIZER" == "0" &&
+      ( "$AGENTARI_DEFAULTS_TO_STREAMED_OPTIMIZER" == "1" ||
+        "$AGENTARI_HAS_STREAMED_OPTIMIZER" == "1" ) ]]; then
     AGENTARI_COMMAND+=(--optimizer-state-directory "$AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY")
 fi
 
@@ -222,13 +299,20 @@ if [[ "$AGENTARI_DISABLE_SWAP" == "auto" ]]; then
     *) AGENTARI_DISABLE_SWAP=0 ;;
     esac
 fi
-if [[ "$AGENTARI_DISABLE_SWAP" == "1" ]]; then
-    if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-        AGENTARI_LAUNCH_COMMAND=(systemd-run --user --scope --quiet \
-            -p MemorySwapMax=0 -- "${AGENTARI_LAUNCH_COMMAND[@]}")
-    else
-        printf '%s\n' 'Warning: user systemd scope unavailable; trainer swap cannot be disabled.' >&2
+if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    AGENTARI_SCOPE_PROPERTIES=()
+    if [[ "$AGENTARI_TRAIN_MEMORY_MAX_BYTES" =~ ^[1-9][0-9]*$ ]]; then
+        AGENTARI_SCOPE_PROPERTIES+=(-p "MemoryMax=$AGENTARI_TRAIN_MEMORY_MAX_BYTES")
     fi
+    if [[ "$AGENTARI_DISABLE_SWAP" == "1" ]]; then
+        AGENTARI_SCOPE_PROPERTIES+=(-p MemorySwapMax=0)
+    fi
+    if ((${#AGENTARI_SCOPE_PROPERTIES[@]} > 0)); then
+        AGENTARI_LAUNCH_COMMAND=(systemd-run --user --scope --quiet \
+            "${AGENTARI_SCOPE_PROPERTIES[@]}" -- "${AGENTARI_LAUNCH_COMMAND[@]}")
+    fi
+elif [[ "$AGENTARI_DISABLE_SWAP" == "1" || "$AGENTARI_TRAIN_MEMORY_MAX_BYTES" =~ ^[1-9][0-9]*$ ]]; then
+    printf '%s\n' 'Warning: user systemd scope unavailable; trainer memory cap cannot be enforced.' >&2
 fi
 
 if command -v setsid >/dev/null 2>&1; then

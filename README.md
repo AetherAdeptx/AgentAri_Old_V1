@@ -22,8 +22,8 @@ prototype created with Codex AI—not a pretrained LLM or production system.
   additional computation for bounded training memory without lossy gradients.
 - Optional Vulkan compute backend; CUDA is intentionally not required.
 - SDL3 application shell and an SSH-friendly interactive console.
-- Hardware-aware worker selection, tiled CPU matmul, lazy autograd gradients,
-  and fused optimizer clipping.
+- Hardware-aware worker selection, OpenBLAS-accelerated CPU matmul with a
+  portable SIMD fallback, lazy autograd gradients, and fused optimizer clipping.
 - Shared precomputed RoPE tables, rank-generic RMSNorm, SIMD attention, direct
   in-memory corpus samples, and switchable per-kernel profiling.
 - Checked allocation/index arithmetic and bounded parsing for tensor, memory,
@@ -35,21 +35,20 @@ The current word predictor is intentionally simple. It learns from observed
 text and transition evidence, but it does not yet have the contextual depth or
 general language ability of modern open-source language models.
 
-The default byte model is the approximately 700M `dense-700m-12k` experiment.
-Its 12K value is model capacity, not a promise that full-window FP32 training
+The default byte model is the approximately 750M `dense-750m-16k` experiment.
+Its 16K value is model capacity, not a promise that full-window FP32 training
 fits in RAM. The launcher intentionally trains short micro-sequences by
 default and accumulates them before an optimizer update; use a smaller profile
 for development and measure larger profiles on the target machine.
 The byte-level Transformer training path avoids two common small-corpus
 failure modes: large files are sampled from seeded random offsets instead of
 only their prefixes, and training windows are shuffled between epochs. The
-default 12K-capacity model accumulates four 256-token micro-sequences per
-optimizer update so that training RAM stays bounded while each expensive
-parameter update sees more evidence. Chat
+default 16K-capacity model trains bounded 512-token windows so training RAM
+stays bounded. Chat
 decoding uses top-k plus nucleus sampling and a repetition penalty, while the
 console can feed a bounded eight-turn persisted conversation back into the
 model. These improve use of the available data and reduce decoding loops; they
-do not turn a newly initialized 700M-parameter model into a modern
+do not turn a newly initialized 750M-parameter model into a modern
 general-purpose LLM without enough high-quality training data and compute.
 
 The first tokenizer-neuron path now covers all four levels: character, semantic
@@ -95,7 +94,7 @@ agentari
 The launcher prefers `build-agentari` Release executables and falls back only
 to another CMake Release build; it never auto-selects a debug or sanitizer
 test build merely because it is newer. It automatically attaches the current
-`dense-700m-12k` checkpoint and matching training-run directory for chat state.
+`dense-750m-16k` checkpoint and matching training-run directory for chat state.
 Override discovery with `AGENTARI_PROJECT_ROOT`,
 `AGENTARI_BUILD_DIRECTORY`, `AGENTARI_TRAINING_ROOT`, `AGENTARI_CHECKPOINT`,
 `AGENTARI_SOURCE_DIRECTORY`, or `AGENTARI_DATA_DIRECTORY`. Explicit command
@@ -157,6 +156,18 @@ agentari-train-start
 agentari-train-status
 agentari-train-stop
 ```
+
+Watch the live training dashboard with `agentari-monitor`. It refreshes every
+second with vertically stacked, color-coded sections for training, a rolling
+past-hour view, resources/bandwidth, and sensors. When the trainer supplies
+them, it also shows validation loss, gradient norm, learning rate, and streamed
+optimizer I/O per token. The sensor table puts the maximum temperature first
+and lists each available sensor. The rolling view
+uses the actual observed time when the monitor has been running for less than
+an hour, so its average token, cycle, and pass rates are not diluted by an
+unobserved hour. In an interactive terminal, press `S` to call
+`agentari-train-start`, `X` to call `agentari-train-stop`, and `Q` or Ctrl-C
+to exit only the dashboard.
 
 For the measured 750M experiment with a practical 512-token training window,
 use the paired aliases:
@@ -339,5 +350,11 @@ small tokenizer maps and rules.
 
 Created by Ari Stone with Codex AI (ChatGPT Luna). This project has limited
 testing and changing interfaces; expect incomplete features and bugs.
+
+The `agentari-creator` console manages model manifests, model-only backups,
+storage roots, and the shared `persistence.cfg` runtime settings file. See
+`docs/CREATOR_GUIDE.md`, `docs/OFFLINE_BUILD.md`, and
+`docs/OPERATIONS_AND_BENCHMARKS.md` for the offline, monitoring, and benchmark
+workflow.
 
 License: [MIT](LICENSE)

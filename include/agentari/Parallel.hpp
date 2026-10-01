@@ -229,6 +229,12 @@ inline void set_max_cpu_usage_percent(const std::size_t percent) noexcept {
                                        std::max<std::size_t>(1U, configured));
 }
 
+// OpenBLAS defaults to one thread. Entry points may pass an explicit
+// --openblas-workers value without changing the AgentAri worker pool.
+[[nodiscard]] inline std::size_t default_blas_thread_count() noexcept {
+    return 1U;
+}
+
 inline std::size_t worker_count_for(std::size_t work_items,
                                     const Config& config = {}) noexcept {
     if (work_items == 0U) {

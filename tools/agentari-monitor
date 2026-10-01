@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=agentari-train-common
+source "$SCRIPT_DIRECTORY/agentari-train-common"
+AGENTARI_BUILD_DIRECTORY="${AGENTARI_BUILD_DIRECTORY:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)/build-agentari}"
+MONITOR="$AGENTARI_BUILD_DIRECTORY/agentari-monitor"
+if [[ ! -x "$MONITOR" ]]; then
+    while IFS= read -r cache; do
+        candidate="$(dirname -- "$cache")/agentari-monitor"
+        if grep -qx 'CMAKE_BUILD_TYPE:STRING=Release' "$cache" && [[ -x "$candidate" ]]; then
+            MONITOR="$candidate"
+            break
+        fi
+    done < <(find "$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)" -maxdepth 2 -name CMakeCache.txt -print | sort)
+fi
+if [[ ! -x "$MONITOR" ]]; then
+    printf '%s\n' 'AgentAri monitor Release build not found.' >&2
+    printf '%s\n' "Build it with: cmake --build $AGENTARI_BUILD_DIRECTORY --parallel" >&2
+    exit 127
+fi
+
+# Give the monitor the same resolved control paths as the PATH launchers.  In
+# particular, sourcing agentari-train-common clears a stale active-run record
+# before the dashboard reads it.
+export AGENTARI_MONITOR_RUN_DIRECTORY="${AGENTARI_MONITOR_RUN_DIRECTORY:-$AGENTARI_TRAIN_RUN_ROOT}"
+export AGENTARI_MONITOR_START_COMMAND="${AGENTARI_MONITOR_START_COMMAND:-$SCRIPT_DIRECTORY/agentari-train-start}"
+export AGENTARI_MONITOR_STOP_COMMAND="${AGENTARI_MONITOR_STOP_COMMAND:-$SCRIPT_DIRECTORY/agentari-train-stop}"
+
+exec "$MONITOR" "$@"

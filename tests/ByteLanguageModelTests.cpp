@@ -9,6 +9,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -65,6 +66,16 @@ void high_intelligence_profile_is_memory_bounded() {
     require(trainer.warmup_updates == 100U &&
                 std::fabs(trainer.learning_rate - 1.0e-4F) < 1.0e-9F,
             "12K profile learning schedule mismatch");
+
+    for (const std::string_view profile : {"dense-500m-16k", "dense-700m-24k",
+                                           "dense-750m-16k", "dense-1b-24k"}) {
+        const TransformerConfig long_context =
+            ByteLanguageModel::model_config_for_profile(profile);
+        require(long_context.qk_normalization,
+                "long-context profile did not enable QK normalization");
+        require(long_context.activation_checkpointing,
+                "long-context profile did not enable activation checkpointing");
+    }
 }
 
 void byte_model_trains_stops_and_resumes() {

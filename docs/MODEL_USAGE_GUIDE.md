@@ -22,9 +22,17 @@ For a direct build:
 ```
 
 The launcher prefers the canonical `build-agentari` Release console and
-defaults to the `dense-700m-12k` training/checkpoint area. Debug and sanitizer
+defaults to the `dense-750m-16k` training/checkpoint area. Debug and sanitizer
 test builds are never selected automatically. Use `agentari --help` or the binary
 help output when working with a different checkout.
+
+Creator-selected overrides are loaded from `persistence.cfg`: context window,
+attention heads, layer count, model width, feed-forward width, custom-neuron
+ratio, preferred drive, CPU cap, and temperature cap. Command-line options such
+as `--context-window 4096 --attention-heads 16 --layers 12 --model-width 1024
+--feed-forward-dimension 2048` override saved values. The temperature setting
+defaults to 75 C and enables sensor-aware pacing during training; it is not a
+hardware power or fan-control limit.
 
 ## Console commands
 
@@ -37,6 +45,9 @@ help output when working with a different checkout.
 | `/train-timed SECONDS [BYTES]` | Train until a graceful time limit |
 | `/train-resume [UPDATES] [BYTES]` | Require and resume an existing checkpoint |
 | `/train-status` | Show model/checkpoint/training status |
+| `/models` | List indexed models and checkpoint-only files visible under the data root |
+| `/models INDEX` | Select a managed model, save it as the active model, and exit cleanly |
+| `/model-use INDEX\|NAME` | Same selection behavior using an explicit command |
 | `/learn TEXT` | Update hierarchical tokenizer state |
 | `/inspect TEXT` | Show the lossless decomposition and learned parts |
 | `/predict TEXT` | Show character, part, word, and context candidates |
@@ -60,6 +71,13 @@ help output when working with a different checkout.
 palettes, Ctrl-R cycles reasoning levels, and `a`/`z` or Up/Down scrolls the
 output viewport. Reasoning and verbose switches currently control operational
 diagnostics and benchmarks; they do not expose hidden chain-of-thought.
+
+Model selection is deliberately a restart boundary. The Transformer shape is
+constructed when the console starts, so `/model-use 2` writes the selected
+manifest's profile, checkpoint, architecture overrides, and resource settings
+to `persistence.cfg`, then exits. Run `agentari` again to construct that model.
+Checkpoint-only files are reported for inventory, but cannot be selected safely
+until they have a `model.cfg` describing their profile.
 
 ## What is real today
 

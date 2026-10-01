@@ -83,6 +83,11 @@ Blockwise activation checkpointing is implemented for Transformer blocks when
 enabled by the model profile. It trades recomputation for lower activation
 memory; it does not make the entire training path GPU-resident.
 
+Trainer checkpoints bind the AdamW/schedule hyperparameters to their saved
+moment state and persist the lifetime training-token count. A streamed AdamW
+I/O failure after mutation begins is fail-stop: reload a known-good checkpoint
+before attempting another training step or checkpoint save.
+
 ## Console workflow
 
 The SSH-friendly console now exposes the byte-level model without replacing

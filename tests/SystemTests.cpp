@@ -108,7 +108,11 @@ void topology_and_parallel_execution() {
     agentari::parallel::set_default_worker_count(2U);
     require(agentari::parallel::default_worker_count() <= 2U,
             "configurable worker policy was not applied");
+    require(agentari::parallel::default_blas_thread_count() == 1U,
+            "worker budget unexpectedly changed default BLAS threads");
     agentari::parallel::set_default_worker_count(0U);
+    require(agentari::parallel::default_blas_thread_count() == 1U,
+            "automatic BLAS policy was not single-threaded");
     const agentari::system::GpuCapabilities gpu =
         agentari::system::detect_gpu_capabilities();
     require((!gpu.vulkan_candidate || gpu.device_count > 0U),
@@ -250,6 +254,41 @@ void storage_bounds_are_checked() {
         binary_rejected = true;
     }
     require(binary_rejected, "binary neuron storage allowed an out-of-range write");
+}
+
+void symmetric_neuron_layer_order_is_bounded_and_complete() {
+    using agentari::neuron::NeuronMixConfig;
+    const std::array<std::size_t, 6U> sizes{
+        0U, 1U, 2U, 5U, 6U, agentari::neuron::max_neuron_mix_layers,
+    };
+    for (const std::size_t size : sizes) {
+        const std::vector<std::size_t> order = NeuronMixConfig::symmetric_layer_order(size);
+        require(order.size() == size, "symmetric layer order returned the wrong size");
+        std::vector<bool> seen(size, false);
+        for (const std::size_t layer : order) {
+            require(layer < size, "symmetric layer order emitted an out-of-range layer");
+            require(!seen[layer], "symmetric layer order emitted a duplicate layer");
+            seen[layer] = true;
+        }
+        require(std::all_of(seen.begin(), seen.end(), [](const bool value) { return value; }),
+                "symmetric layer order omitted a layer");
+    }
+    require(NeuronMixConfig::symmetric_layer_order(5U) ==
+                std::vector<std::size_t>({2U, 3U, 1U, 4U, 0U}),
+            "odd symmetric layer order changed its center-out traversal");
+    require(NeuronMixConfig::symmetric_layer_order(6U) ==
+                std::vector<std::size_t>({2U, 3U, 1U, 4U, 0U, 5U}),
+            "even symmetric layer order changed its center-out traversal");
+
+    bool rejected_too_many_layers = false;
+    try {
+        (void)NeuronMixConfig::symmetric_layer_order(
+            agentari::neuron::max_neuron_mix_layers + 1U);
+    } catch (const std::length_error&) {
+        rejected_too_many_layers = true;
+    }
+    require(rejected_too_many_layers,
+            "symmetric layer order accepted an unbounded layer allocation");
 }
 
 void configurable_neuron_mix() {
@@ -608,6 +647,7 @@ int main() {
         lossless_rag_round_trip();
         configurable_neurons();
         storage_bounds_are_checked();
+        symmetric_neuron_layer_order_is_bounded_and_complete();
         configurable_neuron_mix();
         immutable_functional_neurons();
         capability_library_contracts();

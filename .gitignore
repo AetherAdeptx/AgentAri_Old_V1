@@ -5,8 +5,10 @@
 /data/offline-storage/
 /data/training-runs/
 /data/training-control/
+/data/local-state/
 /data/agentari-hierarchical-network-8k.bin
 /third_party/
+/offline-runtime/
 *.log
 __pycache__/
 *.pyc

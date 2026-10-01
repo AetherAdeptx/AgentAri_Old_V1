@@ -100,6 +100,11 @@ struct NeuronPlacement {
 };
 
 inline constexpr std::size_t max_neuron_mix_entries = 32U;
+// Layer allocation is an inspectable planning structure, not the full neuron
+// store. Keep an explicit practical ceiling so malformed configuration cannot
+// request an unbounded temporary vector before the actual network validates
+// its capacity.
+inline constexpr std::size_t max_neuron_mix_layers = 1U << 20U;
 
 struct NeuronMixAllocation {
     std::array<NeuronMixAllocationEntry, max_neuron_mix_entries> entries{};
@@ -325,6 +330,34 @@ struct NeuronMixConfig {
         return allocate_impl(total_neurons, layer_neuron_counts);
     }
 
+    // A deterministic center-out order distributes unbound fixed neurons
+    // symmetrically before percentage allocation. It is public so callers and
+    // tests can inspect exactly how a multi-layer mix will be traversed.
+    [[nodiscard]] static std::vector<std::size_t>
+    symmetric_layer_order(const std::size_t layer_count) {
+        if (layer_count > max_neuron_mix_layers) {
+            throw std::length_error("neuron mix layer count exceeds the practical limit");
+        }
+        if (layer_count == 0U) {
+            return {};
+        }
+
+        std::vector<std::size_t> order(layer_count);
+        const std::size_t center = (layer_count - 1U) / 2U;
+        const std::size_t right_distance = layer_count - center - 1U;
+        std::size_t output = 0U;
+        order[output++] = center;
+        for (std::size_t offset = 1U; output < layer_count; ++offset) {
+            if (offset <= right_distance) {
+                order[output++] = center + offset;
+            }
+            if (output < layer_count && offset <= center) {
+                order[output++] = center - offset;
+            }
+        }
+        return order;
+    }
+
 private:
     void append(NeuronMixEntry&& entry) {
         if (entry_count >= entries.size()) {
@@ -341,26 +374,6 @@ private:
             }
         }
         entries[entry_count++] = std::move(entry);
-    }
-
-    [[nodiscard]] static std::vector<std::size_t>
-    symmetric_layer_order(const std::size_t layer_count) {
-        std::vector<std::size_t> order;
-        order.reserve(layer_count);
-        if (layer_count == 0U) {
-            return order;
-        }
-        const std::size_t center = (layer_count - 1U) / 2U;
-        order.push_back(center);
-        for (std::size_t offset = 1U; offset < layer_count; ++offset) {
-            if (offset < layer_count - center) {
-                order.push_back(center + offset);
-            }
-            if (center >= offset) {
-                order.push_back(center - offset);
-            }
-        }
-        return order;
     }
 
     [[nodiscard]] NeuronMixAllocation allocate_impl(

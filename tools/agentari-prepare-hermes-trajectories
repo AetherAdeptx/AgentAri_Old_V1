@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-exec python3 "$script_dir/prepare_hermes_trajectories.py" "$@"
+SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+while [[ -h "$SCRIPT_SOURCE" ]]; do
+    SCRIPT_DIRECTORY="$(cd -P -- "$(dirname -- "$SCRIPT_SOURCE")" && pwd)"
+    SCRIPT_SOURCE="$(readlink -- "$SCRIPT_SOURCE")"
+    [[ "$SCRIPT_SOURCE" = /* ]] || SCRIPT_SOURCE="$SCRIPT_DIRECTORY/$SCRIPT_SOURCE"
+done
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "$SCRIPT_SOURCE")" && pwd)"
+exec python3 "$SCRIPT_DIRECTORY/prepare_hermes_trajectories.py" "$@"

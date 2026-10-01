@@ -43,16 +43,37 @@ Result measure(const std::string_view name,
 int main(int argc, char** argv) {
     try {
         std::size_t iterations = 3U;
-        if (argc == 3 && std::string_view(argv[1]) == "--iterations") {
-            iterations = static_cast<std::size_t>(std::stoull(argv[2]));
-        } else if (argc != 1) {
-            throw std::invalid_argument("usage: agentari-benchmark [--iterations N]");
+        std::size_t openblas_workers = 1U;
+        if (argc == 2 && (std::string_view(argv[1]) == "--help" ||
+                          std::string_view(argv[1]) == "-h")) {
+            std::cout << "Usage: agentari-benchmark [--iterations N] [--openblas-workers N]\n";
+            return EXIT_SUCCESS;
+        }
+        for (int index = 1; index < argc; index += 2) {
+            if (index + 1 >= argc) {
+                throw std::invalid_argument(
+                    "usage: agentari-benchmark [--iterations N] [--openblas-workers N]");
+            }
+            const std::string_view option(argv[index]);
+            const std::size_t value = static_cast<std::size_t>(std::stoull(argv[index + 1]));
+            if (value == 0U) {
+                throw std::invalid_argument("benchmark numeric options must be non-zero");
+            }
+            if (option == "--iterations") {
+                iterations = value;
+            } else if (option == "--openblas-workers") {
+                openblas_workers = value;
+            } else {
+                throw std::invalid_argument(
+                    "usage: agentari-benchmark [--iterations N] [--openblas-workers N]");
+            }
         }
         if (iterations == 0U) {
             throw std::invalid_argument("benchmark iterations must be non-zero");
         }
 
         using namespace agentari::nn;
+        set_cpu_blas_thread_count(openblas_workers);
         constexpr std::size_t rows = 128U;
         constexpr std::size_t inner = 256U;
         constexpr std::size_t columns = 256U;
@@ -99,6 +120,8 @@ int main(int argc, char** argv) {
         std::cout << std::fixed << std::setprecision(6)
                   << "{\n  \"iterations\": " << iterations
                   << ",\n  \"workers\": " << agentari::parallel::default_worker_count()
+                  << ",\n  \"cpu_blas\": "
+                  << (cpu_blas_available() ? "true" : "false")
                   << ",\n  \"benchmarks\": [\n";
         for (std::size_t index = 0U; index < std::size(results); ++index) {
             const Result& result = results[index];

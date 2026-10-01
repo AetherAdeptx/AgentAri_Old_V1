@@ -4,9 +4,12 @@
 #include "agentari/LosslessRag.hpp"
 #include "agentari/MemoryDatabase.hpp"
 #include "agentari/MemoryNeurons.hpp"
+#include "agentari/ModelMetadata.hpp"
+#include "agentari/PersistenceConfig.hpp"
 #include "agentari/Parallel.hpp"
 #include "agentari/RunLog.hpp"
 #include "agentari/System.hpp"
+#include "agentari/ThermalControl.hpp"
 
 #include <algorithm>
 #include <array>
@@ -64,16 +67,20 @@ struct ConsoleOptions {
     std::size_t neurons{56000U};
     std::size_t tokenizer_neurons{8000U};
     std::size_t workers{0U};
+    std::size_t openblas_workers{1U};
     std::size_t max_cpu_usage_percent{agentari::parallel::hard_max_cpu_usage_percent};
     std::size_t max_gpu_usage_percent{100U};
+    std::size_t max_temperature_celsius{75U};
     std::string log_path{"agentari-console.log"};
     std::string state_path{"agentari-console-state.txt"};
     std::string output_file{};
     std::filesystem::path program_directory{};
     std::filesystem::path data_directory{};
     std::filesystem::path config_path{};
+    std::filesystem::path persistence_config_path{};
     std::filesystem::path transformer_data_directory{};
     std::filesystem::path transformer_checkpoint_path{};
+    std::filesystem::path preferred_drive{};
     std::string transformer_profile{"legacy"};
     std::string workspace{"default"};
     std::string chat_name{};
@@ -85,6 +92,16 @@ struct ConsoleOptions {
     std::size_t transformer_bytes_per_file{65536U};
     std::size_t transformer_windows_per_file{64U};
     std::size_t transformer_updates{100U};
+    // Zero means "use the selected profile". Non-zero values are explicit
+    // creator overrides and are applied to both interactive inference and the
+    // model shape used by this console.
+    std::size_t transformer_parameter_count{0U};
+    std::size_t transformer_context_window{0U};
+    std::size_t transformer_attention_heads{0U};
+    std::size_t transformer_layer_count{0U};
+    std::size_t transformer_model_width{0U};
+    std::size_t transformer_feed_forward_dimension{0U};
+    float custom_neuron_ratio_percent{0.25F};
     bool resume_state{false};
     bool prompt{true};
     bool color{true};
@@ -94,12 +111,14 @@ struct ConsoleOptions {
     bool persistence{false};
     bool isolation{false};
     bool memory_neurons{false};
+    bool thermal_control_enabled{true};
     bool state_path_explicit{false};
     bool log_path_explicit{false};
     bool output_file_explicit{false};
     bool program_directory_explicit{false};
     bool data_directory_explicit{false};
     bool config_path_explicit{false};
+    bool persistence_config_explicit{false};
     bool transformer_data_directory_explicit{false};
     bool transformer_checkpoint_explicit{false};
     bool workspace_explicit{false};
@@ -307,9 +326,18 @@ void print_usage(const char* program) {
               << "  --config PATH                  Configuration file (default: agentari.conf)\n"
               << "  --program-directory PATH       Active program directory\n"
               << "  --data-directory PATH          Workspace/state root\n"
+              << "  --persistence-config PATH      Saved runtime switches (default: data/persistence.cfg)\n"
               << "  --transformer-data-directory PATH  Byte-model source directory\n"
               << "  --transformer-checkpoint PATH      Byte-model checkpoint\n"
               << "  --transformer-profile NAME         legacy, context-512, long-context, ambitious, dense-500m-12k, dense-500m-16k, dense-700m-12k, dense-700m-24k, dense-750m-16k, or dense-1b-24k\n"
+              << "  --parameter-count N                 Model-size metadata from creator\n"
+              << "  --context-window N                  Override Transformer context capacity\n"
+              << "  --attention-heads N                 Override attention head count\n"
+              << "  --layers N                          Override Transformer layer count\n"
+              << "  --model-width N                     Override model width\n"
+              << "  --feed-forward-dimension N          Override feed-forward width\n"
+              << "  --custom-neuron-ratio PCT           Immutable capability-neuron ratio\n"
+              << "  --preferred-drive PATH               Preferred model/data storage root\n"
               << "  --transformer-updates N             Default bounded updates\n"
               << "  --transformer-bytes-per-file N     Source bytes per file\n"
               << "  --transformer-windows-per-file N   Windows sampled per file\n"
@@ -335,8 +363,11 @@ void print_usage(const char* program) {
               << "  --total-neurons N              General network budget\n"
               << "  --tokenizer-neurons N          Fixed tokenizer budget\n"
               << "  --workers N                    Worker threads (0 = automatic)\n"
+              << "  --openblas-workers N           OpenBLAS threads (default 1)\n"
               << "  --max-cpu-usage PCT            CPU worker budget (1..90 hard cap)\n"
               << "  --max-gpu-usage PCT            GPU budget (recorded until backend use)\n"
+              << "  --max-temperature C            Thermal pacing cap (default 75 C; 1..120)\n"
+              << "  --no-thermal-limit             Disable sensor-based training pacing\n"
               << "  --log PATH                     Transient diagnostic log\n"
               << "  --state PATH                   Override the chat state journal\n\n"
               << "Commands:\n"
@@ -351,6 +382,8 @@ void print_usage(const char* program) {
               << "  /train-timed SECONDS [BYTES] Train until a graceful wall-clock limit\n"
               << "  /train-resume [UPDATES] [BYTES] Load its checkpoint, then continue training\n"
               << "  /train-status                 Show byte-model/checkpoint status\n"
+              << "  /models                       List models with numeric selection indexes\n"
+              << "  /model-use INDEX|NAME         Select a model, save it, and restart cleanly\n"
               << "  /ingest-file PATH             Store source and index lossless program chunks\n"
               << "  /program-memory [QUERY]       Inspect source-memory retrieval\n"
               << "  /rag [QUERY]                  Inspect persistent offline Wikipedia retrieval\n"
@@ -364,6 +397,7 @@ void print_usage(const char* program) {
               << "  /memory-db                   Show the opt-in memory database status\n"
               << "  /neurons                     List compiled immutable capability types\n"
               << "  /cpu [PCT]                   Show or set this console's CPU budget (1..90)\n"
+              << "  /temperature [C]             Show or set the thermal pacing cap (default 75)\n"
               << "  /save                         Flush the readable state journal\n"
               << "  /quit                         End the session\n\n"
               << "Plain text is treated as /chat TEXT. Use /learn TEXT for explicit tokenizer learning.\n"
@@ -396,6 +430,20 @@ bool parse_size(const std::string_view value, std::size_t& result) {
             return false;
         }
         result = static_cast<std::size_t>(parsed);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool parse_real(const std::string_view value, float& result) noexcept {
+    try {
+        std::size_t consumed = 0U;
+        const float parsed = std::stof(std::string(value), &consumed);
+        if (consumed != value.size() || !std::isfinite(parsed)) {
+            return false;
+        }
+        result = parsed;
         return true;
     } catch (const std::exception&) {
         return false;
@@ -454,6 +502,377 @@ std::string sanitize_component(std::string value, const std::string_view fallbac
     return result.empty() ? std::string(fallback) : result;
 }
 
+std::vector<std::filesystem::path> model_manifests(const ConsoleOptions& options) {
+    std::vector<std::filesystem::path> roots{
+        options.data_directory / "models",
+        options.program_directory / "data" / "models",
+    };
+    std::sort(roots.begin(), roots.end());
+    roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
+
+    std::vector<std::filesystem::path> manifests;
+    std::error_code filesystem_error;
+    for (const auto& root : roots) {
+        if (!std::filesystem::is_directory(root, filesystem_error)) {
+            filesystem_error.clear();
+            continue;
+        }
+        for (std::filesystem::recursive_directory_iterator iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied),
+             end;
+             iterator != end && manifests.size() < 10000U;
+             iterator.increment(filesystem_error)) {
+            if (filesystem_error) {
+                filesystem_error.clear();
+                continue;
+            }
+            if (iterator->is_regular_file(filesystem_error) &&
+                iterator->path().filename() == "model.cfg") {
+                manifests.push_back(iterator->path());
+            }
+            filesystem_error.clear();
+        }
+    }
+    std::sort(manifests.begin(), manifests.end());
+    manifests.erase(std::unique(manifests.begin(), manifests.end()), manifests.end());
+    return manifests;
+}
+
+struct ModelRecord final {
+    std::filesystem::path manifest;
+    agentari::config::Values values;
+    std::filesystem::path checkpoint;
+};
+
+std::filesystem::path model_checkpoint_path(const std::filesystem::path& manifest,
+                                             const agentari::config::Values& values) {
+    const std::string checkpoint = agentari::model::value_or(values, "checkpoint");
+    if (checkpoint.empty()) {
+        return {};
+    }
+    const std::filesystem::path value(checkpoint);
+    return value.is_relative() ? manifest.parent_path() / value : value;
+}
+
+std::vector<ModelRecord> load_model_records(const ConsoleOptions& options) {
+    std::vector<ModelRecord> records;
+    for (const auto& manifest : model_manifests(options)) {
+        agentari::config::Values values;
+        std::string error;
+        if (!agentari::config::load(manifest, values, error) || values.empty()) {
+            continue;
+        }
+        ModelRecord record{manifest, std::move(values), {}};
+        record.checkpoint = model_checkpoint_path(record.manifest, record.values);
+        records.push_back(std::move(record));
+    }
+    return records;
+}
+
+bool paths_match(const std::filesystem::path& left, const std::filesystem::path& right) {
+    std::error_code filesystem_error;
+    const auto left_canonical = std::filesystem::weakly_canonical(left, filesystem_error);
+    if (filesystem_error) {
+        filesystem_error.clear();
+    }
+    const auto right_canonical = std::filesystem::weakly_canonical(right, filesystem_error);
+    if (!filesystem_error) {
+        return left_canonical == right_canonical;
+    }
+    filesystem_error.clear();
+    return std::filesystem::absolute(left, filesystem_error) ==
+           std::filesystem::absolute(right, filesystem_error);
+}
+
+std::vector<std::filesystem::path> model_checkpoint_files(const ConsoleOptions& options) {
+    std::vector<std::filesystem::path> roots{
+        options.data_directory / "models",
+        options.data_directory / "TrainingRuns",
+        options.data_directory / "workspaces",
+        options.program_directory / "data" / "models",
+    };
+    std::sort(roots.begin(), roots.end());
+    roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
+
+    std::vector<std::filesystem::path> checkpoints;
+    std::error_code filesystem_error;
+    for (const auto& root : roots) {
+        if (!std::filesystem::is_directory(root, filesystem_error)) {
+            filesystem_error.clear();
+            continue;
+        }
+        for (std::filesystem::recursive_directory_iterator iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied),
+             end;
+             iterator != end && checkpoints.size() < 10000U;
+             iterator.increment(filesystem_error)) {
+            if (filesystem_error) {
+                filesystem_error.clear();
+                continue;
+            }
+            if (!iterator->is_regular_file(filesystem_error)) {
+                filesystem_error.clear();
+                continue;
+            }
+            const std::string extension = iterator->path().extension().string();
+            if (extension == ".checkpoint" || extension == ".model" ||
+                extension == ".weights") {
+                checkpoints.push_back(iterator->path());
+            }
+            filesystem_error.clear();
+        }
+    }
+    std::sort(checkpoints.begin(), checkpoints.end());
+    checkpoints.erase(std::unique(checkpoints.begin(), checkpoints.end()), checkpoints.end());
+    return checkpoints;
+}
+
+std::optional<std::filesystem::path> active_model_manifest(const ConsoleOptions& options) {
+    for (const auto& manifest : model_manifests(options)) {
+        agentari::config::Values values;
+        std::string error;
+        if (!agentari::config::load(manifest, values, error)) {
+            continue;
+        }
+        const std::string model_id = agentari::model::value_or(
+            values, "model_id", manifest.parent_path().filename().string());
+        const std::string checkpoint = agentari::model::value_or(values, "checkpoint");
+        const std::filesystem::path checkpoint_path = checkpoint.empty()
+            ? std::filesystem::path{}
+            : (std::filesystem::path(checkpoint).is_relative()
+                   ? manifest.parent_path() / checkpoint
+                   : std::filesystem::path(checkpoint));
+        if ((!options.workspace.empty() && options.workspace != "default" &&
+             (model_id == options.workspace ||
+              manifest.parent_path().filename().string() == options.workspace)) ||
+            (!checkpoint.empty() &&
+             paths_match(checkpoint_path, options.transformer_checkpoint_path))) {
+            return manifest;
+        }
+    }
+    return std::nullopt;
+}
+
+std::uint64_t metadata_counter(const agentari::config::Values& values,
+                               const std::string_view key) noexcept {
+    const std::string value = agentari::model::value_or(values, key, "0");
+    if (value.empty() || !std::all_of(value.begin(), value.end(), [](const char character) {
+            return std::isdigit(static_cast<unsigned char>(character)) != 0;
+        })) {
+        return 0U;
+    }
+    try {
+        std::size_t consumed = 0U;
+        const unsigned long long parsed = std::stoull(value, &consumed);
+        if (consumed != value.size()) {
+            return 0U;
+        }
+        return static_cast<std::uint64_t>(parsed);
+    } catch (...) {
+        return 0U;
+    }
+}
+
+void print_model_inventory(const ConsoleOptions& options) {
+    const std::vector<ModelRecord> records = load_model_records(options);
+    const std::vector<std::filesystem::path> checkpoints = model_checkpoint_files(options);
+    std::cout << "models: roots=" << options.data_directory / "models";
+    if (options.program_directory / "data" / "models" != options.data_directory / "models") {
+        std::cout << ", " << options.program_directory / "data" / "models";
+    }
+    std::cout << "\n  Select with /model-use INDEX or /model-use NAME.\n";
+    for (std::size_t index = 0U; index < records.size(); ++index) {
+        const ModelRecord& record = records[index];
+        const auto& manifest = record.manifest;
+        const auto& values = record.values;
+        const std::string checkpoint = agentari::model::value_or(values, "checkpoint");
+        std::error_code checkpoint_error;
+        const bool checkpoint_exists = !record.checkpoint.empty() &&
+            std::filesystem::is_regular_file(record.checkpoint, checkpoint_error);
+        std::cout << "  [" << index + 1U << "] " << agentari::model::value_or(
+                              values, "model_name", manifest.parent_path().filename().string())
+                  << " | id=" << agentari::model::value_or(
+                              values, "model_id", manifest.parent_path().filename().string())
+                  << " | kind=" << agentari::model::value_or(values, "model_kind", "unknown")
+                  << "\n    info=" << agentari::model::value_or(
+                              values, "description",
+                              agentari::model::value_or(values, "transformer_profile", "unknown"))
+                  << "\n    profile=" << agentari::model::value_or(values, "transformer_profile", "unknown")
+                  << " parameters=" << agentari::model::value_or(values, "parameter_count", "0")
+                  << " context=" << agentari::model::value_or(values, "context_window", "0")
+                  << " layers=" << agentari::model::value_or(values, "layers", "0")
+                  << " width=" << agentari::model::value_or(values, "model_width", "0")
+                  << "\n    passes=" << agentari::model::value_or(values, "training_passes", "0")
+                  << " updates=" << agentari::model::value_or(values, "optimizer_updates", "0")
+                  << " tokens=" << agentari::model::value_or(values, "training_tokens", "0")
+                  << " checkpoints=" << agentari::model::value_or(values, "checkpoint_count", "0")
+                  << " status=" << agentari::model::value_or(values, "status", "unknown")
+                  << "\n    created=" << agentari::model::value_or(values, "created_at", "unknown")
+                  << " last_used=" << agentari::model::value_or(values, "last_used_at", "never")
+                  << " modified=" << agentari::model::value_or(values, "last_modified_at", "unknown")
+                  << " last_checkpoint=" << agentari::model::value_or(
+                              values, "last_checkpoint_at", "never")
+                  << "\n    manifest=" << manifest
+                  << "\n    checkpoint=" << (checkpoint.empty() ? "(none)" : checkpoint)
+                  << " exists=" << (checkpoint_exists ? "yes" : "no")
+                  << "\n    resolved_checkpoint="
+                  << (record.checkpoint.empty() ? "(none)" : record.checkpoint.string()) << '\n';
+    }
+    std::size_t unmanaged_count = 0U;
+    for (const auto& checkpoint : checkpoints) {
+        const bool managed = std::any_of(records.begin(), records.end(),
+                                         [&](const ModelRecord& record) {
+                                             return !record.checkpoint.empty() &&
+                                                    paths_match(record.checkpoint, checkpoint);
+                                         });
+        if (!managed) {
+            ++unmanaged_count;
+            std::error_code size_error;
+            const std::uintmax_t bytes = std::filesystem::file_size(checkpoint, size_error);
+            std::cout << "  [unmanaged] checkpoint-only " << checkpoint
+                      << " size=" << (size_error ? "unknown" : std::to_string(bytes)) << '\n';
+        }
+    }
+    if (records.empty() && unmanaged_count == 0U) {
+        std::cout << "  <no model manifests or checkpoint files found>\n";
+    } else if (unmanaged_count != 0U) {
+        std::cout << "  checkpoint-only files are visible but need a model.cfg/profile before they can be selected safely.\n";
+    }
+}
+
+std::optional<ModelRecord> find_model_record(const ConsoleOptions& options,
+                                              const std::string_view selector,
+                                              std::string& error) {
+    const std::vector<ModelRecord> records = load_model_records(options);
+    if (records.empty()) {
+        error = "no model manifests were found under " +
+                (options.data_directory / "models").string();
+        return std::nullopt;
+    }
+
+    std::size_t selected_index = 0U;
+    bool numeric_selector = !selector.empty() &&
+        std::all_of(selector.begin(), selector.end(), [](const char character) {
+            return std::isdigit(static_cast<unsigned char>(character)) != 0;
+        });
+    if (numeric_selector) {
+        if (!parse_size(selector, selected_index) || selected_index == 0U ||
+            selected_index > records.size()) {
+            error = "model index must be between 1 and " + std::to_string(records.size());
+            return std::nullopt;
+        }
+        return records[selected_index - 1U];
+    }
+
+    const std::string requested = sanitize_component(std::string(selector), "");
+    for (const ModelRecord& record : records) {
+        const std::string name = agentari::model::value_or(
+            record.values, "model_name", record.manifest.parent_path().filename().string());
+        const std::string id = agentari::model::value_or(
+            record.values, "model_id", record.manifest.parent_path().filename().string());
+        if (selector == name || selector == id ||
+            selector == record.manifest.parent_path().filename().string() ||
+            requested == sanitize_component(name, "") || requested == sanitize_component(id, "")) {
+            return record;
+        }
+    }
+    error = "model not found: " + std::string(selector);
+    return std::nullopt;
+}
+
+bool save_model_selection(const ConsoleOptions& options,
+                          const ModelRecord& record,
+                          std::string& error) {
+    const std::string profile = agentari::model::value_or(record.values, "transformer_profile");
+    if (profile.empty()) {
+        error = "selected model has no transformer_profile";
+        return false;
+    }
+    if (record.checkpoint.empty()) {
+        error = "selected model has no checkpoint path";
+        return false;
+    }
+
+    agentari::config::Values persistence;
+    if (!agentari::config::load(options.persistence_config_path, persistence, error)) {
+        return false;
+    }
+    const std::string model_name = agentari::model::value_or(
+        record.values, "model_name", record.manifest.parent_path().filename().string());
+    persistence["program_directory"] = options.program_directory.string();
+    persistence["data_directory"] = options.data_directory.string();
+    persistence["workspace"] = sanitize_component(model_name, "default");
+    persistence["persistence"] = "true";
+    persistence["transformer_profile"] = profile;
+    persistence["transformer_checkpoint"] =
+        std::filesystem::absolute(record.checkpoint).string();
+    for (const std::string_view key : {
+             "parameter_count", "model_parameter_count", "context_window",
+             "transformer_context_window", "attention_heads", "transformer_attention_heads",
+             "layers", "layer_count", "model_width", "transformer_model_width",
+             "feed_forward_dimension", "transformer_feed_forward_dimension",
+             "custom_neuron_ratio_percent", "preferred_drive", "max_cpu_usage",
+             "max_gpu_usage", "max_temperature", "total_neurons", "tokenizer_neurons",
+             "transformer_data_directory", "transformer_updates",
+             "transformer_bytes_per_file", "transformer_windows_per_file"}) {
+        const auto found = record.values.find(std::string(key));
+        if (found != record.values.end()) {
+            persistence[std::string(key)] = found->second;
+        }
+    }
+    return agentari::config::write(options.persistence_config_path, persistence, error);
+}
+
+void mark_active_model_used(const ConsoleOptions& options) {
+    const auto manifest = active_model_manifest(options);
+    if (!manifest.has_value()) {
+        return;
+    }
+    agentari::config::Values values;
+    std::string error;
+    if (!agentari::config::load(*manifest, values, error) || values.empty()) {
+        return;
+    }
+    agentari::model::initialize_metadata(
+        values,
+        agentari::model::value_or(values, "model_id", manifest->parent_path().filename().string()),
+        agentari::model::value_or(values, "transformer_profile", "unknown"),
+        std::filesystem::path(agentari::model::value_or(values, "checkpoint")));
+    agentari::model::mark_used(values);
+    (void)agentari::config::write(*manifest, values, error);
+}
+
+void record_active_model_training(const ConsoleOptions& options,
+                                  const std::uint64_t optimizer_updates,
+                                  const std::uint64_t training_tokens) {
+    const auto manifest = active_model_manifest(options);
+    if (!manifest.has_value()) {
+        return;
+    }
+    agentari::config::Values values;
+    std::string error;
+    if (!agentari::config::load(*manifest, values, error) || values.empty()) {
+        return;
+    }
+    agentari::model::initialize_metadata(
+        values,
+        agentari::model::value_or(values, "model_id", manifest->parent_path().filename().string()),
+        agentari::model::value_or(values, "transformer_profile", "unknown"),
+        std::filesystem::path(agentari::model::value_or(values, "checkpoint")));
+    const std::uint64_t prior_checkpoints = metadata_counter(values, "checkpoint_count");
+    const std::uint64_t prior_passes = metadata_counter(values, "training_passes");
+    agentari::model::record_checkpoint(
+        values,
+        prior_passes == std::numeric_limits<std::uint64_t>::max() ? prior_passes
+                                                                  : prior_passes + 1U,
+        optimizer_updates,
+        training_tokens,
+        prior_checkpoints == std::numeric_limits<std::uint64_t>::max()
+            ? prior_checkpoints
+            : prior_checkpoints + 1U);
+    (void)agentari::config::write(*manifest, values, error);
+}
+
 std::string new_chat_name() {
     const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::system_clock::now().time_since_epoch())
@@ -474,6 +893,11 @@ bool apply_config_setting(ConsoleOptions& options,
     if (key == "data_directory") {
         options.data_directory = resolve_path(value, config_directory);
         options.data_directory_explicit = true;
+        return true;
+    }
+    if (key == "persistence_config" || key == "persistence_config_path") {
+        options.persistence_config_path = resolve_path(value, config_directory);
+        options.persistence_config_explicit = true;
         return true;
     }
     if (key == "workspace") {
@@ -510,6 +934,11 @@ bool apply_config_setting(ConsoleOptions& options,
         options.transformer_checkpoint_explicit = true;
         return true;
     }
+    if (key == "preferred_drive" || key == "preferred_drive_path") {
+        options.preferred_drive = value.empty() ? std::filesystem::path{}
+                                                : resolve_path(value, config_directory);
+        return true;
+    }
     if (key == "transformer_profile") {
         if (value != "legacy" && value != "context-512" &&
             value != "long-context" && value != "ambitious" &&
@@ -526,6 +955,64 @@ bool apply_config_setting(ConsoleOptions& options,
     }
 
     std::size_t parsed = 0U;
+    if (key == "parameter_count" || key == "model_parameter_count") {
+        if (!parse_size(value, parsed)) {
+            error = std::string(key) + " must be a non-negative integer";
+            return false;
+        }
+        options.transformer_parameter_count = parsed;
+        return true;
+    }
+    if (key == "context_window" || key == "transformer_context_window") {
+        if (!parse_size(value, parsed)) {
+            error = "context_window must be a non-negative integer";
+            return false;
+        }
+        options.transformer_context_window = parsed;
+        return true;
+    }
+    if (key == "attention_heads" || key == "transformer_attention_heads") {
+        if (!parse_size(value, parsed)) {
+            error = "attention_heads must be a non-negative integer";
+            return false;
+        }
+        options.transformer_attention_heads = parsed;
+        return true;
+    }
+    if (key == "layers" || key == "layer_count" || key == "transformer_layer_count") {
+        if (!parse_size(value, parsed)) {
+            error = "layers must be a non-negative integer";
+            return false;
+        }
+        options.transformer_layer_count = parsed;
+        return true;
+    }
+    if (key == "model_width" || key == "width" || key == "transformer_model_width") {
+        if (!parse_size(value, parsed)) {
+            error = "model_width must be a non-negative integer";
+            return false;
+        }
+        options.transformer_model_width = parsed;
+        return true;
+    }
+    if (key == "feed_forward_dimension" || key == "feed_forward" ||
+        key == "transformer_feed_forward_dimension") {
+        if (!parse_size(value, parsed)) {
+            error = "feed_forward_dimension must be a non-negative integer";
+            return false;
+        }
+        options.transformer_feed_forward_dimension = parsed;
+        return true;
+    }
+    if (key == "custom_neuron_ratio" || key == "custom_neuron_ratio_percent") {
+        float ratio = 0.0F;
+        if (!parse_real(value, ratio) || ratio < 0.0F || ratio >= 100.0F) {
+            error = "custom_neuron_ratio must be finite and in the range [0, 100) percent";
+            return false;
+        }
+        options.custom_neuron_ratio_percent = ratio;
+        return true;
+    }
     if (key == "total_neurons" || key == "neurons") {
         if (!parse_size(value, parsed) || parsed == 0U) {
             error = "total_neurons must be a positive integer";
@@ -542,14 +1029,25 @@ bool apply_config_setting(ConsoleOptions& options,
         options.tokenizer_neurons = parsed;
         return true;
     }
-    if (key == "workers" || key == "max_cpu_usage" || key == "max_cpu_usage_percent" ||
+    if (key == "workers" || key == "openblas_workers" ||
+        key == "max_cpu_usage" || key == "max_cpu_usage_percent" ||
         key == "max_gpu_usage" || key == "max_gpu_usage_percent" ||
+        key == "max_temperature" || key == "max_temperature_celsius" ||
         key == "reasoning_level" || key == "learning_level" ||
         key == "memory_compression_level" || key == "logging_level" ||
         key == "color_scheme" || key == "transformer_bytes_per_file" ||
         key == "transformer_windows_per_file" || key == "transformer_updates") {
         if (!parse_size(value, parsed)) {
             error = std::string(key) + " must be a non-negative integer";
+            return false;
+        }
+        if ((key == "openblas_workers" || key == "max_cpu_usage" ||
+             key == "max_cpu_usage_percent") &&
+            parsed == 0U) {
+            error = key == "openblas_workers"
+                ? "openblas_workers must be positive"
+                : "max_cpu_usage must be between 1 and " +
+                  std::to_string(agentari::parallel::hard_max_cpu_usage_percent);
             return false;
         }
         if ((key == "max_cpu_usage" || key == "max_cpu_usage_percent") &&
@@ -561,6 +1059,11 @@ bool apply_config_setting(ConsoleOptions& options,
         if ((key == "max_gpu_usage" || key == "max_gpu_usage_percent") &&
             (parsed == 0U || parsed > 100U)) {
             error = "max_gpu_usage must be between 1 and 100";
+            return false;
+        }
+        if ((key == "max_temperature" || key == "max_temperature_celsius") &&
+            (parsed < 1U || parsed > 120U)) {
+            error = "max_temperature must be between 1 and 120 Celsius";
             return false;
         }
         if (key == "reasoning_level" && parsed > 3U) {
@@ -591,10 +1094,14 @@ bool apply_config_setting(ConsoleOptions& options,
         }
         if (key == "workers") {
             options.workers = parsed;
+        } else if (key == "openblas_workers") {
+            options.openblas_workers = parsed;
         } else if (key == "max_cpu_usage" || key == "max_cpu_usage_percent") {
             options.max_cpu_usage_percent = parsed;
         } else if (key == "max_gpu_usage" || key == "max_gpu_usage_percent") {
             options.max_gpu_usage_percent = parsed;
+        } else if (key == "max_temperature" || key == "max_temperature_celsius") {
+            options.max_temperature_celsius = parsed;
         } else if (key == "reasoning_level") {
             options.reasoning_level = parsed;
         } else if (key == "learning_level") {
@@ -619,7 +1126,7 @@ bool apply_config_setting(ConsoleOptions& options,
     if (key == "color" || key == "no_color" || key == "prompt" || key == "no_prompt" ||
         key == "debug" || key == "verbose_thinking" || key == "dump_output" ||
         key == "persistence" || key == "isolation" || key == "memory_neurons" ||
-        key == "memory_database") {
+        key == "memory_database" || key == "thermal_control") {
         if (!parse_bool(value, boolean)) {
             error = std::string(key) + " must be true/false";
             return false;
@@ -642,6 +1149,8 @@ bool apply_config_setting(ConsoleOptions& options,
             options.persistence = boolean;
         } else if (key == "memory_neurons" || key == "memory_database") {
             options.memory_neurons = boolean;
+        } else if (key == "thermal_control") {
+            options.thermal_control_enabled = boolean;
         } else {
             options.isolation = boolean;
         }
@@ -688,6 +1197,25 @@ bool load_config_file(ConsoleOptions& options, std::string& error) {
     return true;
 }
 
+bool load_persistence_config(ConsoleOptions& options, std::string& error) {
+    if (options.persistence_config_path.empty()) {
+        return true;
+    }
+    agentari::config::Values values;
+    if (!agentari::config::load(options.persistence_config_path, values, error)) {
+        return false;
+    }
+    const std::filesystem::path config_directory =
+        options.persistence_config_path.parent_path();
+    for (const auto& [key, value] : values) {
+        if (!apply_config_setting(options, key, value, config_directory, error)) {
+            error = options.persistence_config_path.string() + ": " + error;
+            return false;
+        }
+    }
+    return true;
+}
+
 std::filesystem::path infer_program_directory(const char* program) {
     std::error_code filesystem_error;
     std::filesystem::path executable = std::filesystem::absolute(
@@ -716,6 +1244,12 @@ void finalize_options(ConsoleOptions& options) {
     } else {
         options.data_directory = resolve_path(options.data_directory.string(),
                                               options.program_directory);
+    }
+    if (options.persistence_config_path.empty()) {
+        options.persistence_config_path = options.data_directory / "persistence.cfg";
+    } else {
+        options.persistence_config_path = resolve_path(
+            options.persistence_config_path.string(), options.program_directory);
     }
 
     if (!options.transformer_data_directory_explicit) {
@@ -834,8 +1368,79 @@ HierarchicalTokenizer make_tokenizer() {
     });
 }
 
+agentari::neuron::NeuronMixConfig neuron_mix_for_ratio(const float requested_percent) {
+    if (!std::isfinite(requested_percent) || requested_percent < 0.0F ||
+        requested_percent >= 100.0F) {
+        throw std::invalid_argument("custom_neuron_ratio must be in [0, 100) percent");
+    }
+    agentari::neuron::NeuronMixConfig mix = agentari::neuron::default_neuron_mix();
+    const float default_custom_percent = 0.25F;
+    const float default_learned_percent = 100.0F - default_custom_percent;
+    const float learned_percent = 100.0F - requested_percent;
+    std::size_t output = 0U;
+    for (std::size_t index = 0U; index < mix.entry_count; ++index) {
+        auto entry = std::move(mix.entries[index]);
+        if (entry.type == agentari::neuron::NeuronType::custom) {
+            if (requested_percent == 0.0F) {
+                continue;
+            }
+            entry.fill_percent *= requested_percent / default_custom_percent;
+        } else {
+            entry.fill_percent *= learned_percent / default_learned_percent;
+        }
+        mix.entries[output++] = std::move(entry);
+    }
+    mix.entry_count = output;
+    return mix;
+}
+
+agentari::nn::TransformerConfig transformer_model_config(const ConsoleOptions& options) {
+    agentari::nn::TransformerConfig config =
+        agentari::nn::ByteLanguageModel::model_config_for_profile(options.transformer_profile);
+    if (options.transformer_context_window != 0U) {
+        config.maximum_sequence_length = options.transformer_context_window;
+    }
+    if (options.transformer_layer_count != 0U) {
+        config.layer_count = options.transformer_layer_count;
+    }
+    if (options.transformer_model_width != 0U) {
+        config.model_dimension = options.transformer_model_width;
+    }
+    if (options.transformer_feed_forward_dimension != 0U) {
+        config.feed_forward_dimension = options.transformer_feed_forward_dimension;
+    }
+    if (options.transformer_attention_heads != 0U) {
+        config.attention_head_count = options.transformer_attention_heads;
+        // Keep grouped-query attention valid when the user changes the query
+        // head count but does not explicitly expose a KV-head setting yet.
+        config.key_value_head_count =
+            std::min(config.key_value_head_count, config.attention_head_count);
+        while (config.key_value_head_count > 1U &&
+               config.attention_head_count % config.key_value_head_count != 0U) {
+            --config.key_value_head_count;
+        }
+    }
+    if (config.model_dimension == 0U || config.layer_count == 0U ||
+        config.attention_head_count == 0U || config.feed_forward_dimension == 0U ||
+        config.model_dimension % config.attention_head_count != 0U) {
+        throw std::invalid_argument(
+            "manual Transformer settings require non-zero dimensions and width divisible by heads");
+    }
+    return config;
+}
+
+agentari::nn::TrainerConfig transformer_trainer_config(const ConsoleOptions& options) {
+    agentari::nn::TrainerConfig config =
+        agentari::nn::ByteLanguageModel::trainer_config_for_profile(options.transformer_profile);
+    if (options.transformer_context_window != 0U) {
+        config.maximum_sequence_length = options.transformer_context_window;
+    }
+    return config;
+}
+
 HierarchicalPredictionNetwork make_network(const std::size_t neurons,
-                                            const std::size_t tokenizer_neurons) {
+                                            const std::size_t tokenizer_neurons,
+                                            const float custom_neuron_ratio_percent) {
     PredictionNetworkConfig config;
     config.total_neuron_count = neurons;
     config.tokenizer_neuron_count = tokenizer_neurons;
@@ -843,6 +1448,7 @@ HierarchicalPredictionNetwork make_network(const std::size_t neurons,
     config.additional_layer_count = 24U;
     config.min_neurons_per_layer =
         agentari::text::hierarchical::Min_Neurons_Per_Layer;
+    config.neuron_mix = neuron_mix_for_ratio(custom_neuron_ratio_percent);
     return HierarchicalPredictionNetwork(config);
 }
 
@@ -1480,11 +2086,11 @@ public:
           theme_(options_.color && options_.prompt && stdout_is_terminal(),
                  options_.color_scheme),
           tokenizer_(make_tokenizer()),
-          network_(make_network(options_.neurons, options_.tokenizer_neurons)),
-          byte_model_(agentari::nn::ByteLanguageModel::model_config_for_profile(
-                          options_.transformer_profile),
-                      agentari::nn::ByteLanguageModel::trainer_config_for_profile(
-                          options_.transformer_profile),
+          network_(make_network(options_.neurons,
+                                options_.tokenizer_neurons,
+                                options_.custom_neuron_ratio_percent)),
+          byte_model_(transformer_model_config(options_),
+                      transformer_trainer_config(options_),
                       true),
           program_memory_(options_.data_directory / "workspaces" / options_.workspace /
                           "program-memory"),
@@ -1582,6 +2188,11 @@ public:
         } else {
             std::cout << theme_.paint("Session ended.", ConsoleColor::cyan) << " Learned state is stored in "
                       << options_.state_path << ".\n";
+        }
+        std::string persistence_error;
+        if (!save_persistence_config(persistence_error)) {
+            log_.error("record=" + std::to_string(record_number_) +
+                       " persistence_config_save_failed=" + persistence_error);
         }
         return 0;
     }
@@ -1887,12 +2498,16 @@ private:
             byte_checkpoint_loaded_ || byte_model_.optimizer_update_count() > 0U ||
             std::filesystem::is_regular_file(options_.transformer_checkpoint_path,
                                               checkpoint_error);
+        const char* model_state =
+            byte_checkpoint_loaded_ || byte_model_.optimizer_update_count() > 0U
+                ? "loaded"
+                : (checkpoint_available ? "checkpoint" : "untrained");
         std::cout << "  " << theme_.paint("[READY]", ConsoleColor::green)
                   << " workspace=" << options_.workspace << " chat=" << chat_name_
                   << " | step=" << state.step
                   << " | byte_updates=" << byte_model_.optimizer_update_count()
                   << " | model="
-                  << (checkpoint_available ? "ready" : "untrained")
+                  << model_state
                   << " | output=" << output_history_.size()
                   << " | cpu=" << agentari::parallel::max_cpu_usage_percent() << "%"
                   << " workers=" << agentari::parallel::default_worker_count()
@@ -1934,6 +2549,8 @@ private:
                   << preferred_simd_backend() << " gpu_candidate="
                   << (gpu.vulkan_candidate ? "yes" : "no")
                   << " gpu_budget=" << options_.max_gpu_usage_percent << "%\n"
+                  << "  " << theme_.paint("temperature", ConsoleColor::cyan)
+                  << " max=" << options_.max_temperature_celsius << " C\n"
                   << "  " << theme_.paint("paths", ConsoleColor::cyan)
                   << " program=" << options_.program_directory
                   << " data=" << options_.data_directory << '\n'
@@ -2126,6 +2743,51 @@ private:
             std::cout << " " << theme_.paint("write failed", ConsoleColor::red);
         }
         std::cout << '\n';
+    }
+
+    [[nodiscard]] bool save_persistence_config(std::string& error) const {
+        agentari::config::Values values{
+            {"program_directory", options_.program_directory.string()},
+            {"data_directory", options_.data_directory.string()},
+            {"workspace", options_.workspace},
+            {"persistence", options_.persistence ? "true" : "false"},
+            {"isolation", options_.isolation ? "true" : "false"},
+            {"memory_neurons", options_.memory_neurons ? "true" : "false"},
+            {"reasoning_level", std::to_string(options_.reasoning_level)},
+            {"debug", options_.debug ? "true" : "false"},
+            {"verbose_thinking", options_.verbose_thinking ? "true" : "false"},
+            {"learning_level", std::to_string(options_.learning_level)},
+            {"memory_compression_level", std::to_string(options_.memory_compression_level)},
+            {"logging_level", std::to_string(options_.logging_level)},
+            {"color_scheme", std::to_string(options_.color_scheme)},
+            {"dump_output", options_.dump_output ? "true" : "false"},
+            {"prompt", options_.prompt ? "true" : "false"},
+            {"color", options_.color ? "true" : "false"},
+            {"workers", std::to_string(options_.workers)},
+            {"max_cpu_usage", std::to_string(options_.max_cpu_usage_percent)},
+            {"max_gpu_usage", std::to_string(options_.max_gpu_usage_percent)},
+            {"max_temperature", std::to_string(options_.max_temperature_celsius)},
+            {"thermal_control", options_.thermal_control_enabled ? "true" : "false"},
+            {"total_neurons", std::to_string(options_.neurons)},
+            {"tokenizer_neurons", std::to_string(options_.tokenizer_neurons)},
+            {"transformer_profile", options_.transformer_profile},
+            {"parameter_count", std::to_string(options_.transformer_parameter_count)},
+            {"context_window", std::to_string(options_.transformer_context_window)},
+            {"attention_heads", std::to_string(options_.transformer_attention_heads)},
+            {"layers", std::to_string(options_.transformer_layer_count)},
+            {"model_width", std::to_string(options_.transformer_model_width)},
+            {"feed_forward_dimension",
+             std::to_string(options_.transformer_feed_forward_dimension)},
+            {"custom_neuron_ratio_percent",
+             std::to_string(options_.custom_neuron_ratio_percent)},
+            {"preferred_drive", options_.preferred_drive.string()},
+            {"transformer_data_directory", options_.transformer_data_directory.string()},
+            {"transformer_checkpoint", options_.transformer_checkpoint_path.string()},
+            {"transformer_updates", std::to_string(options_.transformer_updates)},
+            {"transformer_bytes_per_file", std::to_string(options_.transformer_bytes_per_file)},
+            {"transformer_windows_per_file", std::to_string(options_.transformer_windows_per_file)},
+        };
+        return agentari::config::write(options_.persistence_config_path, values, error);
     }
 
     void service_pending_controls() {
@@ -2537,6 +3199,101 @@ private:
         return true;
     }
 
+    bool configure_temperature(const std::string_view argument) {
+        const std::string_view value = trim(argument);
+        if (value.empty()) {
+            const agentari::thermal::Reading reading = agentari::thermal::read_sensors();
+            std::ostringstream output;
+            output << "  thermal cap=" << options_.max_temperature_celsius
+                   << "C control=" << (options_.thermal_control_enabled ? "on" : "off")
+                   << " resume=" << (options_.max_temperature_celsius > 5U
+                                          ? options_.max_temperature_celsius - 5U
+                                          : 1U)
+                   << "C current=";
+            if (reading.available()) {
+                output << std::fixed << std::setprecision(1) << reading.maximum_celsius << "C"
+                       << " sensors=" << reading.sensor_count;
+            } else {
+                output << "unavailable";
+            }
+            output << "\n";
+            append_output(output.str());
+            return true;
+        }
+        std::size_t cap = 0U;
+        if (!parse_size(value, cap) || cap == 0U || cap > 120U) {
+            append_output("  temperature cap must be an integer from 1 to 120 C\n");
+            return true;
+        }
+        options_.max_temperature_celsius = cap;
+        options_.thermal_control_enabled = true;
+        std::string error;
+        if (!save_persistence_config(error)) {
+            append_output("  warning: could not save thermal setting: " + error + "\n");
+        }
+        append_output("  thermal pacing cap set to " + std::to_string(cap) +
+                      "C; resume threshold=" +
+                      std::to_string(cap > 5U ? cap - 5U : 1U) + "C\n");
+        log_.info("thermal_cap=" + std::to_string(cap));
+        return true;
+    }
+
+    bool select_model_for_restart(const std::string_view selector) {
+        if (selector.empty()) {
+            std::cout << "Usage: /model-use INDEX|NAME\n";
+            print_model_inventory(options_);
+            return true;
+        }
+        std::string error;
+        const auto record = find_model_record(options_, selector, error);
+        if (!record.has_value()) {
+            std::cout << theme_.paint("model selection failed:", ConsoleColor::red)
+                      << ' ' << error << '\n';
+            return true;
+        }
+        if (!save_model_selection(options_, *record, error)) {
+            std::cout << theme_.paint("model selection could not be saved:", ConsoleColor::red)
+                      << ' ' << error << '\n';
+            return true;
+        }
+
+        const auto value_or_size = [&](const std::string_view key,
+                                       std::size_t& destination) {
+            const std::string value = agentari::model::value_or(record->values, key);
+            std::size_t parsed = 0U;
+            if (!value.empty() && parse_size(value, parsed)) {
+                destination = parsed;
+            }
+        };
+        options_.transformer_profile =
+            agentari::model::value_or(record->values, "transformer_profile");
+        options_.transformer_checkpoint_path = std::filesystem::absolute(record->checkpoint);
+        options_.transformer_checkpoint_explicit = true;
+        options_.workspace = sanitize_component(
+            agentari::model::value_or(record->values, "model_name",
+                                      record->manifest.parent_path().filename().string()),
+            "default");
+        options_.persistence = true;
+        value_or_size("parameter_count", options_.transformer_parameter_count);
+        value_or_size("context_window", options_.transformer_context_window);
+        value_or_size("attention_heads", options_.transformer_attention_heads);
+        value_or_size("layers", options_.transformer_layer_count);
+        value_or_size("model_width", options_.transformer_model_width);
+        value_or_size("feed_forward_dimension", options_.transformer_feed_forward_dimension);
+        if (const std::string value = agentari::model::value_or(
+                record->values, "transformer_data_directory"); !value.empty()) {
+            options_.transformer_data_directory = value;
+        }
+        std::cout << theme_.paint("[MODEL SELECTED] ", ConsoleColor::green)
+                  << agentari::model::value_or(
+                         record->values, "model_name",
+                         record->manifest.parent_path().filename().string())
+                  << "\n  checkpoint=" << options_.transformer_checkpoint_path
+                  << "\n  AgentAri will close now so the selected model can be constructed with its own shape.\n"
+                  << "  Run `agentari` again to load it.\n";
+        return false;
+    }
+
     bool handle_line(const std::string_view line) {
         if (line.find('\x18') != std::string_view::npos) {
             cancel_requested_.store(false, std::memory_order_release);
@@ -2576,6 +3333,12 @@ private:
         if (command_is(line, "/cpu")) {
             return configure_cpu_budget(command_argument(line, "/cpu"));
         }
+        if (command_is(line, "/temperature") || command_is(line, "/temp")) {
+            const std::string_view command = command_is(line, "/temperature")
+                                                 ? "/temperature"
+                                                 : "/temp";
+            return configure_temperature(command_argument(line, command));
+        }
         if (line == "/save") {
             save_state_now();
             return true;
@@ -2609,6 +3372,32 @@ private:
         }
         if (line == "/train-status") {
             print_byte_model_status();
+            return true;
+        }
+        if (line == "/model-list" || command_is(line, "/models")) {
+            const std::string_view selector = command_argument(line, "/models");
+            if (selector.empty()) {
+                print_model_inventory(options_);
+                return true;
+            }
+            return select_model_for_restart(selector);
+        }
+        if (command_is(line, "/model-use") || command_is(line, "/select-model")) {
+            const std::string_view command = command_is(line, "/model-use")
+                                                 ? "/model-use"
+                                                 : "/select-model";
+            return select_model_for_restart(command_argument(line, command));
+        }
+        if (command_is(line, "/model")) {
+            const std::string_view argument = command_argument(line, "/model");
+            if (argument == "list") {
+                print_model_inventory(options_);
+                return true;
+            }
+            if (command_is(argument, "use")) {
+                return select_model_for_restart(command_argument(argument, "use"));
+            }
+            std::cout << "Usage: /model list | /model use INDEX|NAME\n";
             return true;
         }
         if (command_is(line, "/ingest-file")) {
@@ -2918,11 +3707,20 @@ private:
                   << " parameters=" << byte_model_.parameter_count()
                   << " model_dim=" << model_config.model_dimension
                   << " layers=" << model_config.layer_count
+                  << " heads=" << model_config.attention_head_count
+                  << " ff=" << model_config.feed_forward_dimension
                   << " context=" << model_config.maximum_sequence_length
                   << " vocab=" << model_config.vocabulary_size
                   << " batch=" << trainer_config.batch_size
                   << " checkpoint=" << options_.transformer_checkpoint_path << '\n'
                   << "  profile=" << options_.transformer_profile << '\n'
+                  << "  requested_parameters=" << options_.transformer_parameter_count
+                  << " custom_neuron_ratio=" << options_.custom_neuron_ratio_percent << '%'
+                  << " preferred_drive="
+                  << (options_.preferred_drive.empty() ? "(automatic)"
+                                                        : options_.preferred_drive.string())
+                  << " cpu_cap=" << options_.max_cpu_usage_percent << '%'
+                  << " temperature_cap=" << options_.max_temperature_celsius << "C\n"
                   << "  sources=" << options_.transformer_data_directory
                   << " bytes_per_file=" << options_.transformer_bytes_per_file
                   << " windows_per_file=" << options_.transformer_windows_per_file
@@ -2986,6 +3784,7 @@ private:
             }
             if (checkpoint_available) {
                 try {
+                    announce_checkpoint_load();
                     byte_model_.load_checkpoint(options_.transformer_checkpoint_path.string());
                     byte_checkpoint_loaded_ = true;
                     loaded_existing_checkpoint = true;
@@ -3007,6 +3806,18 @@ private:
         training.checkpoint_every_updates = timed ? 50U : 10U;
         training.maximum_duration_seconds = maximum_duration_seconds;
         training.checkpoint_path = options_.transformer_checkpoint_path.string();
+        agentari::thermal::Governor thermal_governor(
+            agentari::thermal::Policy{
+                .maximum_temperature_celsius = options_.max_temperature_celsius,
+                .hysteresis_celsius = 5U,
+                .poll_interval = std::chrono::milliseconds(500),
+                .maximum_warm_delay = std::chrono::milliseconds(500),
+                .enabled = options_.thermal_control_enabled,
+            });
+        training.before_optimizer_update =
+            [&thermal_governor](std::atomic_bool& stop_requested) {
+                thermal_governor.before_operation(stop_requested);
+            };
 
         std::cout << theme_.paint(resume || loaded_existing_checkpoint ? "resuming byte training"
                                          : (timed ? "starting timed byte training"
@@ -3049,11 +3860,37 @@ private:
                   << " bytes=" << report.source_bytes
                   << " loss=" << std::fixed << std::setprecision(5) << report.mean_loss
                   << " elapsed_s=" << std::setprecision(3) << elapsed
+                  << " thermal=" << thermal_governor.state_name()
+                  << " temp=";
+        const agentari::thermal::Reading thermal_reading = thermal_governor.reading();
+        if (thermal_reading.available()) {
+            std::cout << std::fixed << std::setprecision(1)
+                      << thermal_reading.maximum_celsius << "C";
+        } else {
+            std::cout << "unavailable";
+        }
+        std::cout
                   << " checkpoint=" << options_.transformer_checkpoint_path << '\n';
         log_.info("record=" + std::to_string(record_number_) +
                   " byte_training updates=" + std::to_string(report.optimizer_updates) +
                   " loss=" + std::to_string(report.mean_loss));
+        if (report.optimizer_updates > 0U) {
+            record_active_model_training(
+                options_, byte_model_.optimizer_update_count(),
+                byte_model_.lifetime_training_token_count());
+        }
         return true;
+    }
+
+    void announce_checkpoint_load() {
+        constexpr std::string_view message =
+            "  loading model weights; optimizer state is skipped for chat...\n";
+        if (interactive_) {
+            append_output(message);
+            render_screen();
+        } else {
+            std::cout << message << std::flush;
+        }
     }
 
     bool chat_with_byte_model(const std::string_view prompt) {
@@ -3066,6 +3903,7 @@ private:
             if (std::filesystem::is_regular_file(options_.transformer_checkpoint_path,
                                                  filesystem_error)) {
                 try {
+                    announce_checkpoint_load();
                     byte_model_.load_checkpoint(options_.transformer_checkpoint_path.string());
                     byte_checkpoint_loaded_ = true;
                     if (options_.debug) {
@@ -3110,6 +3948,7 @@ private:
             std::error_code error;
             if (std::filesystem::is_regular_file(options_.transformer_checkpoint_path, error)) {
                 try {
+                    announce_checkpoint_load();
                     byte_model_.load_checkpoint(options_.transformer_checkpoint_path.string());
                     byte_checkpoint_loaded_ = true;
                 } catch (const std::exception& exception) {
@@ -3355,13 +4194,15 @@ int main(int argc, char* argv[]) {
     options.program_directory = infer_program_directory(argc > 0 ? argv[0] : nullptr);
     options.data_directory = options.program_directory / "data";
     options.config_path = options.program_directory / "agentari.conf";
+    options.persistence_config_path = options.data_directory / "persistence.cfg";
 
     // Locate the configuration file and any early program-directory override
     // before loading settings. The second pass below gives CLI values the
     // expected final precedence over the file.
     for (int index = 1; index < argc; ++index) {
         const std::string_view argument(argv[index]);
-        if (argument == "--config" || argument == "--program-directory") {
+        if (argument == "--config" || argument == "--program-directory" ||
+            argument == "--data-directory" || argument == "--persistence-config") {
             if (index + 1 >= argc) {
                 std::cerr << "Missing value for " << argument << '\n';
                 return 2;
@@ -3374,18 +4215,37 @@ int main(int argc, char* argv[]) {
             if (argument == "--config") {
                 options.config_path = resolve_path(value, std::filesystem::current_path());
                 options.config_path_explicit = true;
-            } else {
+            } else if (argument == "--program-directory") {
                 options.program_directory = resolve_path(value, std::filesystem::current_path());
                 options.program_directory_explicit = true;
+            } else if (argument == "--data-directory") {
+                options.data_directory = resolve_path(value, std::filesystem::current_path());
+                options.data_directory_explicit = true;
+                options.persistence_config_path = options.data_directory / "persistence.cfg";
+                options.persistence_config_explicit = true;
+            } else {
+                options.persistence_config_path =
+                    resolve_path(value, std::filesystem::current_path());
+                options.persistence_config_explicit = true;
             }
         }
     }
     if (!options.config_path_explicit) {
         options.config_path = options.program_directory / "agentari.conf";
     }
+    if (!options.persistence_config_explicit) {
+        options.persistence_config_path = options.data_directory / "persistence.cfg";
+    }
     std::string config_error;
     if (!load_config_file(options, config_error)) {
         std::cerr << "Could not load AgentAri config: " << config_error << '\n';
+        return 2;
+    }
+    if (!options.persistence_config_explicit) {
+        options.persistence_config_path = options.data_directory / "persistence.cfg";
+    }
+    if (!load_persistence_config(options, config_error)) {
+        std::cerr << "Could not load AgentAri persistence config: " << config_error << '\n';
         return 2;
     }
 
@@ -3476,6 +4336,14 @@ int main(int argc, char* argv[]) {
             options.debug = false;
             continue;
         }
+        if (argument == "--thermal-limit") {
+            options.thermal_control_enabled = true;
+            continue;
+        }
+        if (argument == "--no-thermal-limit") {
+            options.thermal_control_enabled = false;
+            continue;
+        }
         if (argument == "--dump-output") {
             options.dump_output = true;
             continue;
@@ -3487,24 +4355,32 @@ int main(int argc, char* argv[]) {
         const bool takes_value =
             argument == "--config" || argument == "--program-directory" ||
             argument == "--data-directory" || argument == "--workspace" ||
+            argument == "--persistence-config" ||
             argument == "--chat" || argument == "--chat-name" ||
             argument == "--transformer-data-directory" ||
             argument == "--transformer-checkpoint" ||
             argument == "--transformer-profile" ||
+            argument == "--parameter-count" || argument == "--context-window" ||
+            argument == "--attention-heads" || argument == "--layers" ||
+            argument == "--model-width" || argument == "--feed-forward-dimension" ||
+            argument == "--custom-neuron-ratio" || argument == "--preferred-drive" ||
             argument == "--transformer-updates" ||
             argument == "--transformer-bytes-per-file" ||
             argument == "--transformer-windows-per-file" ||
             argument == "--output-file" || argument == "--neurons" ||
             argument == "--total-neurons" || argument == "--tokenizer-neurons" ||
             argument == "--tokenizer-neuron-count" || argument == "--workers" ||
+            argument == "--openblas-workers" ||
             argument == "--max-cpu-usage" || argument == "--max-gpu-usage" ||
+            argument == "--max-temperature" ||
             argument == "--log" ||
             argument == "--state" || argument == "--reasoning-level" ||
             argument == "--learning-level" ||
             argument == "--memory-compression-level" ||
             argument == "--logging-level" || argument == "--color-scheme";
         if (!takes_value) {
-            if (argument == "--config" || argument == "--program-directory") {
+            if (argument == "--config" || argument == "--program-directory" ||
+                argument == "--data-directory" || argument == "--persistence-config") {
                 // These were consumed by the preliminary pass. This branch is
                 // unreachable because both arguments take values, but keeping
                 // it explicit makes future additions less error-prone.
@@ -3532,6 +4408,11 @@ int main(int argc, char* argv[]) {
             options.program_directory_explicit = true;
             continue;
         }
+        if (argument == "--persistence-config") {
+            options.persistence_config_path = resolve_path(value, std::filesystem::current_path());
+            options.persistence_config_explicit = true;
+            continue;
+        }
         if (argument == "--data-directory") {
             options.data_directory = resolve_path(value, std::filesystem::current_path());
             options.data_directory_explicit = true;
@@ -3553,6 +4434,22 @@ int main(int argc, char* argv[]) {
             config_key = "transformer_checkpoint";
         } else if (argument == "--transformer-profile") {
             config_key = "transformer_profile";
+        } else if (argument == "--parameter-count") {
+            config_key = "parameter_count";
+        } else if (argument == "--context-window") {
+            config_key = "context_window";
+        } else if (argument == "--attention-heads") {
+            config_key = "attention_heads";
+        } else if (argument == "--layers") {
+            config_key = "layers";
+        } else if (argument == "--model-width") {
+            config_key = "model_width";
+        } else if (argument == "--feed-forward-dimension") {
+            config_key = "feed_forward_dimension";
+        } else if (argument == "--custom-neuron-ratio") {
+            config_key = "custom_neuron_ratio_percent";
+        } else if (argument == "--preferred-drive") {
+            config_key = "preferred_drive";
         } else if (argument == "--transformer-updates") {
             config_key = "transformer_updates";
         } else if (argument == "--transformer-bytes-per-file") {
@@ -3570,6 +4467,8 @@ int main(int argc, char* argv[]) {
             config_key = "max_cpu_usage";
         } else if (config_key.empty() && argument == "--max-gpu-usage") {
             config_key = "max_gpu_usage";
+        } else if (config_key.empty() && argument == "--max-temperature") {
+            config_key = "max_temperature";
         } else if (config_key.empty() && argument == "--log") {
             config_key = "log_path";
         } else if (config_key.empty() && argument == "--state") {
@@ -3588,6 +4487,8 @@ int main(int argc, char* argv[]) {
             config_key = "color_scheme";
         } else if (config_key.empty() && argument == "--workers") {
             config_key = "workers";
+        } else if (config_key.empty() && argument == "--openblas-workers") {
+            config_key = "openblas_workers";
         } else if (config_key.empty()) {
             std::cerr << "Unknown option: " << argument << '\n';
             return 2;
@@ -3602,6 +4503,7 @@ int main(int argc, char* argv[]) {
     }
 
     finalize_options(options);
+    mark_active_model_used(options);
 
     if (!options.resume_state) {
         std::string state_error;
@@ -3612,6 +4514,7 @@ int main(int argc, char* argv[]) {
     }
     agentari::parallel::set_max_cpu_usage_percent(options.max_cpu_usage_percent);
     agentari::parallel::set_default_worker_count(options.workers);
+    agentari::nn::set_cpu_blas_thread_count(options.openblas_workers);
     console_save_requested = 0;
     console_exit_requested = 0;
     ConsoleSignalGuard signal_guard;

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <random>
 #include <span>
@@ -35,6 +36,9 @@ struct ByteTrainingConfig {
     // same neighboring records. A fixed random_seed keeps this reproducible.
     bool shuffle_training_windows{true};
     std::uint64_t random_seed{0U}; // zero derives a fresh seed for each call.
+    // Optional process-local governor. It is called immediately before each
+    // optimizer update so thermal pacing never alters model values or loss.
+    std::function<void(std::atomic_bool&)> before_optimizer_update{};
 };
 
 struct ByteTrainingReport {
@@ -44,6 +48,7 @@ struct ByteTrainingReport {
     std::size_t source_bytes{0U};
     float mean_loss{0.0F};
     float last_learning_rate{0.0F};
+    float last_gradient_norm{0.0F};
     bool stopped{false};
     bool timed_out{false};
 };
@@ -110,6 +115,7 @@ public:
         float repetition_penalty = 1.08F) const;
 
     [[nodiscard]] std::size_t optimizer_update_count() const noexcept;
+    [[nodiscard]] std::uint64_t lifetime_training_token_count() const noexcept;
     [[nodiscard]] std::size_t parameter_count() const noexcept;
     [[nodiscard]] const TransformerConfig& model_config() const noexcept;
     [[nodiscard]] const TrainerConfig& trainer_config() const noexcept;

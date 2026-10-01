@@ -28,6 +28,7 @@ namespace {
 
 constexpr std::string_view checkpoint_magic_v1 = "AGENTARI_TRAINER_V1";
 constexpr std::string_view checkpoint_magic_v2 = "AGENTARI_TRAINER_V2";
+constexpr std::string_view checkpoint_magic_v3 = "AGENTARI_TRAINER_V3";
 constexpr std::uint64_t maximum_checkpoint_elements = 1ULL << 34U;
 constexpr std::size_t checkpoint_sync_interval = 64U * 1024U * 1024U;
 
@@ -165,6 +166,20 @@ std::uint64_t model_fingerprint(const TransformerConfig& config) {
         hash = mix_hash(hash, 0x514B'4E4F'524D'0001ULL);
     }
     hash = mix_hash(hash, config.seed);
+    return hash;
+}
+
+std::uint64_t optimizer_fingerprint(const TrainerConfig& config) {
+    std::uint64_t hash = 0xA17E'0F71'F1A6'E700ULL;
+    hash = mix_hash(hash, float_bits(config.learning_rate));
+    hash = mix_hash(hash, float_bits(config.minimum_learning_rate));
+    hash = mix_hash(hash, float_bits(config.gradient_clip_norm));
+    hash = mix_hash(hash, float_bits(config.beta1));
+    hash = mix_hash(hash, float_bits(config.beta2));
+    hash = mix_hash(hash, float_bits(config.optimizer_epsilon));
+    hash = mix_hash(hash, float_bits(config.weight_decay));
+    hash = mix_hash(hash, to_u64(config.warmup_updates, "warmup updates"));
+    hash = mix_hash(hash, to_u64(config.decay_updates, "decay updates"));
     return hash;
 }
 
@@ -503,6 +518,10 @@ TrainingMetrics TransformerTrainer::train_batch(
     if (examples.empty()) {
         throw std::invalid_argument("cannot train an empty batch");
     }
+    if (optimizer_.requires_reload()) {
+        throw std::logic_error(
+            "trainer is blocked after a failed optimizer update; reload a known-good checkpoint");
+    }
     // Successful updates always clear gradients below. Retaining that invariant
     // avoids an otherwise redundant full write over every FP32 parameter
     // gradient at the beginning of the next batch. The catch restores the
@@ -516,6 +535,10 @@ TrainingMetrics TransformerTrainer::train_batch(
                 throw std::overflow_error("training token count overflow");
             }
             token_total += example.input_ids.size();
+        }
+        if (static_cast<std::uint64_t>(token_total) >
+            std::numeric_limits<std::uint64_t>::max() - lifetime_training_tokens_) {
+            throw std::overflow_error("lifetime training token count overflow");
         }
         for (const TrainingExample& example : examples) {
             const Tensor loss = example_loss(example);
@@ -549,6 +572,7 @@ TrainingMetrics TransformerTrainer::train_batch(
         // exact same scaled values directly, saving one complete bandwidth
         // pass over the parameter-gradient bank.
         optimizer_.step(gradient_scale);
+        lifetime_training_tokens_ += static_cast<std::uint64_t>(token_total);
         optimizer_.zero_grad();
         const auto elapsed = std::chrono::steady_clock::now() - update_start;
         const std::uint64_t token_count = static_cast<std::uint64_t>(token_total);
@@ -651,6 +675,10 @@ std::size_t TransformerTrainer::optimizer_update_count() const noexcept {
     return optimizer_.update_count();
 }
 
+std::uint64_t TransformerTrainer::lifetime_training_token_count() const noexcept {
+    return lifetime_training_tokens_;
+}
+
 const TrainerConfig& TransformerTrainer::config() const noexcept {
     return config_;
 }
@@ -668,6 +696,10 @@ void TransformerTrainer::save_checkpoint(const std::string& path) const {
         throw std::runtime_error(
             "lossless trainer checkpoints are not available while neuron guidance is enabled");
     }
+    if (optimizer_.requires_reload()) {
+        throw std::logic_error(
+            "cannot checkpoint after a failed optimizer update; reload a known-good checkpoint first");
+    }
 
     const std::filesystem::path destination(path);
     if (destination.has_parent_path()) {
@@ -676,8 +708,10 @@ void TransformerTrainer::save_checkpoint(const std::string& path) const {
     const std::filesystem::path temporary = destination.string() + ".tmp";
     const TemporaryCheckpointCleanup cleanup{temporary};
     CheckpointWriter output(temporary);
-    write_bytes(output, checkpoint_magic_v2.data(), checkpoint_magic_v2.size());
+    write_bytes(output, checkpoint_magic_v3.data(), checkpoint_magic_v3.size());
     write_u64(output, model_fingerprint(model_->config()));
+    write_u64(output, optimizer_fingerprint(config_));
+    write_u64(output, lifetime_training_tokens_);
     const auto parameters = model_->parameters();
     write_u64(output, to_u64(parameters.size(), "parameter tensor count"));
     for (const Tensor* parameter : parameters) {
@@ -725,12 +759,26 @@ void TransformerTrainer::load_checkpoint(const std::string& path) {
     std::string magic(checkpoint_magic_v2.size(), '\0');
     read_bytes(input, magic.data(), magic.size());
     const bool legacy_v1 = magic == checkpoint_magic_v1;
-    if (!legacy_v1 && magic != checkpoint_magic_v2) {
+    const bool legacy_v2 = magic == checkpoint_magic_v2;
+    const bool current_v3 = magic == checkpoint_magic_v3;
+    if (!legacy_v1 && !legacy_v2 && !current_v3) {
         throw std::runtime_error("trainer checkpoint magic does not match");
     }
     if (read_u64(input) != model_fingerprint(model_->config())) {
         throw std::runtime_error("trainer checkpoint model configuration does not match");
     }
+    std::uint64_t checkpoint_lifetime_training_tokens = 0U;
+    if (current_v3) {
+        if (read_u64(input) != optimizer_fingerprint(config_)) {
+            throw std::runtime_error(
+                "trainer checkpoint optimizer/schedule configuration does not match");
+        }
+        checkpoint_lifetime_training_tokens = read_u64(input);
+    }
+    // Loading writes model parameters and, for streamed state, moment files.
+    // If any later read fails, this guard prevents accidental continued use of
+    // a partially restored live object. A complete load clears the guard.
+    optimizer_.mark_reload_required();
     const auto parameters = model_->parameters();
     const std::size_t parameter_count = from_u64(read_u64(input), "parameter tensor count");
     if (parameter_count != parameters.size()) {
@@ -784,6 +832,8 @@ void TransformerTrainer::load_checkpoint(const std::string& path) {
         }
         optimizer_.set_update_count(update_count);
     }
+    lifetime_training_tokens_ = checkpoint_lifetime_training_tokens;
+    optimizer_.mark_reload_complete();
 }
 
 std::size_t TransformerTrainer::load_model_weights(TransformerModel& model,
@@ -798,11 +848,18 @@ std::size_t TransformerTrainer::load_model_weights(TransformerModel& model,
     std::string magic(checkpoint_magic_v2.size(), '\0');
     read_bytes(input, magic.data(), magic.size());
     const bool legacy_v1 = magic == checkpoint_magic_v1;
-    if (!legacy_v1 && magic != checkpoint_magic_v2) {
+    const bool current_v3 = magic == checkpoint_magic_v3;
+    if (!legacy_v1 && magic != checkpoint_magic_v2 && !current_v3) {
         throw std::runtime_error("trainer checkpoint magic does not match");
     }
     if (read_u64(input) != model_fingerprint(model.config())) {
         throw std::runtime_error("trainer checkpoint model configuration does not match model");
+    }
+    if (current_v3) {
+        // Inference-only loading deliberately ignores optimizer semantics, but
+        // must consume their metadata before the shared weight payload.
+        (void)read_u64(input);
+        (void)read_u64(input);
     }
     const auto parameters = model.parameters();
     const std::size_t parameter_count = from_u64(read_u64(input), "parameter tensor count");
@@ -824,24 +881,13 @@ std::size_t TransformerTrainer::load_model_weights(TransformerModel& model,
     if (moment_count != parameters.size()) {
         throw std::runtime_error("trainer checkpoint optimizer moment count does not match model");
     }
-    if (legacy_v1) {
-        for (const Tensor* parameter : parameters) {
-            (void)read_float_vector(input, parameter->numel(), true);
-        }
-        const std::size_t second_count =
-            from_u64(read_u64(input), "second moment count");
-        if (second_count != parameters.size()) {
-            throw std::runtime_error("trainer checkpoint second moment count does not match model");
-        }
-        for (const Tensor* parameter : parameters) {
-            (void)read_float_vector(input, parameter->numel(), true);
-        }
-    } else {
-        for (const Tensor* parameter : parameters) {
-            (void)read_float_vector(input, parameter->numel(), false);
-            (void)read_float_vector(input, parameter->numel(), false);
-        }
-    }
+
+    // Inference-only loading needs only the model weights and update count.
+    // The optimizer moments can be several times larger than the weights
+    // (the current 750M checkpoint is multi-gigabyte), and reading/discarding
+    // them made the first console prompt appear hung while competing with a
+    // live trainer for storage bandwidth and page cache. The full trainer
+    // loader above continues through these vectors and restores them.
     return update_count;
 }
 

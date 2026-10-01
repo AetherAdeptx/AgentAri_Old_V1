@@ -7,6 +7,65 @@ AGENTARI_T7_STORAGE_ROOT="${AGENTARI_T7_STORAGE_ROOT:-/var/mnt/T7-AI/GGUF/AgentA
 AGENTARI_T7_PRIMARY_ROOT="${AGENTARI_T7_PRIMARY_ROOT:-/var/mnt/T7-AI/AgentAri}"
 AGENTARI_TRAIN_CONTROL_ROOT="${AGENTARI_TRAIN_CONTROL_ROOT:-$AGENTARI_PROJECT_ROOT/data/training-control}"
 AGENTARI_ACTIVE_RUN_FILE="$AGENTARI_TRAIN_CONTROL_ROOT/active-run.env"
+AGENTARI_PERSISTENCE_CONFIG="${AGENTARI_PERSISTENCE_CONFIG:-$AGENTARI_PROJECT_ROOT/data/persistence.cfg}"
+# Keep high-churn model state on the internal SSD.  AGENTARI_STORAGE_ROOT is
+# reserved for the external corpus/source tree.
+AGENTARI_INTERNAL_STORAGE_ROOT="${AGENTARI_INTERNAL_STORAGE_ROOT:-$AGENTARI_PROJECT_ROOT/data/local-state/AgentAri}"
+AGENTARI_LOCAL_STATE_ROOT="${AGENTARI_LOCAL_STATE_ROOT:-$AGENTARI_INTERNAL_STORAGE_ROOT}"
+AGENTARI_LOCAL_RUN_ROOT="${AGENTARI_LOCAL_RUN_ROOT:-$AGENTARI_INTERNAL_STORAGE_ROOT/TrainingRuns}"
+
+if [[ ! -r "$AGENTARI_PERSISTENCE_CONFIG" && -n "${HOME:-}" &&
+      -r "$HOME/data/persistence.cfg" ]]; then
+    # Compatibility with Creator versions that used the caller's home/data
+    # directory as their default root.
+    AGENTARI_PERSISTENCE_CONFIG="$HOME/data/persistence.cfg"
+fi
+
+agentari_persistence_value() {
+    local key="$1"
+    [[ -r "$AGENTARI_PERSISTENCE_CONFIG" ]] || return 0
+    sed -n -E "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//p" \
+        "$AGENTARI_PERSISTENCE_CONFIG" | tail -n 1
+}
+
+# Creator selections are optional launcher defaults. An explicit environment
+# variable or a live run always wins, so changing this file cannot disturb an
+# already-running trainer.
+AGENTARI_PERSISTED_PROFILE="$(agentari_persistence_value transformer_profile || true)"
+AGENTARI_PERSISTED_CHECKPOINT="$(agentari_persistence_value transformer_checkpoint || true)"
+AGENTARI_PERSISTED_DATA_DIRECTORY="$(agentari_persistence_value data_directory || true)"
+AGENTARI_PERSISTED_WORKSPACE="$(agentari_persistence_value workspace || true)"
+AGENTARI_PERSISTED_PREFERRED_DRIVE="$(agentari_persistence_value preferred_drive || true)"
+AGENTARI_PERSISTED_MAX_CPU_USAGE="$(agentari_persistence_value max_cpu_usage || true)"
+AGENTARI_PERSISTED_MAX_TEMPERATURE="$(agentari_persistence_value max_temperature || true)"
+AGENTARI_PERSISTED_THERMAL_CONTROL="$(agentari_persistence_value thermal_control || true)"
+AGENTARI_PERSISTED_MEMORY_RESERVE_MIB="$(agentari_persistence_value memory_reserve_mib || true)"
+
+# Use installed RAM, not MemAvailable: filesystem cache is reclaimable. This
+# value is applied as a systemd MemoryMax guardrail by agentari-train-start.
+agentari_detect_memory_ceiling_bytes() {
+    local reserve_mib="${AGENTARI_PERSISTED_MEMORY_RESERVE_MIB:-3072}"
+    local total_kib reserve_kib
+    [[ "$reserve_mib" =~ ^[1-9][0-9]*$ ]] || reserve_mib=3072
+    total_kib="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
+    [[ "$total_kib" =~ ^[1-9][0-9]*$ ]] || return 0
+    reserve_kib=$((reserve_mib * 1024))
+    (( total_kib > reserve_kib )) || return 0
+    printf '%s\n' "$(((total_kib - reserve_kib) * 1024))"
+}
+
+AGENTARI_TRAIN_MEMORY_MAX_BYTES="${AGENTARI_TRAIN_MEMORY_MAX_BYTES:-$(agentari_detect_memory_ceiling_bytes)}"
+if [[ -z "${AGENTARI_STORAGE_ROOT:-}" && -n "$AGENTARI_PERSISTED_PREFERRED_DRIVE" &&
+      -d "$AGENTARI_PERSISTED_PREFERRED_DRIVE" ]]; then
+    AGENTARI_STORAGE_ROOT="$AGENTARI_PERSISTED_PREFERRED_DRIVE"
+fi
+
+AGENTARI_MODEL_MANIFEST="${AGENTARI_TRAIN_MODEL_MANIFEST:-}"
+if [[ -z "$AGENTARI_MODEL_MANIFEST" && -n "$AGENTARI_PERSISTED_DATA_DIRECTORY" &&
+      -n "$AGENTARI_PERSISTED_WORKSPACE" &&
+      -f "$AGENTARI_PERSISTED_DATA_DIRECTORY/models/$AGENTARI_PERSISTED_WORKSPACE/model.cfg" ]]; then
+    AGENTARI_MODEL_MANIFEST="$AGENTARI_PERSISTED_DATA_DIRECTORY/models/$AGENTARI_PERSISTED_WORKSPACE/model.cfg"
+fi
 
 agentari_path_is_mounted_t7() {
     local candidate="${1:-}"
@@ -39,16 +98,56 @@ elif [[ -d "$AGENTARI_STORAGE_ROOT/TrainingData" ]]; then
     AGENTARI_TRAIN_CORPUS_ROOT="$AGENTARI_STORAGE_ROOT/TrainingData"
 elif [[ -d "$AGENTARI_PROJECT_ROOT/data/training" ]]; then
     AGENTARI_TRAIN_CORPUS_ROOT="$AGENTARI_PROJECT_ROOT/data/training"
+elif [[ -d "$AGENTARI_STORAGE_ROOT/corpus" ]]; then
+    AGENTARI_TRAIN_CORPUS_ROOT="$AGENTARI_STORAGE_ROOT/corpus"
 else
     # The checked-in examples make the trainer usable on a fresh, disconnected
     # checkout until a larger corpus is attached.
     AGENTARI_TRAIN_CORPUS_ROOT="$AGENTARI_PROJECT_ROOT/examples"
 fi
 # Keep each incompatible model shape in a separate run directory. The current
-# default is the 710.6M-parameter, 12K-capacity experiment. It has its own run
-# directory because changing context capacity changes the checkpoint shape.
-AGENTARI_TRAIN_PROFILE="${AGENTARI_TRAIN_PROFILE:-dense-700m-12k}"
-AGENTARI_TRAIN_RUN_ROOT="${AGENTARI_TRAIN_RUN_ROOT:-$AGENTARI_STORAGE_ROOT/TrainingRuns/$AGENTARI_TRAIN_PROFILE}"
+# default is the tested 750M-parameter, 16K-capacity experiment. It has its
+# own run directory because changing context capacity changes checkpoints.
+AGENTARI_TRAIN_PROFILE="${AGENTARI_TRAIN_PROFILE:-${AGENTARI_PERSISTED_PROFILE:-dense-750m-16k}}"
+if [[ -z "${AGENTARI_TRAIN_DEFAULT_MAX_CPU_USAGE:-}" &&
+      "$AGENTARI_PERSISTED_MAX_CPU_USAGE" =~ ^[0-9]+$ ]]; then
+    AGENTARI_TRAIN_DEFAULT_MAX_CPU_USAGE="$AGENTARI_PERSISTED_MAX_CPU_USAGE"
+fi
+
+AGENTARI_PERSISTED_CONTEXT_WINDOW="$(agentari_persistence_value context_window || true)"
+AGENTARI_PERSISTED_ATTENTION_HEADS="$(agentari_persistence_value attention_heads || true)"
+AGENTARI_PERSISTED_LAYER_COUNT="$(agentari_persistence_value layers || true)"
+AGENTARI_PERSISTED_MODEL_WIDTH="$(agentari_persistence_value model_width || true)"
+AGENTARI_PERSISTED_FEED_FORWARD="$(agentari_persistence_value feed_forward_dimension || true)"
+AGENTARI_PERSISTED_CUSTOM_RATIO="$(agentari_persistence_value custom_neuron_ratio_percent || true)"
+# A mounted T7/mechanical drive is for corpus data only.  An explicit run root
+# still wins for migrations and experiments, but normal launches always keep
+# checkpoints, logs, manifests, and other run state on the internal SSD.
+if [[ -z "${AGENTARI_TRAIN_RUN_ROOT:-}" ]]; then
+    AGENTARI_LOCAL_RUN_NAME="$AGENTARI_TRAIN_PROFILE"
+    if [[ "$AGENTARI_TRAIN_PROFILE" == "dense-750m-16k" ]]; then
+        AGENTARI_LOCAL_RUN_NAME+="-512"
+    fi
+    AGENTARI_TRAIN_RUN_ROOT="$AGENTARI_LOCAL_RUN_ROOT/$AGENTARI_LOCAL_RUN_NAME"
+fi
+# The corpus and durable checkpoints can live on external/large storage, but
+# streamed AdamW moments are touched several times per optimizer step.  Keep
+# that hot exact-FP32 state on local fast storage when it has enough room;
+# this avoids turning large-model training into a mechanical-drive benchmark.
+# An explicit AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY always wins.
+if [[ -z "${AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY:-}" ]]; then
+    AGENTARI_LOCAL_OPTIMIZER_CANDIDATE="$AGENTARI_LOCAL_STATE_ROOT/optimizer-state/$AGENTARI_TRAIN_PROFILE"
+    mkdir -p -- "$AGENTARI_LOCAL_OPTIMIZER_CANDIDATE" 2>/dev/null || true
+    if command -v df >/dev/null 2>&1; then
+        AGENTARI_LOCAL_FREE_KIB="$(df -Pk -- "$AGENTARI_LOCAL_OPTIMIZER_CANDIDATE" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+        # 12 GiB leaves room for a 1B-class exact FP32 moment bank plus normal
+        # filesystem headroom.  Smaller systems retain the existing fallback.
+        if [[ "$AGENTARI_LOCAL_FREE_KIB" =~ ^[0-9]+$ ]] &&
+           (( AGENTARI_LOCAL_FREE_KIB >= 12582912 )); then
+            AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY="$AGENTARI_LOCAL_OPTIMIZER_CANDIDATE"
+        fi
+    fi
+fi
 AGENTARI_TRAIN_PID_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.pid"
 # shellcheck disable=SC2034 # These sourced-path values are consumed by sibling launch/status scripts.
 AGENTARI_TRAIN_STATUS_FILE="$AGENTARI_TRAIN_RUN_ROOT/trainer.status"

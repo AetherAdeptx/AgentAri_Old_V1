@@ -8,7 +8,60 @@ AGENTARI_T7_STORAGE_ROOT="${AGENTARI_T7_STORAGE_ROOT:-/var/mnt/T7-AI/GGUF/AgentA
 AGENTARI_T7_PRIMARY_ROOT="${AGENTARI_T7_PRIMARY_ROOT:-/var/mnt/T7-AI/AgentAri}"
 AGENTARI_TRAIN_CONTROL_ROOT="${AGENTARI_TRAIN_CONTROL_ROOT:-$PROJECT_ROOT/data/training-control}"
 AGENTARI_ACTIVE_RUN_FILE="$AGENTARI_TRAIN_CONTROL_ROOT/active-run.env"
-AGENTARI_TRANSFORMER_PROFILE="${AGENTARI_TRANSFORMER_PROFILE:-dense-700m-12k}"
+AGENTARI_INTERNAL_STORAGE_ROOT="${AGENTARI_INTERNAL_STORAGE_ROOT:-$PROJECT_ROOT/data/local-state/AgentAri}"
+AGENTARI_INTERNAL_RUN_ROOT="${AGENTARI_INTERNAL_RUN_ROOT:-$AGENTARI_INTERNAL_STORAGE_ROOT/TrainingRuns}"
+AGENTARI_TRANSFORMER_PROFILE="${AGENTARI_TRANSFORMER_PROFILE:-dense-750m-16k}"
+AGENTARI_ENV_CHECKPOINT="${AGENTARI_CHECKPOINT:-}"
+
+cli_data_directory() {
+    local previous=""
+    local argument
+    for argument in "$@"; do
+        if [[ "$previous" == "--data-directory" ]]; then
+            printf '%s\n' "$argument"
+            return 0
+        fi
+        case "$argument" in
+        --data-directory=*) printf '%s\n' "${argument#*=}"; return 0 ;;
+        esac
+        previous="$argument"
+    done
+}
+
+if [[ -z "${AGENTARI_DATA_DIRECTORY:-}" ]]; then
+    AGENTARI_CLI_DATA_DIRECTORY="$(cli_data_directory "$@" || true)"
+    if [[ -n "$AGENTARI_CLI_DATA_DIRECTORY" ]]; then
+        AGENTARI_DATA_DIRECTORY="$AGENTARI_CLI_DATA_DIRECTORY"
+    fi
+fi
+
+early_persistence_value() {
+    local key="$1"
+    local path="$2"
+    [[ -r "$path" ]] || return 0
+    sed -n -E "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//p" "$path" | tail -n 1
+}
+
+# A creator root is allowed to live outside the active training run directory.
+# Discover that root before choosing a checkpoint so `agentari` can launch a
+# model selected by `agentari-creator` without requiring a second path switch.
+if [[ -z "${AGENTARI_DATA_DIRECTORY:-}" ]]; then
+    AGENTARI_PROJECT_PERSISTENCE="$PROJECT_ROOT/data/persistence.cfg"
+    AGENTARI_PERSISTENCE_SOURCE="$AGENTARI_PROJECT_PERSISTENCE"
+    if [[ ! -r "$AGENTARI_PERSISTENCE_SOURCE" && -n "${HOME:-}" &&
+          -r "$HOME/data/persistence.cfg" ]]; then
+        # Older Creator builds used the shell's current directory and commonly
+        # left the registry at ~/data. Keep that existing installation
+        # discoverable while new Creator sessions use the project root.
+        AGENTARI_PERSISTENCE_SOURCE="$HOME/data/persistence.cfg"
+    fi
+    AGENTARI_CREATOR_DATA_DIRECTORY="$(early_persistence_value data_directory \
+        "$AGENTARI_PERSISTENCE_SOURCE" || true)"
+    if [[ -n "$AGENTARI_CREATOR_DATA_DIRECTORY" &&
+          -d "$AGENTARI_CREATOR_DATA_DIRECTORY" ]]; then
+        AGENTARI_DATA_DIRECTORY="$AGENTARI_CREATOR_DATA_DIRECTORY"
+    fi
+fi
 
 active_training_root() {
     [[ -r "$AGENTARI_ACTIVE_RUN_FILE" ]] || return 0
@@ -38,6 +91,18 @@ path_is_mounted_t7() {
     [[ -d /var/mnt/T7-AI ]]
 }
 
+if [[ -z "${AGENTARI_STORAGE_ROOT:-}" ]]; then
+    if path_is_mounted_t7 "$AGENTARI_T7_PRIMARY_ROOT"; then
+        AGENTARI_STORAGE_ROOT="$AGENTARI_T7_PRIMARY_ROOT"
+    elif path_is_mounted_t7 "$AGENTARI_T7_STORAGE_ROOT"; then
+        AGENTARI_STORAGE_ROOT="$AGENTARI_T7_STORAGE_ROOT"
+    elif [[ -d /var/mnt/Storage/AI-Data/AgentAri ]]; then
+        AGENTARI_STORAGE_ROOT=/var/mnt/Storage/AI-Data/AgentAri
+    else
+        AGENTARI_STORAGE_ROOT="$PROJECT_ROOT/data/offline-storage"
+    fi
+fi
+
 AGENTARI_ACTIVE_TRAINING_ROOT="$(active_training_root)"
 if [[ -n "${AGENTARI_TRAINING_ROOT:-}" ]]; then
     TRAINING_ROOT="$AGENTARI_TRAINING_ROOT"
@@ -45,18 +110,10 @@ elif [[ -n "$AGENTARI_ACTIVE_TRAINING_ROOT" ]]; then
     # Follow the live trainer even if its removable storage is temporarily
     # unavailable; status/stop remain paired with the correct process.
     TRAINING_ROOT="$AGENTARI_ACTIVE_TRAINING_ROOT"
-elif path_is_mounted_t7 "$AGENTARI_T7_PRIMARY_ROOT"; then
-    # Keep the console paired with the T7-backed default trainer when it is
-    # connected. The internal copy remains a fallback.
-    TRAINING_ROOT="$AGENTARI_T7_PRIMARY_ROOT/TrainingRuns/$AGENTARI_TRANSFORMER_PROFILE"
-elif path_is_mounted_t7 "$AGENTARI_T7_STORAGE_ROOT"; then
-    TRAINING_ROOT="$AGENTARI_T7_STORAGE_ROOT/TrainingRuns/$AGENTARI_TRANSFORMER_PROFILE"
-elif [[ -d /var/mnt/Storage/AI-Data/AgentAri/TrainingRuns ]]; then
-    # Keep the regular console paired with the current default training
-    # profile. Searching every run can select a shape-incompatible checkpoint.
-    TRAINING_ROOT="/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/$AGENTARI_TRANSFORMER_PROFILE"
+elif [[ -n "${AGENTARI_TRAINING_ROOT:-}" ]]; then
+    TRAINING_ROOT="$AGENTARI_TRAINING_ROOT"
 else
-    TRAINING_ROOT="$PROJECT_ROOT/data/offline-storage/TrainingRuns"
+    TRAINING_ROOT="$AGENTARI_INTERNAL_RUN_ROOT/$AGENTARI_TRANSFORMER_PROFILE-512"
 fi
 
 release_binary() {
@@ -87,10 +144,8 @@ latest_checkpoint() {
 }
 
 latest_source_directory() {
-    local storage_root
-    storage_root="$(dirname -- "$TRAINING_ROOT")"
-    if [[ -d "$storage_root/TrainingData" ]]; then
-        printf '%s\n' "$storage_root/TrainingData"
+    if [[ -d "$AGENTARI_STORAGE_ROOT/TrainingData" ]]; then
+        printf '%s\n' "$AGENTARI_STORAGE_ROOT/TrainingData"
         return 0
     fi
     if [[ -d "$TRAINING_ROOT" ]]; then
@@ -109,13 +164,38 @@ fi
 AGENTARI_CHECKPOINT="${AGENTARI_CHECKPOINT:-$(latest_checkpoint)}"
 AGENTARI_SOURCE_DIRECTORY="${AGENTARI_SOURCE_DIRECTORY:-$(latest_source_directory)}"
 AGENTARI_DATA_DIRECTORY="${AGENTARI_DATA_DIRECTORY:-}"
-if [[ -z "$AGENTARI_DATA_DIRECTORY" && -n "$AGENTARI_CHECKPOINT" ]]; then
+if [[ -z "$AGENTARI_DATA_DIRECTORY" && -d "$AGENTARI_INTERNAL_STORAGE_ROOT" ]]; then
+    # Registry, workspaces, RAG indexes, logs, and persistence stay beside the
+    # executable. Only AGENTARI_SOURCE_DIRECTORY points at the corpus drive.
+    AGENTARI_DATA_DIRECTORY="$AGENTARI_INTERNAL_STORAGE_ROOT"
+elif [[ -z "$AGENTARI_DATA_DIRECTORY" && -n "$AGENTARI_CHECKPOINT" ]]; then
     AGENTARI_DATA_DIRECTORY="$(dirname "$AGENTARI_CHECKPOINT")"
 fi
 if [[ -z "$AGENTARI_DATA_DIRECTORY" ]]; then
     # Keep workspace state and the persistent Wikipedia RAG store beside the
     # active profile even before its first checkpoint exists.
-    AGENTARI_DATA_DIRECTORY="$TRAINING_ROOT"
+    AGENTARI_DATA_DIRECTORY="$AGENTARI_INTERNAL_STORAGE_ROOT"
+fi
+
+persistence_value() {
+    local key="$1"
+    local path="$2"
+    [[ -r "$path" ]] || return 0
+    sed -n -E "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//p" "$path" | tail -n 1
+}
+
+AGENTARI_PERSISTENCE_CONFIG="${AGENTARI_PERSISTENCE_CONFIG:-$AGENTARI_DATA_DIRECTORY/persistence.cfg}"
+AGENTARI_SAVED_PROFILE=""
+AGENTARI_SAVED_CHECKPOINT=""
+if [[ -r "$AGENTARI_PERSISTENCE_CONFIG" ]]; then
+    AGENTARI_SAVED_PROFILE="$(persistence_value transformer_profile "$AGENTARI_PERSISTENCE_CONFIG")"
+    AGENTARI_SAVED_CHECKPOINT="$(persistence_value transformer_checkpoint "$AGENTARI_PERSISTENCE_CONFIG")"
+    if [[ -n "$AGENTARI_SAVED_PROFILE" ]]; then
+        AGENTARI_TRANSFORMER_PROFILE="$AGENTARI_SAVED_PROFILE"
+    fi
+    if [[ -z "$AGENTARI_ENV_CHECKPOINT" && -n "$AGENTARI_SAVED_CHECKPOINT" ]]; then
+        AGENTARI_CHECKPOINT="$AGENTARI_SAVED_CHECKPOINT"
+    fi
 fi
 
 AGENTARI_HAS_CHECKPOINT=0
@@ -138,6 +218,10 @@ for AGENTARI_ARGUMENT in "$@"; do
         ;;
     esac
 done
+if [[ -r "$AGENTARI_PERSISTENCE_CONFIG" ]]; then
+    [[ -n "$AGENTARI_SAVED_PROFILE" ]] && AGENTARI_HAS_PROFILE=1
+    [[ -n "$AGENTARI_SAVED_CHECKPOINT" ]] && AGENTARI_HAS_CHECKPOINT=1
+fi
 
 AGENTARI_DEFAULT_ARGS=()
 if ((AGENTARI_HAS_CHECKPOINT == 0)) && [[ -n "$AGENTARI_CHECKPOINT" ]]; then

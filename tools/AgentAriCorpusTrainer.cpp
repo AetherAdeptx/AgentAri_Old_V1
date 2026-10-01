@@ -1,7 +1,9 @@
 #include "agentari/ByteLanguageModel.hpp"
 #include "agentari/LosslessRag.hpp"
+#include "agentari/ModelMetadata.hpp"
 #include "agentari/Parallel.hpp"
 #include "agentari/Profiler.hpp"
+#include "agentari/ThermalControl.hpp"
 
 #include <algorithm>
 #include <array>
@@ -117,7 +119,19 @@ struct TrainerOptions final {
     std::size_t training_batch_size{0U};
     std::size_t training_window_stride{0U};
     std::size_t workers{0U};
+    std::size_t openblas_workers{1U};
     std::size_t max_cpu_usage_percent{agentari::parallel::hard_max_cpu_usage_percent};
+    std::size_t max_temperature_celsius{75U};
+    std::size_t thermal_hysteresis_celsius{5U};
+    std::size_t thermal_poll_milliseconds{500U};
+    std::size_t model_parameter_count{0U};
+    std::size_t model_context_window{0U};
+    std::size_t model_attention_heads{0U};
+    std::size_t model_layer_count{0U};
+    std::size_t model_width{0U};
+    std::size_t model_feed_forward_dimension{0U};
+    float custom_neuron_ratio_percent{0.25F};
+    std::filesystem::path preferred_drive{};
     std::uint64_t random_seed{0U};
     std::string model_profile{"legacy"};
     bool include_compressed{true};
@@ -126,7 +140,10 @@ struct TrainerOptions final {
     bool profiling_enabled{false};
     bool persist_samples{false};
     bool stream_optimizer_state{false};
+    bool stream_optimizer_bf16{false};
+    bool thermal_control_enabled{true};
     std::filesystem::path optimizer_state_directory{};
+    std::filesystem::path model_manifest_path{};
 };
 
 struct TrainerStatus final {
@@ -134,7 +151,10 @@ struct TrainerStatus final {
     std::uint64_t process_id{0U};
     std::size_t cycle{0U};
     std::size_t total_updates{0U};
+    // Lifetime tokens follow the checkpoint lineage; process tokens reset
+    // when the executable restarts so monitor rates remain interpretable.
     std::uint64_t total_training_tokens{0U};
+    std::uint64_t process_training_tokens{0U};
     std::size_t cycle_updates{0U};
     std::size_t sample_bytes{0U};
     std::size_t source_offset{0U};
@@ -144,7 +164,13 @@ struct TrainerStatus final {
     double bytes_per_second{0.0};
     double updates_per_hour{0.0};
     double mean_update_milliseconds{0.0};
+    float learning_rate{0.0F};
+    float gradient_norm{0.0F};
+    double optimizer_io_bytes_per_token{0.0};
     std::uint64_t peak_rss_bytes{0U};
+    double maximum_temperature_celsius{-1.0};
+    std::size_t thermal_throttle_events{0U};
+    std::string thermal_state{"starting"};
     std::filesystem::path source{};
     std::filesystem::path checkpoint{};
     std::string message{};
@@ -170,6 +196,20 @@ bool parse_size(const std::string_view value, std::size_t& result) {
             return false;
         }
         result = static_cast<std::size_t>(parsed);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool parse_real(const std::string_view value, float& result) {
+    try {
+        std::size_t consumed = 0U;
+        const float parsed = std::stof(std::string(value), &consumed);
+        if (consumed != value.size() || !std::isfinite(parsed)) {
+            return false;
+        }
+        result = parsed;
         return true;
     } catch (const std::exception&) {
         return false;
@@ -369,11 +409,26 @@ bool write_run_manifest(const std::filesystem::path& path,
     const auto& trainer_config = model.trainer_config();
     output << "AGENTARI_RUN_MANIFEST_V1\n"
            << "profile=" << options.model_profile << '\n'
+           << "requested_parameter_count=" << options.model_parameter_count << '\n'
+           << "requested_context_window=" << options.model_context_window << '\n'
+           << "requested_attention_heads=" << options.model_attention_heads << '\n'
+           << "requested_layer_count=" << options.model_layer_count << '\n'
+           << "requested_model_width=" << options.model_width << '\n'
+           << "requested_feed_forward_dimension="
+           << options.model_feed_forward_dimension << '\n'
+           << "custom_neuron_ratio_percent=" << options.custom_neuron_ratio_percent << '\n'
+           << "preferred_drive=" << options.preferred_drive.string() << '\n'
+           << "max_cpu_usage=" << options.max_cpu_usage_percent << '\n'
+           << "max_temperature_celsius=" << options.max_temperature_celsius << '\n'
+           << "thermal_control=" << (options.thermal_control_enabled ? "enabled" : "disabled") << '\n'
+           << "thermal_hysteresis_celsius=" << options.thermal_hysteresis_celsius << '\n'
+           << "thermal_poll_milliseconds=" << options.thermal_poll_milliseconds << '\n'
            << "seed=" << seed << '\n'
            << "corpus=" << options.corpus_root.string() << '\n'
            << "extra_corpus_count=" << options.extra_corpus_roots.size() << '\n'
            << "extra_source_count=" << options.extra_source_files.size() << '\n'
            << "checkpoint=" << options.checkpoint_path.string() << '\n'
+           << "model_manifest=" << options.model_manifest_path.string() << '\n'
            << "training_source_count=" << training_source_count << '\n'
            << "validation_source_count=" << validation_source_count << '\n'
            << "sample_bytes=" << options.sample_bytes << '\n'
@@ -399,15 +454,33 @@ bool write_run_manifest(const std::filesystem::path& path,
            << "qk_normalization=" << (model_config.qk_normalization ? "enabled" : "disabled") << '\n'
            << "activation_checkpointing="
            << (model_config.activation_checkpointing ? "enabled" : "disabled") << '\n'
-           << "optimizer_state_storage="
-           << (trainer_config.optimizer_state_storage ==
-                       agentari::nn::AdamW::StateStorage::streamed_fp32
-                   ? "streamed_fp32"
-                   : "in_memory") << '\n'
+           << "optimizer_state_storage=";
+    switch (trainer_config.optimizer_state_storage) {
+    case agentari::nn::AdamW::StateStorage::streamed_fp32:
+        output << "streamed_fp32";
+        break;
+    case agentari::nn::AdamW::StateStorage::streamed_bf16:
+        output << "streamed_bf16";
+        break;
+    case agentari::nn::AdamW::StateStorage::in_memory:
+        output << "in_memory";
+        break;
+    }
+    output << '\n'
            << "optimizer_state_directory="
            << trainer_config.optimizer_state_directory.string() << '\n'
+           << "cpu_blas=" << (agentari::nn::cpu_blas_available() ? "openblas" : "portable_simd")
+           << '\n'
            << "batch_size=" << trainer_config.batch_size << '\n'
            << "learning_rate=" << trainer_config.learning_rate << '\n'
+           << "minimum_learning_rate=" << trainer_config.minimum_learning_rate << '\n'
+           << "warmup_updates=" << trainer_config.warmup_updates << '\n'
+           << "decay_updates=" << trainer_config.decay_updates << '\n'
+           << "gradient_clip_norm=" << trainer_config.gradient_clip_norm << '\n'
+           << "adam_beta1=" << trainer_config.beta1 << '\n'
+           << "adam_beta2=" << trainer_config.beta2 << '\n'
+           << "adam_epsilon=" << trainer_config.optimizer_epsilon << '\n'
+           << "weight_decay=" << trainer_config.weight_decay << '\n'
            << "parameter_count=" << model.parameter_count() << '\n';
     return output.good();
 }
@@ -793,6 +866,7 @@ bool write_status(const std::filesystem::path& path, const TrainerStatus& status
            << "cycle=" << status.cycle << '\n'
            << "total_updates=" << status.total_updates << '\n'
            << "total_training_tokens=" << status.total_training_tokens << '\n'
+           << "process_training_tokens=" << status.process_training_tokens << '\n'
            << "cycle_updates=" << status.cycle_updates << '\n'
            << "sample_bytes=" << status.sample_bytes << '\n'
            << "source_offset=" << status.source_offset << '\n'
@@ -801,7 +875,13 @@ bool write_status(const std::filesystem::path& path, const TrainerStatus& status
            << "bytes_per_second=" << status.bytes_per_second << '\n'
            << "updates_per_hour=" << status.updates_per_hour << '\n'
            << "mean_update_ms=" << status.mean_update_milliseconds << '\n'
+           << "learning_rate=" << status.learning_rate << '\n'
+           << "gradient_norm=" << status.gradient_norm << '\n'
+           << "optimizer_io_bytes_per_token=" << status.optimizer_io_bytes_per_token << '\n'
            << "peak_rss_bytes=" << status.peak_rss_bytes << '\n'
+           << "maximum_temperature_celsius=" << status.maximum_temperature_celsius << '\n'
+           << "thermal_throttle_events=" << status.thermal_throttle_events << '\n'
+           << "thermal_state=" << status.thermal_state << '\n'
            << "validation_loss=" << std::setprecision(8) << status.validation_loss << '\n'
            << "source=" << status.source.string() << '\n'
            << "checkpoint=" << status.checkpoint.string() << '\n'
@@ -816,6 +896,52 @@ bool write_status(const std::filesystem::path& path, const TrainerStatus& status
         return false;
     }
     return true;
+}
+
+std::uint64_t metadata_counter(const agentari::config::Values& values,
+                               const std::string_view key) noexcept {
+    const std::string value = agentari::model::value_or(values, key, "0");
+    if (value.empty() || !std::all_of(value.begin(), value.end(), [](const char character) {
+            return std::isdigit(static_cast<unsigned char>(character)) != 0;
+        })) {
+        return 0U;
+    }
+    try {
+        std::size_t consumed = 0U;
+        const unsigned long long parsed = std::stoull(value, &consumed);
+        if (consumed != value.size()) {
+            return 0U;
+        }
+        return static_cast<std::uint64_t>(parsed);
+    } catch (...) {
+        return 0U;
+    }
+}
+
+bool update_model_manifest(const TrainerOptions& options,
+                           const TrainerStatus& status) {
+    if (options.model_manifest_path.empty()) {
+        return true;
+    }
+    agentari::config::Values values;
+    std::string error;
+    if (!agentari::config::load(options.model_manifest_path, values, error) || values.empty()) {
+        return false;
+    }
+    agentari::model::initialize_metadata(
+        values,
+        agentari::model::value_or(
+            values, "model_id", options.model_manifest_path.parent_path().filename().string()),
+        agentari::model::value_or(values, "transformer_profile", options.model_profile),
+        status.checkpoint);
+    const std::uint64_t prior_checkpoints = metadata_counter(values, "checkpoint_count");
+    agentari::model::record_checkpoint(
+        values, static_cast<std::uint64_t>(status.cycle),
+        static_cast<std::uint64_t>(status.total_updates), status.total_training_tokens,
+        prior_checkpoints == std::numeric_limits<std::uint64_t>::max()
+            ? prior_checkpoints
+            : prior_checkpoints + 1U);
+    return agentari::config::write(options.model_manifest_path, values, error);
 }
 
 std::uint64_t peak_resident_bytes() noexcept {
@@ -900,7 +1026,9 @@ void print_usage(const char* program) {
               << "  --profile                     Enable low-overhead hot-path counters\n"
               << "  --persist-samples             Keep the latest exact sample.bin for reproduction\n"
               << "  --stream-optimizer-state     Keep exact FP32 AdamW moments on disk to reduce RAM\n"
+              << "  --stream-optimizer-bf16      Keep BF16 AdamW moments on disk; weights/gradients stay FP32\n"
               << "  --optimizer-state-directory PATH  Directory for streamed optimizer moments\n"
+              << "  --model-manifest PATH          Creator manifest to update with training metadata\n"
               << "  --in-memory-optimizer        Keep AdamW moments in RAM (default)\n"
               << "  Compressed sources are streamed sequentially and resume from a cursor.\n"
               << "  --evaluation-every-cycles N   Held-out evaluation frequency (0 disables)\n"
@@ -912,8 +1040,22 @@ void print_usage(const char* program) {
               << "  --window-stride N             Override training-window stride\n"
               << "  --seed N                      Deterministic source-selection seed\n"
               << "  --workers N                  Worker threads (0 = logical CPUs minus two)\n"
+              << "  --openblas-workers N        OpenBLAS threads (default 1)\n"
               << "  --max-cpu-usage PCT          Cap the worker-thread budget\n"
+              << "  --max-temperature C          Thermal pacing cap (default 75 C; 1..120)\n"
+              << "  --thermal-hysteresis C       Resume below cap minus C (default 5)\n"
+              << "  --thermal-poll-ms N          Sensor poll interval (default 500 ms)\n"
+              << "  --thermal-control            Enable sensor-based pacing (default)\n"
+              << "  --no-thermal-control         Disable sensor-based pacing\n"
               << "  --model-profile NAME         legacy, context-512, long-context, ambitious, dense-500m-12k, dense-500m-16k, dense-700m-12k, dense-700m-24k, dense-750m-16k, or dense-1b-24k\n"
+              << "  --parameter-count N          Model-size metadata from AgentAri Creator\n"
+              << "  --context-window N           Override model context capacity\n"
+              << "  --attention-heads N          Override attention head count\n"
+              << "  --layers N                   Override Transformer layer count\n"
+              << "  --width N                    Override model width\n"
+              << "  --feed-forward-dimension N   Override feed-forward width\n"
+              << "  --custom-neuron-ratio PCT    Record immutable capability ratio\n"
+              << "  --preferred-drive PATH       Preferred model/data root (recorded)\n"
               << "  --no-compressed               Ignore .bz2/.gz/.xz sources\n"
               << "  --help                        Show this help\n";
 }
@@ -941,6 +1083,14 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                 options.prefetch_enabled = false;
                 continue;
             }
+            if (argument == "--no-thermal-control") {
+                options.thermal_control_enabled = false;
+                continue;
+            }
+            if (argument == "--thermal-control") {
+                options.thermal_control_enabled = true;
+                continue;
+            }
             if (argument == "--profile") {
                 options.profiling_enabled = true;
                 continue;
@@ -956,10 +1106,17 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
             }
             if (argument == "--stream-optimizer-state") {
                 options.stream_optimizer_state = true;
+                options.stream_optimizer_bf16 = false;
+                continue;
+            }
+            if (argument == "--stream-optimizer-bf16") {
+                options.stream_optimizer_state = true;
+                options.stream_optimizer_bf16 = true;
                 continue;
             }
             if (argument == "--in-memory-optimizer") {
                 options.stream_optimizer_state = false;
+                options.stream_optimizer_bf16 = false;
                 options.optimizer_state_directory.clear();
                 continue;
             }
@@ -993,6 +1150,18 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                 options.optimizer_state_directory =
                     absolute_path(next_value(index, argument));
                 options.stream_optimizer_state = true;
+            } else if (argument == "--model-manifest") {
+                options.model_manifest_path = absolute_path(next_value(index, argument));
+            } else if (argument == "--preferred-drive") {
+                options.preferred_drive = absolute_path(next_value(index, argument));
+            } else if (argument == "--custom-neuron-ratio") {
+                const std::string_view text = next_value(index, argument);
+                if (!parse_real(text, options.custom_neuron_ratio_percent) ||
+                    options.custom_neuron_ratio_percent < 0.0F ||
+                    options.custom_neuron_ratio_percent >= 100.0F) {
+                    throw std::invalid_argument(
+                        "custom-neuron-ratio must be finite and in [0, 100) percent");
+                }
             } else {
                 std::size_t value = 0U;
                 const std::string_view text = next_value(index, argument);
@@ -1027,8 +1196,28 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                     options.random_seed = static_cast<std::uint64_t>(value);
                 } else if (argument == "--workers") {
                     options.workers = value;
+                } else if (argument == "--openblas-workers") {
+                    options.openblas_workers = value;
                 } else if (argument == "--max-cpu-usage") {
                     options.max_cpu_usage_percent = value;
+                } else if (argument == "--max-temperature") {
+                    options.max_temperature_celsius = value;
+                } else if (argument == "--thermal-hysteresis") {
+                    options.thermal_hysteresis_celsius = value;
+                } else if (argument == "--thermal-poll-ms") {
+                    options.thermal_poll_milliseconds = value;
+                } else if (argument == "--parameter-count") {
+                    options.model_parameter_count = value;
+                } else if (argument == "--context-window") {
+                    options.model_context_window = value;
+                } else if (argument == "--attention-heads") {
+                    options.model_attention_heads = value;
+                } else if (argument == "--layers") {
+                    options.model_layer_count = value;
+                } else if (argument == "--width") {
+                    options.model_width = value;
+                } else if (argument == "--feed-forward-dimension") {
+                    options.model_feed_forward_dimension = value;
                 } else {
                     throw std::invalid_argument("unknown option: " + std::string(argument));
                 }
@@ -1048,6 +1237,22 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
         options.max_cpu_usage_percent > agentari::parallel::hard_max_cpu_usage_percent) {
         std::cerr << "max-cpu-usage must be between 1 and "
                   << agentari::parallel::hard_max_cpu_usage_percent << '\n';
+        return false;
+    }
+    if (options.openblas_workers == 0U) {
+        std::cerr << "openblas-workers must be positive\n";
+        return false;
+    }
+    if (options.max_temperature_celsius < 1U || options.max_temperature_celsius > 120U) {
+        std::cerr << "max-temperature must be between 1 and 120 Celsius\n";
+        return false;
+    }
+    if (options.thermal_hysteresis_celsius >= options.max_temperature_celsius) {
+        std::cerr << "thermal-hysteresis must be smaller than max-temperature\n";
+        return false;
+    }
+    if (options.thermal_poll_milliseconds == 0U) {
+        std::cerr << "thermal-poll-ms must be positive\n";
         return false;
     }
     if (options.checkpoint_enabled && options.checkpoint_path.empty()) {
@@ -1118,6 +1323,7 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_stop_signal);
     agentari::parallel::set_default_worker_count(options.workers);
     agentari::parallel::set_max_cpu_usage_percent(options.max_cpu_usage_percent);
+    agentari::nn::set_cpu_blas_thread_count(options.openblas_workers);
     agentari::profile::reset();
     agentari::profile::set_enabled(options.profiling_enabled);
 
@@ -1131,13 +1337,46 @@ int main(int argc, char** argv) {
                "trainer started corpus=" + options.corpus_root.string() +
                    " profile=" + options.model_profile +
                    " workers=" + std::to_string(agentari::parallel::default_worker_count()) +
-                   " max_cpu_usage=" + std::to_string(options.max_cpu_usage_percent));
+                   " max_cpu_usage=" + std::to_string(options.max_cpu_usage_percent) +
+                   " max_temperature=" + std::to_string(options.max_temperature_celsius) +
+                   " thermal_control=" +
+                   (options.thermal_control_enabled ? "enabled" : "disabled"));
 
     try {
         agentari::nn::TransformerConfig model_config =
             agentari::nn::ByteLanguageModel::model_config_for_profile(options.model_profile);
         agentari::nn::TrainerConfig trainer_config =
             agentari::nn::ByteLanguageModel::trainer_config_for_profile(options.model_profile);
+        if (options.model_context_window != 0U) {
+            model_config.maximum_sequence_length = options.model_context_window;
+            if (options.training_sequence_length == 0U) {
+                trainer_config.maximum_sequence_length = options.model_context_window;
+            }
+        }
+        if (options.model_attention_heads != 0U) {
+            model_config.attention_head_count = options.model_attention_heads;
+            model_config.key_value_head_count = std::min(
+                model_config.key_value_head_count, model_config.attention_head_count);
+            while (model_config.key_value_head_count > 1U &&
+                   model_config.attention_head_count % model_config.key_value_head_count != 0U) {
+                --model_config.key_value_head_count;
+            }
+        }
+        if (options.model_layer_count != 0U) {
+            model_config.layer_count = options.model_layer_count;
+        }
+        if (options.model_width != 0U) {
+            model_config.model_dimension = options.model_width;
+        }
+        if (options.model_feed_forward_dimension != 0U) {
+            model_config.feed_forward_dimension = options.model_feed_forward_dimension;
+        }
+        if (model_config.model_dimension == 0U || model_config.layer_count == 0U ||
+            model_config.attention_head_count == 0U || model_config.feed_forward_dimension == 0U ||
+            model_config.model_dimension % model_config.attention_head_count != 0U) {
+            throw std::invalid_argument(
+                "manual Transformer settings require width divisible by attention heads");
+        }
         if (options.training_sequence_length > 0U) {
             trainer_config.maximum_sequence_length = options.training_sequence_length;
         }
@@ -1149,7 +1388,9 @@ int main(int argc, char** argv) {
         }
         if (options.stream_optimizer_state) {
             trainer_config.optimizer_state_storage =
-                agentari::nn::AdamW::StateStorage::streamed_fp32;
+                options.stream_optimizer_bf16
+                    ? agentari::nn::AdamW::StateStorage::streamed_bf16
+                    : agentari::nn::AdamW::StateStorage::streamed_fp32;
             trainer_config.optimizer_state_directory = options.optimizer_state_directory;
         }
         agentari::nn::ByteLanguageModel model(std::move(model_config),
@@ -1158,6 +1399,7 @@ int main(int argc, char** argv) {
             std::filesystem::is_regular_file(options.checkpoint_path, error)) {
             model.load_checkpoint(options.checkpoint_path.string());
             status.total_updates = model.optimizer_update_count();
+            status.total_training_tokens = model.lifetime_training_token_count();
             status.message = "checkpoint loaded";
         }
 
@@ -1204,6 +1446,28 @@ int main(int argc, char** argv) {
             append_log(options.log_path,
                        "wikipedia RAG disabled: " + wikipedia_rag.error());
         }
+        agentari::thermal::Governor thermal_governor(
+            agentari::thermal::Policy{
+                .maximum_temperature_celsius = options.max_temperature_celsius,
+                .hysteresis_celsius = options.thermal_hysteresis_celsius,
+                .poll_interval = std::chrono::milliseconds(options.thermal_poll_milliseconds),
+                .maximum_warm_delay = std::chrono::milliseconds(500),
+                .enabled = options.thermal_control_enabled,
+            });
+        const auto refresh_thermal_status = [&]() {
+            const agentari::thermal::Reading reading = thermal_governor.reading();
+            status.maximum_temperature_celsius = reading.available()
+                ? reading.maximum_celsius
+                : -1.0;
+            status.thermal_throttle_events = thermal_governor.throttle_events();
+            status.thermal_state = thermal_governor.state_name();
+        };
+        refresh_thermal_status();
+        append_log(options.log_path,
+                   "thermal policy cap=" + std::to_string(options.max_temperature_celsius) +
+                       "C resume=" +
+                       std::to_string(thermal_governor.resume_temperature_celsius()) +
+                       "C state=" + thermal_governor.state_name());
         bool checkpoint_dirty = false;
 
         std::future<PrefetchedSample> prefetched_sample;
@@ -1286,17 +1550,25 @@ int main(int argc, char** argv) {
             // this false makes the recorded source offset faithful and lets a
             // sequential Wikipedia cursor eventually expose every block.
             training.randomize_source_offsets = false;
+            training.before_optimizer_update =
+                [&thermal_governor](std::atomic_bool& update_stop_requested) {
+                    thermal_governor.before_operation(update_stop_requested);
+                };
             const agentari::nn::ByteTrainingReport report =
                 model.train_bytes(prepared.bytes, training, stop_requested);
             status.cycle_updates = report.optimizer_updates;
             status.total_updates = model.optimizer_update_count();
-            if (report.token_count >
-                std::numeric_limits<std::uint64_t>::max() - status.total_training_tokens) {
-                throw std::overflow_error("trainer total token count overflow");
+            if (report.token_count > std::numeric_limits<std::uint64_t>::max() -
+                                     status.process_training_tokens) {
+                throw std::overflow_error("trainer process token count overflow");
             }
-            status.total_training_tokens += report.token_count;
+            status.process_training_tokens += report.token_count;
+            status.total_training_tokens = model.lifetime_training_token_count();
             checkpoint_dirty = checkpoint_dirty || report.optimizer_updates > 0U;
             status.loss = report.mean_loss;
+            status.learning_rate = report.last_learning_rate;
+            status.gradient_norm = report.last_gradient_norm;
+            refresh_thermal_status();
             const agentari::profile::Snapshot profile = agentari::profile::snapshot();
             status.peak_rss_bytes = peak_resident_bytes();
             if (profile.update_nanoseconds > 0U) {
@@ -1312,6 +1584,19 @@ int main(int argc, char** argv) {
                 status.mean_update_milliseconds =
                     static_cast<double>(profile.update_nanoseconds) /
                     static_cast<double>(profile.optimizer_updates) / 1.0e6;
+                const auto& moment_read = profile.events[static_cast<std::size_t>(
+                    agentari::profile::Event::optimizer_moment_read)];
+                const auto& moment_write = profile.events[static_cast<std::size_t>(
+                    agentari::profile::Event::optimizer_moment_write)];
+                const std::uint64_t optimizer_io_bytes =
+                    moment_read.bytes > std::numeric_limits<std::uint64_t>::max() -
+                                            moment_write.bytes
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : moment_read.bytes + moment_write.bytes;
+                status.optimizer_io_bytes_per_token = profile.training_tokens == 0U
+                    ? 0.0
+                    : static_cast<double>(optimizer_io_bytes) /
+                      static_cast<double>(profile.training_tokens);
             }
             if (options.profiling_enabled &&
                 !write_profile_report(options.run_directory / "profile.status", profile)) {
@@ -1338,6 +1623,11 @@ int main(int argc, char** argv) {
                 status.message = "saving periodic checkpoint";
                 (void)write_status(options.status_path, status);
                 model.save_checkpoint(options.checkpoint_path.string());
+                if (!update_model_manifest(options, status)) {
+                    append_log(options.log_path,
+                               "model metadata update failed for " +
+                                   options.model_manifest_path.string());
+                }
                 checkpoint_dirty = false;
                 append_log(options.log_path,
                            "checkpoint saved cycle=" + std::to_string(status.cycle));
@@ -1366,6 +1656,11 @@ int main(int argc, char** argv) {
             status.message = "saving final checkpoint";
             (void)write_status(options.status_path, status);
             model.save_checkpoint(options.checkpoint_path.string());
+            if (!update_model_manifest(options, status)) {
+                append_log(options.log_path,
+                           "model metadata update failed for " +
+                               options.model_manifest_path.string());
+            }
             checkpoint_dirty = false;
             append_log(options.log_path, "final checkpoint saved");
         }

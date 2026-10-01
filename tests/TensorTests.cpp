@@ -540,6 +540,11 @@ void streamed_adamw_matches_in_memory() {
                              1.0e-8F, 0.01F,
                              AdamW::StateStorage::streamed_fp32,
                              state_directory);
+    require(std::filesystem::is_regular_file(state_directory / "first-moments.fp32") &&
+                std::filesystem::is_regular_file(state_directory / "second-moments.fp32"),
+            "streamed AdamW did not create its contiguous moment files");
+    require(!std::filesystem::exists(state_directory / "first-moment-0.fp32"),
+            "streamed AdamW unexpectedly created per-parameter moment files");
 
     const std::vector<float> gradient{0.1F, -0.2F, 0.3F};
     for (std::size_t index = 0U; index < gradient.size(); ++index) {
@@ -582,6 +587,88 @@ void streamed_adamw_matches_in_memory() {
     }
     std::filesystem::remove_all(state_directory, cleanup_error);
     require(!cleanup_error, "could not clean streamed AdamW test state");
+}
+
+void streamed_bf16_adamw_uses_half_size_moment_banks() {
+    using namespace agentari::nn;
+    const std::filesystem::path state_directory =
+        std::filesystem::temp_directory_path() / "agentari-streamed-bf16-adamw-test";
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(state_directory, cleanup_error);
+    Tensor parameter({3U}, std::vector<float>{1.0F, -2.0F, 3.0F}, true);
+    AdamW optimizer({&parameter}, 1.0e-3F, 0.9F, 0.999F, 1.0e-8F, 0.01F,
+                    AdamW::StateStorage::streamed_bf16, state_directory);
+    require(std::filesystem::file_size(state_directory / "first-moments.bf16") ==
+                3U * sizeof(std::uint16_t),
+            "BF16 AdamW first moment bank was not half precision");
+    parameter.internal()->grad[0U] = 0.1F;
+    parameter.internal()->grad[1U] = -0.2F;
+    parameter.internal()->grad[2U] = 0.3F;
+    optimizer.step();
+    const std::vector<float> first = optimizer.first_moment_copy(0U);
+    const std::vector<float> second = optimizer.second_moment_copy(0U);
+    require(optimizer.update_count() == 1U && std::isfinite(parameter.values()[0U]) &&
+                std::isfinite(first[0U]) && std::isfinite(second[0U]) && second[0U] >= 0.0F,
+            "BF16 AdamW produced an invalid update");
+    std::filesystem::remove_all(state_directory, cleanup_error);
+    require(!cleanup_error, "could not clean streamed BF16 AdamW test state");
+}
+
+void streamed_adamw_failure_requires_checkpoint_reload() {
+    using namespace agentari::nn;
+    const auto run_case = [](const AdamW::FailureInjection injection,
+                             const bool expect_reload,
+                             const std::string& suffix) {
+        const std::filesystem::path state_directory =
+            std::filesystem::temp_directory_path() /
+            ("agentari-streamed-adamw-failure-" + suffix);
+        std::error_code cleanup_error;
+        std::filesystem::remove_all(state_directory, cleanup_error);
+
+        Tensor first({1U}, std::vector<float>{1.0F}, true);
+        Tensor second({1U}, std::vector<float>{-1.0F}, true);
+        AdamW optimizer({&first, &second}, 1.0e-3F, 0.9F, 0.999F,
+                        1.0e-8F, 0.01F, AdamW::StateStorage::streamed_fp32,
+                        state_directory);
+        first.internal()->grad[0U] = 0.25F;
+        second.internal()->grad[0U] = -0.5F;
+        optimizer.set_failure_injection_for_tests(injection);
+        bool failed = false;
+        try {
+            optimizer.step();
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        require(failed, "streamed AdamW failure injection did not fail");
+        require(optimizer.requires_reload() == expect_reload,
+                "streamed AdamW reload guard did not match mutation state");
+        if (expect_reload) {
+            bool blocked = false;
+            try {
+                optimizer.step();
+            } catch (const std::logic_error&) {
+                blocked = true;
+            }
+            require(blocked,
+                    "poisoned streamed AdamW accepted another training update");
+        }
+        std::filesystem::remove_all(state_directory, cleanup_error);
+        require(!cleanup_error, "could not clean streamed AdamW failure state");
+    };
+
+    // The first update-state read has not modified any parameters/moments.
+    // Mid-update reads and every update-state write occur after mutation
+    // begins and must fail-stop until a checkpoint reload.
+    run_case({AdamW::FailureInjectionPoint::streamed_update_read, 1U}, false,
+             "update-read-first");
+    run_case({AdamW::FailureInjectionPoint::streamed_update_read, 3U}, true,
+             "update-read-middle");
+    run_case({AdamW::FailureInjectionPoint::streamed_update_write, 1U}, true,
+             "update-write-first");
+    run_case({AdamW::FailureInjectionPoint::streamed_update_write, 3U}, true,
+             "update-write-middle");
+    run_case({AdamW::FailureInjectionPoint::streamed_update_write, 4U}, true,
+             "update-write-final");
 }
 
 void fused_gradient_clipping_matches_explicit_clipping() {
@@ -656,6 +743,8 @@ int main() {
         rejects_invalid_generation_sampling_settings();
         rejects_invalid_tensor_and_optimizer_edges();
         streamed_adamw_matches_in_memory();
+        streamed_bf16_adamw_uses_half_size_moment_banks();
+        streamed_adamw_failure_requires_checkpoint_reload();
         fused_gradient_clipping_matches_explicit_clipping();
         optional_vulkan_tensor_backend();
         std::cout << "agentari tensor tests passed\n";

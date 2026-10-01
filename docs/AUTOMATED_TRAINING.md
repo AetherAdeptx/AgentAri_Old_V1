@@ -78,26 +78,34 @@ priority, writes an inventory, and only creates the T7 ready marker after the
 training file count matches. If the T7 reports filesystem errors, repair it
 while unmounted before rerunning the sync command.
 
-The start command defaults to the approximately 700M `dense-700m-12k` profile, resumes the
+The start command defaults to the approximately 750M `dense-750m-16k` profile, resumes the
 checkpoint in that profile's own run directory (or an explicit
 `AGENTARI_TRAIN_CHECKPOINT`), samples continuously, and writes
 status/log files under the active storage root:
 
 ```text
-/var/mnt/T7-AI/GGUF/AgentAri-Data/TrainingRuns/dense-700m-12k/
+/var/mnt/T7-AI/GGUF/AgentAri-Data/TrainingRuns/dense-750m-16k/
 ```
 
 Stopping waits for a safe optimizer-update boundary. The checkpoint is kept,
 so running `agentari-train-start` again resumes training rather than resetting
 the model. For unattended background operation the launcher also defaults to
 `nice 19`, idle I/O priority (`ionice -c 3`), automatic workers (logical CPUs
-minus two), a 50% worker budget, four sequential 256-token micro-sequences per
-optimizer update, asynchronous one-sample prefetch, a checkpoint every 100
-cycles, and a one-second cycle
+minus two), a 90% worker budget, bounded 512-token windows for the 750M
+profile, asynchronous one-sample prefetch, a checkpoint every 100 cycles, and a one-second cycle
 pause. These reduce contention but
-are not a hard temperature or wattage limiter. Override them with explicit
+use a sensor-aware 75 C thermal pacing policy by default; this is not a hardware
+power or fan-control limit. Override it with explicit
 trainer arguments, or configure `AGENTARI_TRAIN_NICE`,
 `AGENTARI_TRAIN_IONICE_CLASS`, and the `AGENTARI_TRAIN_DEFAULT_*` variables.
+The governor polls Linux thermal and hwmon sensors between optimizer updates.
+It adds a bounded duty-cycle delay in the 70--75 C warm band and pauses at
+75 C until the maximum sensor falls below 70 C. Use
+`--max-temperature 70` to choose a cooler cap, or
+`--no-thermal-control` only when an external thermal controller is already in
+charge. If no readable sensor is exposed, the run records
+`thermal_state=sensor-unavailable` and continues without pretending that the
+limit is enforced.
 When present, the launcher also includes the clean `CuratedData/chat` view and
 prepared `AgenticData/**/agentic-train.txt` trajectories. The scheduler gives
 agentic examples their own bucket instead of letting two prepared files vanish
@@ -141,12 +149,20 @@ AgentAri storage and then the checked-in examples. Set
 `AGENTARI_TRAIN_REQUIRE_T7=1` only when you deliberately want strict T7-only
 behavior.
 
-Checkpoint V2 stores FP32 values as four-byte little-endian data and streams
-model/optimizer tensors during save and load. V1 checkpoints remain readable.
-For the dense profiles, checkpointing is intentionally periodic and always
-occurs again after a graceful stop rather than after every sample. A checkpoint
-stores model and optimizer state; it does not yet store a complete
-without-replacement corpus cursor.
+Checkpoint V3 stores FP32 values as four-byte little-endian data and streams
+model/optimizer tensors during save and load. It also binds AdamW and
+update-based schedule hyperparameters to the moment state and persists the
+lifetime training-token count for the checkpoint lineage. V1 and V2
+checkpoints remain readable; their lifetime-token count begins at zero when
+they are upgraded by a new save. For the dense profiles, checkpointing is
+intentionally periodic and always occurs again after a graceful stop rather
+than after every sample. A checkpoint stores model and optimizer state; it
+does not yet store a complete without-replacement corpus cursor.
+
+If streamed AdamW I/O fails after it has begun changing a parameter or moment,
+the live optimizer becomes fail-stop: training and checkpoint saves are blocked
+until a known-good checkpoint is loaded. This avoids silently continuing from
+a partially applied update.
 
 Each sampled Wikipedia block is also appended losslessly to
 `wikipedia-rag.bin` with its original archive path and decompressed byte offset.
@@ -161,3 +177,22 @@ exact latest-sample artifact is useful for debugging or reproduction. Pass
 `--profile` for cumulative hot-path counters and throughput fields in
 `trainer.status` plus the detailed `profile.status` report. See
 [`OPTIMIZATION.md`](OPTIMIZATION.md).
+### Performance storage layout
+
+Keep the corpus and durable checkpoints on the T7 or bulk drive, but keep the
+exact streamed AdamW moment files on the local NVMe drive.  The launcher now
+does this automatically when its local state filesystem has at least 12 GiB
+free.  Override it only when necessary:
+
+```bash
+AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY=/path/on/fast-storage agentari-train-start
+```
+
+The moment files are a recoverable cache: a normal checkpoint reload rebuilds
+them exactly.  They are not part of the source corpus and should not be copied
+into project archives.
+
+When an existing compatible checkpoint is found under
+`/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/`, the launcher preserves that
+run directory even if the T7 is currently mounted. This prevents an accidental
+fresh model; the T7 remains the preferred corpus source.

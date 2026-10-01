@@ -32,6 +32,48 @@ thread_local bool gradients_enabled_state = true;
 std::atomic<TensorBackend> selected_tensor_backend{TensorBackend::cpu};
 std::atomic<gpu::VulkanComputeBackend*> selected_vulkan_backend{nullptr};
 
+#if AGENTARI_HAS_OPENBLAS
+extern "C" {
+void cblas_sgemm(int layout, int transpose_left, int transpose_right,
+                 int rows, int columns, int inner, float alpha,
+                 const float* left, int left_stride,
+                 const float* right, int right_stride,
+                 float beta, float* output, int output_stride);
+void openblas_set_num_threads(int thread_count);
+}
+
+constexpr int cblas_row_major = 101;
+constexpr int cblas_no_transpose = 111;
+constexpr int cblas_transpose = 112;
+
+bool cblas_dimension_fits(const std::size_t value) noexcept {
+    return value <= static_cast<std::size_t>(std::numeric_limits<int>::max());
+}
+
+bool cblas_shape_fits(const std::size_t rows,
+                      const std::size_t inner,
+                      const std::size_t columns) noexcept {
+    return cblas_dimension_fits(rows) && cblas_dimension_fits(inner) &&
+           cblas_dimension_fits(columns);
+}
+
+void cblas_matmul(const float* left, const float* right, float* output,
+                  const std::size_t rows, const std::size_t inner,
+                  const std::size_t columns, const float beta = 0.0F,
+                  const int transpose_left = cblas_no_transpose,
+                  const int transpose_right = cblas_no_transpose) noexcept {
+    cblas_sgemm(cblas_row_major, transpose_left, transpose_right,
+                static_cast<int>(rows), static_cast<int>(columns), static_cast<int>(inner),
+                1.0F, left,
+                transpose_left == cblas_no_transpose ? static_cast<int>(inner)
+                                                     : static_cast<int>(rows),
+                right,
+                transpose_right == cblas_no_transpose ? static_cast<int>(columns)
+                                                      : static_cast<int>(inner),
+                beta, output, static_cast<int>(columns));
+}
+#endif
+
 #if defined(__x86_64__) || defined(__i386__)
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((target("avx2,fma")))
@@ -177,6 +219,74 @@ void tiled_matmul(const float* left, const float* right, float* output,
             }
         }
     }, parallel_config);
+}
+
+void cpu_matmul(const float* left, const float* right, float* output,
+                const std::size_t rows, const std::size_t inner,
+                const std::size_t columns, const float* bias = nullptr) {
+#if AGENTARI_HAS_OPENBLAS
+    if (cblas_shape_fits(rows, inner, columns)) {
+        cblas_matmul(left, right, output, rows, inner, columns);
+        if (bias != nullptr) {
+            parallel::Config bias_config;
+            bias_config.minimum_parallel_work = 16U;
+            parallel::parallel_for(0U, rows, [&](const std::size_t row) {
+                float* output_row = output + row * columns;
+                for (std::size_t column = 0U; column < columns; ++column) {
+                    output_row[column] += bias[column];
+                }
+            }, bias_config);
+        }
+        return;
+    }
+#endif
+    tiled_matmul(left, right, output, rows, inner, columns, bias);
+}
+
+void cpu_matmul_backward_input(const float* right,
+                               const float* output_gradient,
+                               float* input_gradient,
+                               const std::size_t rows, const std::size_t inner,
+                               const std::size_t columns) {
+#if AGENTARI_HAS_OPENBLAS
+    if (cblas_shape_fits(rows, inner, columns)) {
+        cblas_matmul(output_gradient, right, input_gradient, rows, columns, inner,
+                     1.0F, cblas_no_transpose, cblas_transpose);
+        return;
+    }
+#endif
+    parallel::Config gradient_config;
+    gradient_config.minimum_parallel_work = 64U;
+    parallel::parallel_for(0U, rows, [&](const std::size_t row) {
+        const float* gradient_row = output_gradient + row * columns;
+        for (std::size_t index = 0U; index < inner; ++index) {
+            input_gradient[row * inner + index] += dot_product(
+                gradient_row, right + index * columns, columns);
+        }
+    }, gradient_config);
+}
+
+void cpu_matmul_backward_weight(const float* left,
+                                const float* output_gradient,
+                                float* weight_gradient,
+                                const std::size_t rows, const std::size_t inner,
+                                const std::size_t columns) {
+#if AGENTARI_HAS_OPENBLAS
+    if (cblas_shape_fits(rows, inner, columns)) {
+        cblas_matmul(left, output_gradient, weight_gradient, inner, rows, columns,
+                     1.0F, cblas_transpose, cblas_no_transpose);
+        return;
+    }
+#endif
+    parallel::Config gradient_config;
+    gradient_config.minimum_parallel_work = 64U;
+    parallel::parallel_for(0U, inner, [&](const std::size_t index) {
+        float* gradient_row = weight_gradient + index * columns;
+        for (std::size_t row = 0U; row < rows; ++row) {
+            scaled_add(gradient_row, output_gradient + row * columns,
+                       left[row * inner + index], columns);
+        }
+    }, gradient_config);
 }
 
 std::size_t element_count(const Shape& shape) {
@@ -460,6 +570,25 @@ void set_tensor_backend(TensorBackend backend,
 
 TensorBackend tensor_backend() noexcept {
     return selected_tensor_backend.load(std::memory_order_acquire);
+}
+
+void set_cpu_blas_thread_count(const std::size_t thread_count) noexcept {
+#if AGENTARI_HAS_OPENBLAS
+    const std::size_t bounded = std::clamp(
+        thread_count, std::size_t{1U},
+        static_cast<std::size_t>(std::numeric_limits<int>::max()));
+    openblas_set_num_threads(static_cast<int>(bounded));
+#else
+    (void)thread_count;
+#endif
+}
+
+bool cpu_blas_available() noexcept {
+#if AGENTARI_HAS_OPENBLAS
+    return true;
+#else
+    return false;
+#endif
 }
 
 NoGradGuard::NoGradGuard()
@@ -914,8 +1043,8 @@ Tensor matmul(const Tensor& left, const Tensor& right) {
         }
     }
     if (!used_vulkan) {
-        tiled_matmul(left.values().data(), right.values().data(), output_data.data(),
-                     rows, inner, columns);
+        cpu_matmul(left.values().data(), right.values().data(), output_data.data(),
+                   rows, inner, columns);
     }
 
     Tensor output(Shape{rows, columns}, std::move(output_data), should_track(left, right), false);
@@ -928,31 +1057,16 @@ Tensor matmul(const Tensor& left, const Tensor& right) {
                     if (result == nullptr) {
                         return;
                     }
-                    parallel::Config gradient_config;
-                    gradient_config.minimum_parallel_work = 64U;
                     if (left_impl->requires_grad) {
                         profile::Scope input_profile(profile::Event::matmul_backward_input);
-                        parallel::parallel_for(0U, rows, [&](std::size_t row) {
-                            const float* output_gradient =
-                                result->grad.data() + row * columns;
-                            for (std::size_t index = 0U; index < inner; ++index) {
-                                const float amount = dot_product(
-                                    output_gradient,
-                                    right_impl->data.data() + index * columns, columns);
-                            left_impl->grad[row * inner + index] += amount;
-                            }
-                        }, gradient_config);
+                        cpu_matmul_backward_input(right_impl->data.data(), result->grad.data(),
+                                                  left_impl->grad.data(), rows, inner, columns);
                     }
                     if (right_impl->requires_grad) {
                         profile::Scope weight_profile(profile::Event::matmul_backward_weight);
-                        parallel::parallel_for(0U, inner, [&](std::size_t index) {
-                            float* right_gradient = right_impl->grad.data() + index * columns;
-                            for (std::size_t row = 0U; row < rows; ++row) {
-                                scaled_add(right_gradient,
-                                           result->grad.data() + row * columns,
-                                           left_impl->data[row * inner + index], columns);
-                            }
-                        }, gradient_config);
+                        cpu_matmul_backward_weight(left_impl->data.data(), result->grad.data(),
+                                                   right_impl->grad.data(), rows, inner,
+                                                   columns);
                     }
                 });
     return output;
@@ -997,8 +1111,8 @@ Tensor linear_with_bias(const Tensor& input,
             }
         }, bias_config);
     } else {
-        tiled_matmul(input.values().data(), weight.values().data(), output_data.data(),
-                     rows, inner, columns, bias.values().data());
+        cpu_matmul(input.values().data(), weight.values().data(), output_data.data(),
+                   rows, inner, columns, bias.values().data());
     }
 
     Tensor output(Shape{rows, columns}, std::move(output_data),
@@ -1014,30 +1128,19 @@ Tensor linear_with_bias(const Tensor& input,
         if (result == nullptr) {
             return;
         }
-        parallel::Config gradient_config;
-        gradient_config.minimum_parallel_work = 64U;
         if (input_impl->requires_grad) {
             profile::Scope input_profile(profile::Event::matmul_backward_input);
-            parallel::parallel_for(0U, rows, [&](const std::size_t row) {
-                const float* output_gradient = result->grad.data() + row * columns;
-                for (std::size_t index = 0U; index < inner; ++index) {
-                    input_impl->grad[row * inner + index] += dot_product(
-                        output_gradient, weight_impl->data.data() + index * columns,
-                        columns);
-                }
-            }, gradient_config);
+            cpu_matmul_backward_input(weight_impl->data.data(), result->grad.data(),
+                                      input_impl->grad.data(), rows, inner, columns);
         }
         if (weight_impl->requires_grad) {
             profile::Scope weight_profile(profile::Event::matmul_backward_weight);
-            parallel::parallel_for(0U, inner, [&](const std::size_t index) {
-                float* weight_gradient = weight_impl->grad.data() + index * columns;
-                for (std::size_t row = 0U; row < rows; ++row) {
-                    scaled_add(weight_gradient, result->grad.data() + row * columns,
-                               input_impl->data[row * inner + index], columns);
-                }
-            }, gradient_config);
+            cpu_matmul_backward_weight(input_impl->data.data(), result->grad.data(),
+                                       weight_impl->grad.data(), rows, inner, columns);
         }
         if (bias_impl->requires_grad) {
+            parallel::Config gradient_config;
+            gradient_config.minimum_parallel_work = 64U;
             parallel::parallel_for(0U, columns, [&](const std::size_t column) {
                 float gradient = 0.0F;
                 for (std::size_t row = 0U; row < rows; ++row) {

@@ -42,8 +42,10 @@ samples bounded decompressed windows from it; it does not need an expanded copy.
 windows from the mechanical-drive corpus, resumes the newest checkpoint, and
 writes an atomic checkpoint after each cycle. The default worker setting (`0`)
 uses usable logical CPUs minus two. Lower `--max-cpu-usage` if you want more
-headroom while chatting. Add `--cycle-delay-ms 500` for a cooler, quieter
-background pass.
+headroom while chatting. It also uses a 75 C sensor-aware thermal governor;
+`--max-temperature 70` selects a cooler cap and `--no-thermal-control`
+disables this process-local pacing. Add `--cycle-delay-ms 500` for a cooler,
+quieter background pass.
 
 Open another terminal for interaction:
 
@@ -69,18 +71,24 @@ agentari-train-stop
 agentari-train-status
 ```
 
-The checkpoint and logs are under:
+The active checkpoint, streamed optimizer state, and logs are under the
+internal SSD:
 
 ```text
-/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/
+/var/home/Ari/Codex/AI/Projects/AgentAri/data/local-state/AgentAri/TrainingRuns/
 ```
+
+The large corpus remains on mechanical storage at
+`/var/mnt/Storage/AI-Data/AgentAri/TrainingData/`. Benchmark results are
+separate and rotate under
+`/var/mnt/Storage/AI-Data/AgentAri/Benchmarks/`; only two run folders are kept.
 
 Training is resumable. Do not delete the newest `.checkpoint` while a trainer
 is running. The transient sampled window is removed after a clean stop, while
 the status and log files remain for inspection.
 
 This build is deliberately honest about capability. The active launcher
-profile is the approximately 700M `dense-700m-12k` byte Transformer, while
+profile is the approximately 750M `dense-750m-16k` byte Transformer, while
 smaller profiles remain available for development and smoke tests. Its
 architecture includes GQA, RoPE, RMSNorm, SwiGLU, AdamW, activation
 checkpointing, and a KV cache; the trainer still uses short bounded
