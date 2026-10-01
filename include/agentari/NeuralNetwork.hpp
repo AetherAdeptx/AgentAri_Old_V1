@@ -310,13 +310,16 @@ private:
     // per parameter.  It preserves the exact values while avoiding nearly a
     // thousand open/flush cycles for large transformer updates.
     std::vector<std::uint64_t> streamed_moment_offsets_;
-    mutable std::fstream first_moment_stream_;
-    mutable std::fstream second_moment_stream_;
     // Explicit per-file buffering turns many parameter-shard reads/writes
     // into larger sequential I/O operations. This costs only 2 MiB and keeps
     // streamed optimizer state off the main model-memory budget.
+    // These buffers must be declared before the streams: pubsetbuf() makes
+    // each stream reference the vector storage, and C++ destroys members in
+    // reverse declaration order.
     std::vector<char> first_moment_io_buffer_;
     std::vector<char> second_moment_io_buffer_;
+    mutable std::fstream first_moment_stream_;
+    mutable std::fstream second_moment_stream_;
     // Reused one-parameter shards prevent allocator churn on every streamed
     // AdamW update. Their capacity is bounded by the largest parameter tensor.
     mutable std::vector<float> streamed_first_scratch_;
