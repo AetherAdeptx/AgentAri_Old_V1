@@ -21,6 +21,18 @@ those are operating-system components and are not safely portable as a single
 static binary across different Linux distributions. A truly fully static build
 also requires compatible static libc, libstdc++, and compiler-runtime archives.
 
+CUDA/cuBLAS and OpenCL are optional and are disabled by the offline helper.
+The same fallback can be selected manually when accelerator toolkits are
+installed but should not be linked into a portable bundle:
+
+```sh
+cmake -S . -B build-offline-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DAGENTARI_ENABLE_VULKAN=OFF -DAGENTARI_ENABLE_CUDA=OFF \
+  -DAGENTARI_ENABLE_OPENCL=OFF \
+  -DAGENTARI_ENABLE_OPENBLAS=OFF
+cmake --build build-offline-cpu --parallel
+```
+
 Offline source bundles also include the current Release AgentAri executables and
 the project static archives under `offline-runtime/release/` when those artifacts
 exist at bundle time. They are convenient for same-family Linux systems, but

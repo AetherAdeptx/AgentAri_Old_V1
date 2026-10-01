@@ -43,8 +43,9 @@ test performs one bounded update only; it is not a training result.
 The model path is modern by default for this scale: pre-norm RMSNorm, RoPE,
 grouped-query attention, SwiGLU, tied input/output embeddings, causal masking,
 and KV-cache generation. The CPU FP32 implementation is the correctness
-reference. Vulkan and later ARM/NEON/CUDA backends should be added as tested
-kernel replacements, not as required dependencies.
+reference. Vulkan, OpenCL, and CUDA remain optional kernel replacements, not
+required dependencies; accelerator paths must be measured and validated
+against the CPU result before a training run relies on them.
 
 The byte-model chat path uses temperature, top-k, nucleus (top-p) sampling,
 and a repetition penalty. These improve decoding behavior without changing the

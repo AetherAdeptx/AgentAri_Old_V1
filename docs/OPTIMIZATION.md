@@ -67,6 +67,84 @@ explicit `--openblas-workers N` selects the BLAS thread count for a controlled
 tuning run. This is independent of the AgentAri worker-pool `--workers N`
 setting.
 
+## Optimizer residency and accumulation
+
+The trainer exposes three AdamW residency policies through the launcher:
+
+- `AGENTARI_TRAIN_OPTIMIZER_MODE=ram` keeps both exact FP32 moment banks in
+  system memory and avoids optimizer-state disk traffic.
+- `AGENTARI_TRAIN_OPTIMIZER_MODE=streamed` keeps exact FP32 moments in the
+  run's optimizer-state directory. This is the low-RAM fallback and remains
+  lossless.
+- `AGENTARI_TRAIN_OPTIMIZER_MODE=bf16` streams quantized moments. It is an
+  explicit lossy experiment and is not selected by the default `auto` policy.
+
+The launcher now defaults to `ram` so normal long runs do not rewrite optimizer
+state to an SSD. `auto` remains available when a host-specific safety threshold
+is desired; otherwise large profiles use streamed FP32 state. Override the
+threshold with `AGENTARI_TRAIN_RAM_OPTIMIZER_MIN_GIB`.
+The old `AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE=1` switch remains supported.
+
+`--batch-size N` and its clearer alias `--gradient-accumulation N` process N
+windows before one AdamW update. Gradients are averaged in FP32, then clipped
+and applied once, so the effective learned sample grows while optimizer work
+and streamed moment sweeps occur less often. The baseline remains unchanged at
+the existing profile batch size; this is an explicit experiment rather than a
+silent behavior change. Run manifests record both fields.
+
+The normal launcher disables cycle-count checkpoints and saves a checkpoint
+every 10,800 seconds (three hours), plus one on a graceful stop. It places
+live status, logs, profiling output, sample snapshots, cursors, and temporary
+RAG data in `/dev/shm`, while the corpus remains read-only external storage
+and only the durable checkpoint is written persistently. Override with
+`AGENTARI_TRAIN_DEFAULT_CHECKPOINT_SECONDS`, `--checkpoint-interval-seconds`,
+or `--checkpoint-every-cycles`.
+
+The trainer log is a tail-preserving 1 MiB ring-style file. Background stdout
+capture defaults to `/dev/null`; enable temporary diagnostic capture with
+`AGENTARI_TRAIN_CAPTURE_STDOUT=1` when investigating a startup failure.
+Temporary Wikipedia RAG is capped at 64 MiB and is discarded with the tmpfs
+run directory.
+
+## Optional accelerator backends
+
+When the CUDA toolkit and cuBLAS are available at configure time, the Release
+build includes `agentari-kernels-cuda`. Select it explicitly with
+`--tensor-backend cuda`, or set `AGENTARI_TRAIN_TENSOR_BACKEND=cuda`. The
+backend maps FP32 forward GEMM plus the two autograd backward GEMMs to cuBLAS
+and keeps reusable device scratch allocations between calls. Frequently reused
+right-hand parameter matrices may stay in a bounded least-recently-used VRAM
+cache. AdamW and checkpoint loading explicitly invalidate a cached host
+parameter after mutation, so its next operation refreshes the device copy.
+
+CUDA transfers use a non-blocking stream and two pinned host staging slots.
+The tensor graph still synchronizes before a host-visible result, so this is
+safe reusable/double-buffer-ready plumbing rather than a claim of overlap
+across the entire graph. CUDA custom kernels cover equal-shape elementwise
+operations, RMSNorm, SwiGLU, RoPE, and inference-only attention; training
+attention keeps the exact CPU backward path until a separately validated GPU
+backward kernel exists. Unsupported or failed device work falls back to CPU.
+
+The model graph is not entirely GPU-resident: host-owned tensor storage,
+activations, and autograd gradients remain the source of truth. Reusable CUDA
+workspace and parameter caching reduce repeated allocation and weight copies,
+but do not change model precision, optimizer behavior, or checkpoint format.
+CPU/OpenBLAS remains the default for the 750M baseline until a measured run
+proves an accelerator helps. `--tensor-backend auto` tries CUDA, then Vulkan,
+then OpenCL; use `cpu` for a strict portable/reference run. Disable CUDA
+discovery with `-DAGENTARI_ENABLE_CUDA=OFF`.
+
+`agentari-kernels-opencl` is an optional OpenCL 1.2 fallback. It exposes
+portable FP32 matmul and elementwise kernels on compatible devices. It does
+not share CUDA's residency cache and is selected only after CUDA and Vulkan
+fail to initialize. Disable it with `-DAGENTARI_ENABLE_OPENCL=OFF` when
+building an intentionally CPU-only bundle.
+
+The pure C++ CPU GEMM and OpenBLAS implementation remain the correctness
+reference. A future GPU-resident autograd graph, attention backward, and
+cross-operation event scheduling should be added behind this boundary, one
+measured operation at a time.
+
 `agentari-benchmark --iterations 3` emits machine-readable JSON for compact
 GEMM, attention, RMSNorm, and RoPE kernels. Keep the JSON when comparing code
 changes; a microbenchmark improvement is not sufficient unless the profiled

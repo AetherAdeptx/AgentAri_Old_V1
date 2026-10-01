@@ -81,10 +81,11 @@ while unmounted before rerunning the sync command.
 The start command defaults to the approximately 750M `dense-750m-16k` profile, resumes the
 checkpoint in that profile's own run directory (or an explicit
 `AGENTARI_TRAIN_CHECKPOINT`), samples continuously, and writes
-status/log files under the active storage root:
+volatile status/log files under the tmpfs run root, with the durable checkpoint
+under external AgentAri storage:
 
 ```text
-/var/mnt/T7-AI/GGUF/AgentAri-Data/TrainingRuns/dense-750m-16k/
+/dev/shm/agentari-$UID/dense-750m-16k-512/
 ```
 
 Stopping waits for a safe optimizer-update boundary. The checkpoint is kept,
@@ -92,7 +93,7 @@ so running `agentari-train-start` again resumes training rather than resetting
 the model. For unattended background operation the launcher also defaults to
 `nice 19`, idle I/O priority (`ionice -c 3`), automatic workers (logical CPUs
 minus two), a 90% worker budget, bounded 512-token windows for the 750M
-profile, asynchronous one-sample prefetch, a checkpoint every 100 cycles, and a one-second cycle
+profile, asynchronous one-sample prefetch, a checkpoint every three hours, and a one-second cycle
 pause. These reduce contention but
 use a sensor-aware 75 C thermal pacing policy by default; this is not a hardware
 power or fan-control limit. Override it with explicit
@@ -117,7 +118,7 @@ through the start command:
 
 ```bash
 agentari-train-start --sample-bytes 256 --updates-per-cycle 1 \
-  --checkpoint-every-cycles 100 \
+  --checkpoint-interval-seconds 10800 \
   --workers 0 --max-cpu-usage 85
 agentari-train-status
 ```
@@ -138,7 +139,8 @@ agentari-train-start --seed 424242 --evaluation-every-cycles 100
 
 The `agentari-train-512` and `agentari-512` aliases select the dedicated
 750M model shape with a 512-token training window. Training data is read from
-the T7 while model and runtime state are kept on the internal SSD.
+external storage while transient model-run files use tmpfs and only periodic
+checkpoints are kept durably.
 
 Useful environment overrides are `AGENTARI_TRAIN_CORPUS_ROOT`,
 `AGENTARI_TRAIN_RUN_ROOT`, `AGENTARI_TRAIN_CHECKPOINT`,

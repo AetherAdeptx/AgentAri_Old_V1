@@ -8,11 +8,12 @@ AGENTARI_T7_PRIMARY_ROOT="${AGENTARI_T7_PRIMARY_ROOT:-/var/mnt/T7-AI/AgentAri}"
 AGENTARI_TRAIN_CONTROL_ROOT="${AGENTARI_TRAIN_CONTROL_ROOT:-$AGENTARI_PROJECT_ROOT/data/training-control}"
 AGENTARI_ACTIVE_RUN_FILE="$AGENTARI_TRAIN_CONTROL_ROOT/active-run.env"
 AGENTARI_PERSISTENCE_CONFIG="${AGENTARI_PERSISTENCE_CONFIG:-$AGENTARI_PROJECT_ROOT/data/persistence.cfg}"
-# Keep high-churn model state on the internal SSD.  AGENTARI_STORAGE_ROOT is
-# reserved for the external corpus/source tree.
+# Training's high-churn runtime files belong in tmpfs. Persistent storage is
+# reserved for the corpus and infrequent durable checkpoints.
 AGENTARI_INTERNAL_STORAGE_ROOT="${AGENTARI_INTERNAL_STORAGE_ROOT:-$AGENTARI_PROJECT_ROOT/data/local-state/AgentAri}"
 AGENTARI_LOCAL_STATE_ROOT="${AGENTARI_LOCAL_STATE_ROOT:-$AGENTARI_INTERNAL_STORAGE_ROOT}"
 AGENTARI_LOCAL_RUN_ROOT="${AGENTARI_LOCAL_RUN_ROOT:-$AGENTARI_INTERNAL_STORAGE_ROOT/TrainingRuns}"
+AGENTARI_TRAIN_RUNTIME_ROOT="${AGENTARI_TRAIN_RUNTIME_ROOT:-/dev/shm/agentari-${UID:-0}}"
 
 if [[ ! -r "$AGENTARI_PERSISTENCE_CONFIG" && -n "${HOME:-}" &&
       -r "$HOME/data/persistence.cfg" ]]; then
@@ -120,26 +121,27 @@ AGENTARI_PERSISTED_LAYER_COUNT="$(agentari_persistence_value layers || true)"
 AGENTARI_PERSISTED_MODEL_WIDTH="$(agentari_persistence_value model_width || true)"
 AGENTARI_PERSISTED_FEED_FORWARD="$(agentari_persistence_value feed_forward_dimension || true)"
 AGENTARI_PERSISTED_CUSTOM_RATIO="$(agentari_persistence_value custom_neuron_ratio_percent || true)"
-# A mounted T7/mechanical drive is for corpus data only.  An explicit run root
-# still wins for migrations and experiments, but normal launches always keep
-# checkpoints, logs, manifests, and other run state on the internal SSD.
-if [[ -z "${AGENTARI_TRAIN_RUN_ROOT:-}" ]]; then
-    AGENTARI_LOCAL_RUN_NAME="$AGENTARI_TRAIN_PROFILE"
-    if [[ "$AGENTARI_TRAIN_PROFILE" == "dense-750m-16k" ]]; then
-        AGENTARI_LOCAL_RUN_NAME+="-512"
-    fi
-    AGENTARI_TRAIN_RUN_ROOT="$AGENTARI_LOCAL_RUN_ROOT/$AGENTARI_LOCAL_RUN_NAME"
+# An explicit run root still wins for migrations and experiments. Normal runs
+# instead keep logs, status, sample snapshots, cursors, profiler reports, and
+# temporary RAG data in tmpfs. Only the resume checkpoint is durable.
+AGENTARI_RUN_NAME="$AGENTARI_TRAIN_PROFILE"
+if [[ "$AGENTARI_TRAIN_PROFILE" == "dense-750m-16k" ]]; then
+    AGENTARI_RUN_NAME+="-512"
 fi
-# The corpus and durable checkpoints can live on external/large storage, but
-# streamed AdamW moments are touched several times per optimizer step.  Keep
-# that hot exact-FP32 state on local fast storage when it has enough room;
-# this avoids turning large-model training into a mechanical-drive benchmark.
-# An explicit AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY always wins.
+if [[ -z "${AGENTARI_TRAIN_RUN_ROOT:-}" ]]; then
+    AGENTARI_TRAIN_RUN_ROOT="$AGENTARI_TRAIN_RUNTIME_ROOT/$AGENTARI_RUN_NAME"
+fi
+# A durable root is intentionally separate from the tmpfs run directory. On
+# normal external-storage setups it is the same drive as the corpus; callers
+# can override it for a different long-lived checkpoint location.
+AGENTARI_TRAIN_DURABLE_ROOT="${AGENTARI_TRAIN_DURABLE_ROOT:-$AGENTARI_STORAGE_ROOT/TrainingRuns}"
+AGENTARI_TRAIN_DURABLE_RUN_ROOT="${AGENTARI_TRAIN_DURABLE_ROOT}/$AGENTARI_RUN_NAME"
+# Streamed AdamW is opt-in. Keep its candidate path only for an explicit
+# streamed-mode request, without creating an unused SSD directory in RAM mode.
 if [[ -z "${AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY:-}" ]]; then
     AGENTARI_LOCAL_OPTIMIZER_CANDIDATE="$AGENTARI_LOCAL_STATE_ROOT/optimizer-state/$AGENTARI_TRAIN_PROFILE"
-    mkdir -p -- "$AGENTARI_LOCAL_OPTIMIZER_CANDIDATE" 2>/dev/null || true
-    if command -v df >/dev/null 2>&1; then
-        AGENTARI_LOCAL_FREE_KIB="$(df -Pk -- "$AGENTARI_LOCAL_OPTIMIZER_CANDIDATE" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+    if [[ -d "$AGENTARI_LOCAL_STATE_ROOT" ]] && command -v df >/dev/null 2>&1; then
+        AGENTARI_LOCAL_FREE_KIB="$(df -Pk -- "$AGENTARI_LOCAL_STATE_ROOT" 2>/dev/null | awk 'NR == 2 { print $4 }')"
         # 12 GiB leaves room for a 1B-class exact FP32 moment bank plus normal
         # filesystem headroom.  Smaller systems retain the existing fallback.
         if [[ "$AGENTARI_LOCAL_FREE_KIB" =~ ^[0-9]+$ ]] &&

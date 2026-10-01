@@ -1590,7 +1590,9 @@ bool WordPredictor::load_checkpoint(const std::string& path, std::string& error)
         return false;
     }
     for (std::size_t index = 0U; index < parameters.size(); ++index) {
+        nn::release_tensor_data(parameters[index]->values().data());
         parameters[index]->mutable_values() = std::move(parameter_values[index]);
+        nn::notify_tensor_data_modified(parameters[index]->values().data());
         parameters[index]->zero_grad();
     }
     training_steps_ = static_cast<std::size_t>(training_steps);

@@ -1,3 +1,5 @@
+#include "agentari/CudaBackend.hpp"
+#include "agentari/OpenClBackend.hpp"
 #include "agentari/VulkanBackend.hpp"
 #include "agentari/HybridMemory.hpp"
 
@@ -34,6 +36,22 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("dimension is too large");
         }
         agentari::gpu::VulkanComputeBackend backend;
+        agentari::gpu::CudaComputeBackend cuda_backend;
+        agentari::gpu::OpenClComputeBackend opencl_backend;
+        std::cout << "AgentAri CUDA probe: available="
+                  << (cuda_backend.available() ? "yes" : "no")
+                  << " device=" << (cuda_backend.device_name().empty()
+                                           ? cuda_backend.error()
+                                           : cuda_backend.device_name())
+                  << " global_memory_mib="
+                  << cuda_backend.global_memory_bytes() / (1024U * 1024U) << '\n';
+        std::cout << "AgentAri OpenCL probe: available="
+                  << (opencl_backend.available() ? "yes" : "no")
+                  << " device=" << (opencl_backend.device_name().empty()
+                                             ? opencl_backend.error()
+                                             : opencl_backend.device_name())
+                  << " global_memory_mib="
+                  << opencl_backend.global_memory_bytes() / (1024U * 1024U) << '\n';
         if (!backend.available()) {
             std::cerr << "Vulkan unavailable: " << backend.error() << '\n';
             return 2;

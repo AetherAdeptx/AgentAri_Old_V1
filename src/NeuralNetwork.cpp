@@ -1097,6 +1097,7 @@ void AdamW::step(const float gradient_scale) {
             const auto& gradient = parameter.grad_values();
             auto& first = first_moment_[parameter_index];
             auto& second = second_moment_[parameter_index];
+            std::vector<float>& values = parameter.mutable_values();
             for (std::size_t value_index = 0U; value_index < parameter.numel(); ++value_index) {
                 const float gradient_value = gradient[value_index] * gradient_scale;
                 first[value_index] = beta1_ * first[value_index] +
@@ -1106,9 +1107,10 @@ void AdamW::step(const float gradient_scale) {
                 const float first_hat = first[value_index] / first_correction;
                 const float second_hat = second[value_index] / second_correction;
                 const float adaptive_update = first_hat / (std::sqrt(second_hat) + epsilon_);
-                parameter.mutable_values()[value_index] *= decay_factor;
-                parameter.mutable_values()[value_index] -= learning_rate_ * adaptive_update;
+                values[value_index] *= decay_factor;
+                values[value_index] -= learning_rate_ * adaptive_update;
             }
+            notify_tensor_data_modified(values.data());
         }, parallel_config);
         update_count_ = next_update_count;
     } catch (...) {
@@ -1169,6 +1171,7 @@ void AdamW::step_streamed(const float gradient_scale) {
                 throw std::runtime_error("AdamW parameter, gradient, or moment sizes disagree");
             }
             mutation_started = true;
+            std::vector<float>& values = parameter.mutable_values();
             parallel::parallel_for(0U, parameter.numel(), [&](const std::size_t value_index) {
                 const float gradient_value = gradient[value_index] * gradient_scale;
                 const float current = parameter.values()[value_index];
@@ -1189,8 +1192,9 @@ void AdamW::step_streamed(const float gradient_scale) {
                     !std::isfinite(adaptive_update) || !std::isfinite(next_value)) {
                     throw std::runtime_error("AdamW update became non-finite");
                 }
-                parameter.mutable_values()[value_index] = next_value;
+                values[value_index] = next_value;
             }, value_parallel_config);
+            notify_tensor_data_modified(values.data());
             maybe_inject_failure(FailureInjectionPoint::streamed_update_write);
             write_streamed_moment(parameter_index, false, first);
             maybe_inject_failure(FailureInjectionPoint::streamed_update_write);

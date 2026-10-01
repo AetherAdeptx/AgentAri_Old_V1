@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=agentari-train-common
 source "$SCRIPT_DIRECTORY/agentari-train-common"
 
@@ -16,7 +16,8 @@ agentari-trainer; common options include --updates-per-cycle, --workers,
 Environment overrides:
   AGENTARI_PROJECT_ROOT       Project containing the built trainer
   AGENTARI_TRAIN_CORPUS_ROOT  Recursive training corpus
-  AGENTARI_TRAIN_RUN_ROOT     Checkpoint, status, and log directory
+  AGENTARI_TRAIN_RUN_ROOT     Volatile tmpfs run directory for status and logs
+  AGENTARI_TRAIN_DURABLE_ROOT Persistent directory for periodic checkpoints
   AGENTARI_TRAIN_CHECKPOINT   Explicit checkpoint to resume/write
   AGENTARI_TRAIN_PROFILE      Profile; defaults to dense-750m-16k
   AGENTARI_TRAIN_OPTIMIZER_STATE_DIRECTORY
@@ -36,10 +37,14 @@ Environment overrides:
   AGENTARI_TRAIN_DEFAULT_WINDOW_STRIDE     Defaults to 256
   AGENTARI_TRAIN_DEFAULT_BATCH_SIZE        Defaults to 4
   AGENTARI_TRAIN_DEFAULT_UPDATES_PER_CYCLE Defaults to 1
-  AGENTARI_TRAIN_DEFAULT_CHECKPOINT_CYCLES Defaults to 100
+  AGENTARI_TRAIN_DEFAULT_CHECKPOINT_CYCLES Defaults to 0 (disabled)
+  AGENTARI_TRAIN_DEFAULT_CHECKPOINT_SECONDS Defaults to 10800 (three hours)
   AGENTARI_TRAIN_DEFAULT_CYCLE_DELAY_MS Defaults to 1000
   AGENTARI_TRAIN_ENABLE_PROFILING  1 records hot-path throughput counters (default: 1)
+  AGENTARI_TRAIN_CAPTURE_STDOUT    1 keeps a temporary stdout capture (default: 0)
   AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE 1 enables exact FP32 streamed AdamW moments
+  AGENTARI_TRAIN_OPTIMIZER_MODE    ram, auto, streamed, or bf16 (default ram)
+  AGENTARI_TRAIN_TENSOR_BACKEND     cpu, cuda, vulkan, opencl, or auto (default cpu)
   AGENTARI_TRAIN_MODEL_MANIFEST  Creator model.cfg to update with pass/checkpoint metadata
   AGENTARI_TRAIN_INCLUDE_CURATED  1 includes the T7 curated chat view (default)
   AGENTARI_TRAIN_INCLUDE_AGENTIC  1 includes prepared Hermes trajectories (default)
@@ -76,7 +81,7 @@ if [[ "${AGENTARI_TRAIN_REQUIRE_T7:-0}" == "1" && "$AGENTARI_STORAGE_ROOT" != /v
     exit 1
 fi
 
-mkdir -p "$AGENTARI_TRAIN_RUN_ROOT"
+mkdir -p "$AGENTARI_TRAIN_RUN_ROOT" "$AGENTARI_TRAIN_DURABLE_RUN_ROOT"
 if [[ -f "$AGENTARI_TRAIN_PID_FILE" ]]; then
     rm -f "$AGENTARI_TRAIN_PID_FILE"
 fi
@@ -91,7 +96,7 @@ fi
 # A profile's checkpoint shape must match exactly. Do not silently choose the
 # newest checkpoint from a different experiment; resume an external one only
 # when the caller explicitly supplies AGENTARI_TRAIN_CHECKPOINT.
-AGENTARI_CHECKPOINT="${AGENTARI_TRAIN_CHECKPOINT:-${AGENTARI_PERSISTED_CHECKPOINT:-$AGENTARI_TRAIN_RUN_ROOT/byte-transformer-automated.checkpoint}}"
+AGENTARI_CHECKPOINT="${AGENTARI_TRAIN_CHECKPOINT:-${AGENTARI_PERSISTED_CHECKPOINT:-$AGENTARI_TRAIN_DURABLE_RUN_ROOT/byte-transformer-automated.checkpoint}}"
 
 AGENTARI_COMMAND=(
     "$AGENTARI_TRAINER"
@@ -144,20 +149,65 @@ else
     AGENTARI_COMMAND+=(--thermal-control)
 fi
 
-# The large 750M profile otherwise keeps both multi-gigabyte AdamW moment
-# banks resident. Stream exact FP32 moment banks by default. This avoids the
-# whole-state BF16-to-FP32 conversion passes that can be slower than local SSD
-# I/O on CPU-only systems. BF16 remains an explicit experimental flag.
-# Set AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE=0 or pass --in-memory-optimizer
-# to override this behavior.
+# Choose optimizer residency from an explicit mode or a conservative RAM
+# policy. A 750M FP32 model needs roughly 11 GiB for weights, gradients, and
+# both Adam banks before activations and the desktop are counted, so a 24 GiB
+# host is the first default tier where RAM residency is considered safe. The
+# exact FP32 streamed path remains the fallback for smaller machines.
 AGENTARI_DEFAULTS_TO_STREAMED_OPTIMIZER=0
-if [[ "${AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE:-auto}" == "1" ||
-      ( "${AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE:-auto}" == "auto" &&
-        ( "$AGENTARI_TRAIN_PROFILE" == "dense-700m-12k" ||
-          "$AGENTARI_TRAIN_PROFILE" == "dense-750m-16k" ) ) ]]; then
+AGENTARI_OPTIMIZER_MODE="${AGENTARI_TRAIN_OPTIMIZER_MODE:-ram}"
+if [[ "${AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE:-auto}" == "1" ]]; then
+    AGENTARI_OPTIMIZER_MODE=streamed
+elif [[ "${AGENTARI_TRAIN_STREAM_OPTIMIZER_STATE:-auto}" == "0" &&
+        -z "${AGENTARI_TRAIN_OPTIMIZER_MODE:-}" ]]; then
+    AGENTARI_OPTIMIZER_MODE=ram
+fi
+case "$AGENTARI_OPTIMIZER_MODE" in
+ram)
+    AGENTARI_COMMAND+=(--in-memory-optimizer)
+    ;;
+streamed)
     AGENTARI_COMMAND+=(--stream-optimizer-state)
     AGENTARI_DEFAULTS_TO_STREAMED_OPTIMIZER=1
-fi
+    ;;
+bf16)
+    AGENTARI_COMMAND+=(--stream-optimizer-bf16)
+    AGENTARI_DEFAULTS_TO_STREAMED_OPTIMIZER=1
+    ;;
+auto)
+    AGENTARI_RAM_OPTIMIZER_MIN_GIB="${AGENTARI_TRAIN_RAM_OPTIMIZER_MIN_GIB:-}"
+    if [[ -z "$AGENTARI_RAM_OPTIMIZER_MIN_GIB" ]]; then
+        case "$AGENTARI_TRAIN_PROFILE" in
+        dense-750m-16k|dense-700m-12k|dense-700m-24k|dense-1b-24k)
+            AGENTARI_RAM_OPTIMIZER_MIN_GIB=24 ;;
+        dense-500m-12k|dense-500m-16k)
+            AGENTARI_RAM_OPTIMIZER_MIN_GIB=16 ;;
+        *)
+            AGENTARI_RAM_OPTIMIZER_MIN_GIB=8 ;;
+        esac
+    fi
+    if [[ ! "$AGENTARI_RAM_OPTIMIZER_MIN_GIB" =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s\n' "AGENTARI_TRAIN_RAM_OPTIMIZER_MIN_GIB must be a positive integer" >&2
+        exit 2
+    fi
+    AGENTARI_TOTAL_RAM_KIB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || true)"
+    AGENTARI_RAM_OPTIMIZER_MIN_KIB=$((AGENTARI_RAM_OPTIMIZER_MIN_GIB * 1048576))
+    if [[ "$AGENTARI_TOTAL_RAM_KIB" =~ ^[0-9]+$ ]] &&
+       (( AGENTARI_TOTAL_RAM_KIB >= AGENTARI_RAM_OPTIMIZER_MIN_KIB )); then
+        AGENTARI_COMMAND+=(--in-memory-optimizer)
+    elif [[ "$AGENTARI_TRAIN_PROFILE" == dense-750m-16k ||
+            "$AGENTARI_TRAIN_PROFILE" == dense-700m-12k ||
+            "$AGENTARI_TRAIN_PROFILE" == dense-700m-24k ||
+            "$AGENTARI_TRAIN_PROFILE" == dense-1b-24k ]]; then
+        AGENTARI_COMMAND+=(--stream-optimizer-state)
+        AGENTARI_DEFAULTS_TO_STREAMED_OPTIMIZER=1
+    fi
+    ;;
+*)
+    printf '%s\n' "Unknown AGENTARI_TRAIN_OPTIMIZER_MODE: $AGENTARI_OPTIMIZER_MODE" >&2
+    exit 2
+    ;;
+esac
 
 # Train on the clean derived chat view and prepared tool-use trajectories when
 # present. Original source data remains untouched, and every selected file is
@@ -186,6 +236,7 @@ AGENTARI_HAS_CYCLE_DELAY_MS=0
 AGENTARI_HAS_SAMPLE_BYTES=0
 AGENTARI_HAS_WINDOWS_PER_SAMPLE=0
 AGENTARI_HAS_CHECKPOINT_CYCLES=0
+AGENTARI_HAS_CHECKPOINT_INTERVAL=0
 AGENTARI_HAS_TRAINING_SEQUENCE=0
 AGENTARI_HAS_WINDOW_STRIDE=0
 AGENTARI_HAS_BATCH_SIZE=0
@@ -193,6 +244,7 @@ AGENTARI_HAS_OPTIMIZER_STATE_DIRECTORY=0
 AGENTARI_HAS_IN_MEMORY_OPTIMIZER=0
 AGENTARI_HAS_STREAMED_OPTIMIZER=0
 AGENTARI_HAS_PROFILE=0
+AGENTARI_HAS_TENSOR_BACKEND=0
 for AGENTARI_ARGUMENT in "$@"; do
     case "$AGENTARI_ARGUMENT" in
     --workers|--workers=*) AGENTARI_HAS_WORKERS=1 ;;
@@ -204,15 +256,22 @@ for AGENTARI_ARGUMENT in "$@"; do
     --sample-bytes|--sample-bytes=*) AGENTARI_HAS_SAMPLE_BYTES=1 ;;
     --windows-per-sample|--windows-per-sample=*) AGENTARI_HAS_WINDOWS_PER_SAMPLE=1 ;;
     --checkpoint-every-cycles|--checkpoint-every-cycles=*) AGENTARI_HAS_CHECKPOINT_CYCLES=1 ;;
+    --checkpoint-interval-seconds|--checkpoint-interval-seconds=*) AGENTARI_HAS_CHECKPOINT_INTERVAL=1 ;;
     --training-sequence-length|--training-sequence-length=*) AGENTARI_HAS_TRAINING_SEQUENCE=1 ;;
     --window-stride|--window-stride=*) AGENTARI_HAS_WINDOW_STRIDE=1 ;;
-    --batch-size|--batch-size=*) AGENTARI_HAS_BATCH_SIZE=1 ;;
+    --batch-size|--batch-size=*|--gradient-accumulation|--gradient-accumulation=*) AGENTARI_HAS_BATCH_SIZE=1 ;;
     --optimizer-state-directory|--optimizer-state-directory=*) AGENTARI_HAS_OPTIMIZER_STATE_DIRECTORY=1 ;;
     --in-memory-optimizer) AGENTARI_HAS_IN_MEMORY_OPTIMIZER=1 ;;
     --stream-optimizer-state|--stream-optimizer-bf16) AGENTARI_HAS_STREAMED_OPTIMIZER=1 ;;
     --model-profile|--model-profile=*) AGENTARI_HAS_PROFILE=1 ;;
+    --tensor-backend|--tensor-backend=*) AGENTARI_HAS_TENSOR_BACKEND=1 ;;
     esac
 done
+
+if ((AGENTARI_HAS_TENSOR_BACKEND == 0)) &&
+   [[ -n "${AGENTARI_TRAIN_TENSOR_BACKEND:-}" ]]; then
+    AGENTARI_COMMAND+=(--tensor-backend "$AGENTARI_TRAIN_TENSOR_BACKEND")
+fi
 
 AGENTARI_DEFAULT_TRAIN_ARGS=()
 if [[ "${AGENTARI_TRAIN_APPLY_GENTLE_DEFAULTS:-1}" != "0" ]]; then
@@ -242,13 +301,16 @@ if [[ "${AGENTARI_TRAIN_APPLY_GENTLE_DEFAULTS:-1}" != "0" ]]; then
         AGENTARI_DEFAULT_TRAIN_ARGS+=(--window-stride "${AGENTARI_TRAIN_DEFAULT_WINDOW_STRIDE:-256}")
     fi
     if ((AGENTARI_HAS_BATCH_SIZE == 0)); then
-        AGENTARI_DEFAULT_TRAIN_ARGS+=(--batch-size "${AGENTARI_TRAIN_DEFAULT_BATCH_SIZE:-4}")
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--gradient-accumulation "${AGENTARI_TRAIN_DEFAULT_GRADIENT_ACCUMULATION:-${AGENTARI_TRAIN_DEFAULT_BATCH_SIZE:-4}}")
     fi
     if ((AGENTARI_HAS_UPDATES_PER_CYCLE == 0)) && [[ -n "${AGENTARI_TRAIN_DEFAULT_UPDATES_PER_CYCLE:-1}" ]]; then
         AGENTARI_DEFAULT_TRAIN_ARGS+=(--updates-per-cycle "${AGENTARI_TRAIN_DEFAULT_UPDATES_PER_CYCLE:-1}")
     fi
     if ((AGENTARI_HAS_CHECKPOINT_CYCLES == 0)); then
-        AGENTARI_DEFAULT_TRAIN_ARGS+=(--checkpoint-every-cycles "${AGENTARI_TRAIN_DEFAULT_CHECKPOINT_CYCLES:-100}")
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--checkpoint-every-cycles "${AGENTARI_TRAIN_DEFAULT_CHECKPOINT_CYCLES:-0}")
+    fi
+    if ((AGENTARI_HAS_CHECKPOINT_INTERVAL == 0)); then
+        AGENTARI_DEFAULT_TRAIN_ARGS+=(--checkpoint-interval-seconds "${AGENTARI_TRAIN_DEFAULT_CHECKPOINT_SECONDS:-10800}")
     fi
     if ((AGENTARI_HAS_CYCLE_DELAY_MS == 0)) && [[ -n "${AGENTARI_TRAIN_DEFAULT_CYCLE_DELAY_MS:-1000}" ]]; then
         AGENTARI_DEFAULT_TRAIN_ARGS+=(--cycle-delay-ms "${AGENTARI_TRAIN_DEFAULT_CYCLE_DELAY_MS:-1000}")
@@ -315,10 +377,18 @@ elif [[ "$AGENTARI_DISABLE_SWAP" == "1" || "$AGENTARI_TRAIN_MEMORY_MAX_BYTES" =~
     printf '%s\n' 'Warning: user systemd scope unavailable; trainer memory cap cannot be enforced.' >&2
 fi
 
-if command -v setsid >/dev/null 2>&1; then
-    nohup setsid "${AGENTARI_LAUNCH_COMMAND[@]}" > "$AGENTARI_TRAIN_STDOUT_FILE" 2>&1 < /dev/null &
+if [[ "${AGENTARI_TRAIN_CAPTURE_STDOUT:-0}" == "1" ]]; then
+    # Diagnostic capture is opt-in. Normal structured progress is already in
+    # the capped trainer log/status files, so do not let a noisy child consume
+    # tmpfs for an unattended run.
+    AGENTARI_STDOUT_DESTINATION="$AGENTARI_TRAIN_STDOUT_FILE"
 else
-    nohup "${AGENTARI_LAUNCH_COMMAND[@]}" > "$AGENTARI_TRAIN_STDOUT_FILE" 2>&1 < /dev/null &
+    AGENTARI_STDOUT_DESTINATION=/dev/null
+fi
+if command -v setsid >/dev/null 2>&1; then
+    nohup setsid "${AGENTARI_LAUNCH_COMMAND[@]}" > "$AGENTARI_STDOUT_DESTINATION" 2>&1 < /dev/null &
+else
+    nohup "${AGENTARI_LAUNCH_COMMAND[@]}" > "$AGENTARI_STDOUT_DESTINATION" 2>&1 < /dev/null &
 fi
 AGENTARI_PID=$!
 printf '%s\n' "$AGENTARI_PID" > "$AGENTARI_TRAIN_PID_FILE"

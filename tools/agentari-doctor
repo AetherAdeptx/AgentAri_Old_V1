@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 # Offline-only readiness check. This script deliberately does not invoke a
 # package manager, curl, git, or any other network-capable command.
-SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
 PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
 # Reuse the launcher's removable-storage fallback and active-run resolver.
 # This does not require the T7 marker and performs no writes.

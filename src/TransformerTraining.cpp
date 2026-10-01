@@ -180,6 +180,11 @@ std::uint64_t optimizer_fingerprint(const TrainerConfig& config) {
     hash = mix_hash(hash, float_bits(config.weight_decay));
     hash = mix_hash(hash, to_u64(config.warmup_updates, "warmup updates"));
     hash = mix_hash(hash, to_u64(config.decay_updates, "decay updates"));
+    if (config.warmup_tokens != 0U || config.decay_tokens != 0U) {
+        hash = mix_hash(hash, 0x544F'4B45'4E53'0001ULL);
+        hash = mix_hash(hash, config.warmup_tokens);
+        hash = mix_hash(hash, config.decay_tokens);
+    }
     return hash;
 }
 
@@ -512,6 +517,36 @@ float TransformerTrainer::learning_rate_for_update(const std::size_t next_update
            (config_.learning_rate - config_.minimum_learning_rate) * cosine;
 }
 
+float TransformerTrainer::learning_rate_for_position(
+    const std::size_t next_update,
+    const std::uint64_t next_training_tokens) const noexcept {
+    if (config_.warmup_tokens == 0U && config_.decay_tokens == 0U) {
+        return learning_rate_for_update(next_update);
+    }
+    if (config_.warmup_tokens > 0U && next_training_tokens <= config_.warmup_tokens) {
+        return config_.learning_rate *
+               static_cast<float>(static_cast<long double>(next_training_tokens) /
+                                  static_cast<long double>(config_.warmup_tokens));
+    }
+    if (config_.decay_tokens == 0U) {
+        return config_.learning_rate;
+    }
+    if (next_training_tokens >= config_.decay_tokens) {
+        return config_.minimum_learning_rate;
+    }
+    const std::uint64_t decay_start = config_.warmup_tokens;
+    if (config_.decay_tokens <= decay_start) {
+        return config_.minimum_learning_rate;
+    }
+    const float progress = static_cast<float>(
+        static_cast<long double>(next_training_tokens - decay_start) /
+        static_cast<long double>(config_.decay_tokens - decay_start));
+    constexpr float pi = 3.14159265358979323846F;
+    const float cosine = 0.5F * (1.0F + std::cos(pi * std::clamp(progress, 0.0F, 1.0F)));
+    return config_.minimum_learning_rate +
+           (config_.learning_rate - config_.minimum_learning_rate) * cosine;
+}
+
 TrainingMetrics TransformerTrainer::train_batch(
     const std::span<const TrainingExample> examples) {
     const auto update_start = std::chrono::steady_clock::now();
@@ -565,8 +600,10 @@ TrainingMetrics TransformerTrainer::train_batch(
         const float gradient_scale = unclipped_gradient_norm > config_.gradient_clip_norm
                                          ? config_.gradient_clip_norm / unclipped_gradient_norm
                                          : 1.0F;
-        const float next_learning_rate =
-            learning_rate_for_update(optimizer_.update_count() + 1U);
+        const std::uint64_t next_training_tokens =
+            lifetime_training_tokens_ + static_cast<std::uint64_t>(token_total);
+        const float next_learning_rate = learning_rate_for_position(
+            optimizer_.update_count() + 1U, next_training_tokens);
         optimizer_.set_learning_rate(next_learning_rate);
         // Do not rewrite gradients in clip_grad_norm(): AdamW consumes the
         // exact same scaled values directly, saving one complete bandwidth
@@ -788,8 +825,10 @@ void TransformerTrainer::load_checkpoint(const std::string& path) {
         if (parameter == nullptr) {
             throw std::runtime_error("model exposed a null parameter");
         }
+        release_tensor_data(parameter->values().data());
         parameter->mutable_values() =
             read_float_vector(input, parameter->numel(), legacy_v1);
+        notify_tensor_data_modified(parameter->values().data());
         parameter->zero_grad();
     }
 
@@ -870,7 +909,9 @@ std::size_t TransformerTrainer::load_model_weights(TransformerModel& model,
         if (parameter == nullptr) {
             throw std::runtime_error("model exposed a null parameter");
         }
+        release_tensor_data(parameter->values().data());
         parameter->mutable_values() = read_float_vector(input, parameter->numel(), legacy_v1);
+        notify_tensor_data_modified(parameter->values().data());
         parameter->zero_grad();
     }
 

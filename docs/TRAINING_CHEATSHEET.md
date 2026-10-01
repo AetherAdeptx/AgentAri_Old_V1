@@ -29,7 +29,7 @@ agentari-train-start
 
 # Explicit resource budget and a small inspectable cycle
 agentari-train-start --workers 0 --max-cpu-usage 50 \
-  --updates-per-cycle 25 --checkpoint-every-cycles 100
+  --updates-per-cycle 25 --checkpoint-interval-seconds 10800
 
 agentari-train-status
 agentari-train-stop
@@ -70,8 +70,8 @@ agentari-512
 ```
 
 That alias uses the `dense-750m-16k` model shape with a 512-token training
-window. Runtime files, the checkpoint, and streamed optimizer moments use the
-internal SSD; the T7 retains the corpus and prepared training data.
+window. Runtime files use tmpfs, the corpus remains on external storage, and
+only periodic durable checkpoints are written persistently.
 
 Useful environment controls include `AGENTARI_TRAIN_CORPUS_ROOT`,
 `AGENTARI_TRAIN_RUN_ROOT`, `AGENTARI_TRAIN_CHECKPOINT`,

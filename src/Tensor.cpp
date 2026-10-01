@@ -4,6 +4,8 @@
 #include "agentari/Parallel.hpp"
 #include "agentari/Profiler.hpp"
 #include "agentari/System.hpp"
+#include "agentari/CudaBackend.hpp"
+#include "agentari/OpenClBackend.hpp"
 #include "agentari/VulkanBackend.hpp"
 
 #include <algorithm>
@@ -31,6 +33,8 @@ namespace {
 thread_local bool gradients_enabled_state = true;
 std::atomic<TensorBackend> selected_tensor_backend{TensorBackend::cpu};
 std::atomic<gpu::VulkanComputeBackend*> selected_vulkan_backend{nullptr};
+std::atomic<gpu::CudaComputeBackend*> selected_cuda_backend{nullptr};
+std::atomic<gpu::OpenClComputeBackend*> selected_opencl_backend{nullptr};
 
 #if AGENTARI_HAS_OPENBLAS
 extern "C" {
@@ -440,6 +444,8 @@ Tensor binary_elementwise(const Tensor& left,
     const Shape output_shape = left.numel() == 1U ? right.shape() : left.shape();
     std::vector<float> output_data(element_count(output_shape), 0.0F);
     bool used_vulkan = false;
+    bool used_cuda = false;
+    bool used_opencl = false;
     if (left.shape() == right.shape() && tensor_backend() == TensorBackend::vulkan) {
         if (gpu::VulkanComputeBackend* backend =
                 selected_vulkan_backend.load(std::memory_order_acquire);
@@ -448,8 +454,24 @@ Tensor binary_elementwise(const Tensor& left,
                                                right.values().data(), output_data.size(),
                                                output_data.data());
         }
+    } else if (left.shape() == right.shape() && tensor_backend() == TensorBackend::cuda) {
+        if (gpu::CudaComputeBackend* backend =
+                selected_cuda_backend.load(std::memory_order_acquire);
+            backend != nullptr) {
+                used_cuda = backend->elementwise(gpu_operation, left.values().data(),
+                                             right.values().data(), output_data.size(),
+                                             output_data.data());
+        }
+    } else if (left.shape() == right.shape() && tensor_backend() == TensorBackend::opencl) {
+        if (gpu::OpenClComputeBackend* backend =
+                selected_opencl_backend.load(std::memory_order_acquire);
+            backend != nullptr) {
+            used_opencl = backend->elementwise(gpu_operation, left.values().data(),
+                                                right.values().data(), output_data.size(),
+                                                output_data.data());
+        }
     }
-    if (!used_vulkan) {
+    if (!used_vulkan && !used_cuda && !used_opencl) {
         parallel::Config parallel_config;
         parallel_config.minimum_parallel_work = 2048U;
         parallel::parallel_for(0U, output_data.size(), [&](std::size_t index) {
@@ -527,6 +549,8 @@ Tensor unary_elementwise(const Tensor& value,
     require_defined(value, operation);
     std::vector<float> output_data(value.numel(), 0.0F);
     bool used_vulkan = false;
+    bool used_cuda = false;
+    bool used_opencl = false;
     if (tensor_backend() == TensorBackend::vulkan) {
         if (gpu::VulkanComputeBackend* backend =
                 selected_vulkan_backend.load(std::memory_order_acquire);
@@ -534,8 +558,22 @@ Tensor unary_elementwise(const Tensor& value,
             used_vulkan = backend->elementwise(gpu_operation, value.values().data(), nullptr,
                                                output_data.size(), output_data.data());
         }
+    } else if (tensor_backend() == TensorBackend::cuda) {
+        if (gpu::CudaComputeBackend* backend =
+                selected_cuda_backend.load(std::memory_order_acquire);
+            backend != nullptr) {
+                used_cuda = backend->elementwise(gpu_operation, value.values().data(), nullptr,
+                                             output_data.size(), output_data.data());
+        }
+    } else if (tensor_backend() == TensorBackend::opencl) {
+        if (gpu::OpenClComputeBackend* backend =
+                selected_opencl_backend.load(std::memory_order_acquire);
+            backend != nullptr) {
+            used_opencl = backend->elementwise(gpu_operation, value.values().data(), nullptr,
+                                                output_data.size(), output_data.data());
+        }
     }
-    if (!used_vulkan) {
+    if (!used_vulkan && !used_cuda && !used_opencl) {
         parallel::Config parallel_config;
         parallel_config.minimum_parallel_work = 2048U;
         parallel::parallel_for(0U, value.numel(), [&](std::size_t index) {
@@ -563,13 +601,39 @@ Tensor unary_elementwise(const Tensor& value,
 }  // namespace
 
 void set_tensor_backend(TensorBackend backend,
-                        gpu::VulkanComputeBackend* vulkan_backend) noexcept {
+                        gpu::VulkanComputeBackend* vulkan_backend,
+                        gpu::CudaComputeBackend* cuda_backend,
+                        gpu::OpenClComputeBackend* opencl_backend) noexcept {
     selected_vulkan_backend.store(vulkan_backend, std::memory_order_release);
+    selected_cuda_backend.store(cuda_backend, std::memory_order_release);
+    selected_opencl_backend.store(opencl_backend, std::memory_order_release);
     selected_tensor_backend.store(backend, std::memory_order_release);
 }
 
 TensorBackend tensor_backend() noexcept {
     return selected_tensor_backend.load(std::memory_order_acquire);
+}
+
+void notify_tensor_data_modified(const float* host_data) noexcept {
+    if (tensor_backend() != TensorBackend::cuda || host_data == nullptr) {
+        return;
+    }
+    if (gpu::CudaComputeBackend* backend =
+            selected_cuda_backend.load(std::memory_order_acquire);
+        backend != nullptr) {
+        backend->mark_host_buffer_dirty(host_data);
+    }
+}
+
+void release_tensor_data(const float* host_data) noexcept {
+    if (tensor_backend() != TensorBackend::cuda || host_data == nullptr) {
+        return;
+    }
+    if (gpu::CudaComputeBackend* backend =
+            selected_cuda_backend.load(std::memory_order_acquire);
+        backend != nullptr) {
+        backend->release_host_buffer(host_data);
+    }
 }
 
 void set_cpu_blas_thread_count(const std::size_t thread_count) noexcept {
@@ -1033,6 +1097,8 @@ Tensor matmul(const Tensor& left, const Tensor& right) {
     const std::size_t output_count = checked_product(rows, columns);
     std::vector<float> output_data(output_count, 0.0F);
     bool used_vulkan = false;
+    bool used_cuda = false;
+    bool used_opencl = false;
     if (tensor_backend() == TensorBackend::vulkan) {
         if (gpu::VulkanComputeBackend* backend =
                 selected_vulkan_backend.load(std::memory_order_acquire);
@@ -1041,8 +1107,24 @@ Tensor matmul(const Tensor& left, const Tensor& right) {
                                           right.values().data(), columns,
                                           output_data.data());
         }
+    } else if (tensor_backend() == TensorBackend::cuda) {
+        if (gpu::CudaComputeBackend* backend =
+                selected_cuda_backend.load(std::memory_order_acquire);
+            backend != nullptr) {
+                used_cuda = backend->matmul(left.values().data(), rows, inner,
+                                        right.values().data(), columns,
+                                        output_data.data());
+        }
+    } else if (tensor_backend() == TensorBackend::opencl) {
+        if (gpu::OpenClComputeBackend* backend =
+                selected_opencl_backend.load(std::memory_order_acquire);
+            backend != nullptr) {
+            used_opencl = backend->matmul(left.values().data(), rows, inner,
+                                           right.values().data(), columns,
+                                           output_data.data());
+        }
     }
-    if (!used_vulkan) {
+    if (!used_vulkan && !used_cuda && !used_opencl) {
         cpu_matmul(left.values().data(), right.values().data(), output_data.data(),
                    rows, inner, columns);
     }
@@ -1059,14 +1141,55 @@ Tensor matmul(const Tensor& left, const Tensor& right) {
                     }
                     if (left_impl->requires_grad) {
                         profile::Scope input_profile(profile::Event::matmul_backward_input);
-                        cpu_matmul_backward_input(right_impl->data.data(), result->grad.data(),
-                                                  left_impl->grad.data(), rows, inner, columns);
+                        bool used_cuda_backward = false;
+                        if (tensor_backend() == TensorBackend::cuda) {
+                            if (gpu::CudaComputeBackend* backend =
+                                    selected_cuda_backend.load(std::memory_order_acquire);
+                                backend != nullptr) {
+                                std::vector<float> gradient_delta(
+                                    agentari::checked_mul_size(rows, inner,
+                                                               "CUDA input gradient is too large"),
+                                    0.0F);
+                                used_cuda_backward = backend->matmul_right_transposed(
+                                    result->grad.data(), rows, columns, right_impl->data.data(),
+                                    inner, gradient_delta.data());
+                                if (used_cuda_backward) {
+                                    scaled_add(left_impl->grad.data(), gradient_delta.data(), 1.0F,
+                                               gradient_delta.size());
+                                }
+                            }
+                        }
+                        if (!used_cuda_backward) {
+                            cpu_matmul_backward_input(right_impl->data.data(),
+                                                      result->grad.data(), left_impl->grad.data(),
+                                                      rows, inner, columns);
+                        }
                     }
                     if (right_impl->requires_grad) {
                         profile::Scope weight_profile(profile::Event::matmul_backward_weight);
-                        cpu_matmul_backward_weight(left_impl->data.data(), result->grad.data(),
-                                                   right_impl->grad.data(), rows, inner,
-                                                   columns);
+                        bool used_cuda_backward = false;
+                        if (tensor_backend() == TensorBackend::cuda) {
+                            if (gpu::CudaComputeBackend* backend =
+                                    selected_cuda_backend.load(std::memory_order_acquire);
+                                backend != nullptr) {
+                                std::vector<float> gradient_delta(
+                                    agentari::checked_mul_size(inner, columns,
+                                                               "CUDA weight gradient is too large"),
+                                    0.0F);
+                                used_cuda_backward = backend->matmul_left_transposed(
+                                    left_impl->data.data(), rows, inner, result->grad.data(),
+                                    columns, gradient_delta.data());
+                                if (used_cuda_backward) {
+                                    scaled_add(right_impl->grad.data(), gradient_delta.data(), 1.0F,
+                                               gradient_delta.size());
+                                }
+                            }
+                        }
+                        if (!used_cuda_backward) {
+                            cpu_matmul_backward_weight(left_impl->data.data(),
+                                                       result->grad.data(), right_impl->grad.data(),
+                                                       rows, inner, columns);
+                        }
                     }
                 });
     return output;
@@ -1092,6 +1215,8 @@ Tensor linear_with_bias(const Tensor& input,
         rows, columns, "linear output shape is too large");
     std::vector<float> output_data(output_count, 0.0F);
     bool used_vulkan = false;
+    bool used_cuda = false;
+    bool used_opencl = false;
     if (tensor_backend() == TensorBackend::vulkan) {
         if (gpu::VulkanComputeBackend* backend =
                 selected_vulkan_backend.load(std::memory_order_acquire);
@@ -1100,8 +1225,24 @@ Tensor linear_with_bias(const Tensor& input,
                                           weight.values().data(), columns,
                                           output_data.data());
         }
+    } else if (tensor_backend() == TensorBackend::cuda) {
+        if (gpu::CudaComputeBackend* backend =
+                selected_cuda_backend.load(std::memory_order_acquire);
+            backend != nullptr) {
+                used_cuda = backend->matmul_parameter_right(input.values().data(), rows, inner,
+                                                            weight.values().data(), columns,
+                                                            output_data.data());
+        }
+    } else if (tensor_backend() == TensorBackend::opencl) {
+        if (gpu::OpenClComputeBackend* backend =
+                selected_opencl_backend.load(std::memory_order_acquire);
+            backend != nullptr) {
+            used_opencl = backend->matmul(input.values().data(), rows, inner,
+                                           weight.values().data(), columns,
+                                           output_data.data());
+        }
     }
-    if (used_vulkan) {
+    if (used_vulkan || used_cuda || used_opencl) {
         parallel::Config bias_config;
         bias_config.minimum_parallel_work = 16U;
         parallel::parallel_for(0U, rows, [&](const std::size_t row) {
@@ -1130,13 +1271,52 @@ Tensor linear_with_bias(const Tensor& input,
         }
         if (input_impl->requires_grad) {
             profile::Scope input_profile(profile::Event::matmul_backward_input);
-            cpu_matmul_backward_input(weight_impl->data.data(), result->grad.data(),
-                                      input_impl->grad.data(), rows, inner, columns);
+            bool used_cuda_backward = false;
+            if (tensor_backend() == TensorBackend::cuda) {
+                if (gpu::CudaComputeBackend* backend =
+                        selected_cuda_backend.load(std::memory_order_acquire);
+                    backend != nullptr) {
+                    std::vector<float> gradient_delta(
+                        agentari::checked_mul_size(rows, inner, "CUDA input gradient is too large"),
+                        0.0F);
+                    used_cuda_backward = backend->matmul_right_transposed(
+                        result->grad.data(), rows, columns, weight_impl->data.data(), inner,
+                        gradient_delta.data());
+                    if (used_cuda_backward) {
+                        scaled_add(input_impl->grad.data(), gradient_delta.data(), 1.0F,
+                                   gradient_delta.size());
+                    }
+                }
+            }
+            if (!used_cuda_backward) {
+                cpu_matmul_backward_input(weight_impl->data.data(), result->grad.data(),
+                                          input_impl->grad.data(), rows, inner, columns);
+            }
         }
         if (weight_impl->requires_grad) {
             profile::Scope weight_profile(profile::Event::matmul_backward_weight);
-            cpu_matmul_backward_weight(input_impl->data.data(), result->grad.data(),
-                                       weight_impl->grad.data(), rows, inner, columns);
+            bool used_cuda_backward = false;
+            if (tensor_backend() == TensorBackend::cuda) {
+                if (gpu::CudaComputeBackend* backend =
+                        selected_cuda_backend.load(std::memory_order_acquire);
+                    backend != nullptr) {
+                    std::vector<float> gradient_delta(
+                        agentari::checked_mul_size(inner, columns,
+                                                   "CUDA weight gradient is too large"),
+                        0.0F);
+                    used_cuda_backward = backend->matmul_left_transposed(
+                        input_impl->data.data(), rows, inner, result->grad.data(), columns,
+                        gradient_delta.data());
+                    if (used_cuda_backward) {
+                        scaled_add(weight_impl->grad.data(), gradient_delta.data(), 1.0F,
+                                   gradient_delta.size());
+                    }
+                }
+            }
+            if (!used_cuda_backward) {
+                cpu_matmul_backward_weight(input_impl->data.data(), result->grad.data(),
+                                           weight_impl->grad.data(), rows, inner, columns);
+            }
         }
         if (bias_impl->requires_grad) {
             parallel::Config gradient_config;
@@ -1180,13 +1360,24 @@ Tensor swiglu_product(const Tensor& gate_pre_activation, const Tensor& value) {
         throw std::invalid_argument("swiglu_product requires equal non-empty tensor shapes");
     }
     std::vector<float> output_data(value.numel(), 0.0F);
-    parallel::Config parallel_config;
-    parallel_config.minimum_parallel_work = 2048U;
-    parallel::parallel_for(0U, output_data.size(), [&](const std::size_t index) {
-        const float gate = gate_pre_activation.values()[index];
-        const float sigmoid_value = 1.0F / (1.0F + std::exp(-gate));
-        output_data[index] = gate * sigmoid_value * value.values()[index];
-    }, parallel_config);
+    bool used_cuda = false;
+    if (tensor_backend() == TensorBackend::cuda) {
+        if (gpu::CudaComputeBackend* backend =
+                selected_cuda_backend.load(std::memory_order_acquire);
+            backend != nullptr) {
+            used_cuda = backend->swiglu(gate_pre_activation.values().data(), value.values().data(),
+                                        output_data.size(), output_data.data());
+        }
+    }
+    if (!used_cuda) {
+        parallel::Config parallel_config;
+        parallel_config.minimum_parallel_work = 2048U;
+        parallel::parallel_for(0U, output_data.size(), [&](const std::size_t index) {
+            const float gate = gate_pre_activation.values()[index];
+            const float sigmoid_value = 1.0F / (1.0F + std::exp(-gate));
+            output_data[index] = gate * sigmoid_value * value.values()[index];
+        }, parallel_config);
+    }
 
     Tensor output(value.shape(), std::move(output_data),
                   should_track(gate_pre_activation, value), false);
@@ -1487,17 +1678,29 @@ Tensor rms_norm(const Tensor& value, const Tensor& weight, float epsilon) {
     const std::size_t features = value.shape().back();
     const std::size_t rows = value.numel() / features;
     std::vector<float> output_data(value.numel(), 0.0F);
-    parallel::Config parallel_config;
-    parallel_config.minimum_parallel_work = 64U;
-    parallel::parallel_for(0U, rows, [&](std::size_t row) {
-        const float* input_row = value.values().data() + row * features;
-        const float mean_square = dot_product(input_row, input_row, features);
-        const float inverse_rms = 1.0F / std::sqrt(mean_square / static_cast<float>(features) + epsilon);
-        for (std::size_t feature = 0U; feature < features; ++feature) {
-            output_data[row * features + feature] = value.values()[row * features + feature] *
-                                                     inverse_rms * weight.values()[feature];
+    bool used_cuda = false;
+    if (tensor_backend() == TensorBackend::cuda) {
+        if (gpu::CudaComputeBackend* backend =
+                selected_cuda_backend.load(std::memory_order_acquire);
+            backend != nullptr) {
+            used_cuda = backend->rms_norm(value.values().data(), weight.values().data(), rows,
+                                          features, epsilon, output_data.data());
         }
-    }, parallel_config);
+    }
+    if (!used_cuda) {
+        parallel::Config parallel_config;
+        parallel_config.minimum_parallel_work = 64U;
+        parallel::parallel_for(0U, rows, [&](std::size_t row) {
+            const float* input_row = value.values().data() + row * features;
+            const float mean_square = dot_product(input_row, input_row, features);
+            const float inverse_rms = 1.0F /
+                                      std::sqrt(mean_square / static_cast<float>(features) + epsilon);
+            for (std::size_t feature = 0U; feature < features; ++feature) {
+                output_data[row * features + feature] = value.values()[row * features + feature] *
+                                                         inverse_rms * weight.values()[feature];
+            }
+        }, parallel_config);
+    }
 
     Tensor output(value.shape(), std::move(output_data), should_track(value, weight), false);
     const auto value_impl = value.internal();
@@ -1640,25 +1843,38 @@ Tensor apply_rope(const Tensor& value,
     const float* cosine_table = table->cosine_data();
     const float* sine_table = table->sine_data();
     std::vector<float> output_data = value.values();
-    parallel::Config parallel_config;
-    parallel_config.minimum_parallel_work = 32U;
-    parallel::parallel_for(0U, batch * heads * sequence, [&](std::size_t flat_index) {
-        const std::size_t position = flat_index % sequence;
-        const std::size_t head = (flat_index / sequence) % heads;
-        const std::size_t batch_index = flat_index / (heads * sequence);
-        const std::size_t absolute_position = position_offset + position;
-        for (std::size_t dimension = 0U; dimension < rotary_dimension; dimension += 2U) {
-            const std::size_t pair = dimension / 2U;
-            const std::size_t table_index = absolute_position * pair_count + pair;
-            const float cosine = cosine_table[table_index];
-            const float sine = sine_table[table_index];
-            const std::size_t base = ((batch_index * heads + head) * sequence + position) * features;
-            const float first = value.values()[base + dimension];
-            const float second = value.values()[base + dimension + 1U];
-            output_data[base + dimension] = first * cosine - second * sine;
-            output_data[base + dimension + 1U] = first * sine + second * cosine;
+    bool used_cuda = false;
+    if (tensor_backend() == TensorBackend::cuda) {
+        if (gpu::CudaComputeBackend* backend =
+                selected_cuda_backend.load(std::memory_order_acquire);
+            backend != nullptr) {
+            used_cuda = backend->rope(value.values().data(), cosine_table, sine_table, batch, heads,
+                                      sequence, features, rotary_dimension, position_offset,
+                                      output_data.data());
         }
-    }, parallel_config);
+    }
+    if (!used_cuda) {
+        parallel::Config parallel_config;
+        parallel_config.minimum_parallel_work = 32U;
+        parallel::parallel_for(0U, batch * heads * sequence, [&](std::size_t flat_index) {
+            const std::size_t position = flat_index % sequence;
+            const std::size_t head = (flat_index / sequence) % heads;
+            const std::size_t batch_index = flat_index / (heads * sequence);
+            const std::size_t absolute_position = position_offset + position;
+            for (std::size_t dimension = 0U; dimension < rotary_dimension; dimension += 2U) {
+                const std::size_t pair = dimension / 2U;
+                const std::size_t table_index = absolute_position * pair_count + pair;
+                const float cosine = cosine_table[table_index];
+                const float sine = sine_table[table_index];
+                const std::size_t base =
+                    ((batch_index * heads + head) * sequence + position) * features;
+                const float first = value.values()[base + dimension];
+                const float second = value.values()[base + dimension + 1U];
+                output_data[base + dimension] = first * cosine - second * sine;
+                output_data[base + dimension + 1U] = first * sine + second * cosine;
+            }
+        }, parallel_config);
+    }
 
     Tensor output(value.shape(), std::move(output_data), should_track(value), false);
     const auto value_impl = value.internal();
@@ -1787,10 +2003,26 @@ Tensor scaled_dot_product_attention(const Tensor& query,
                                                  query_row_count, 0.0F)
                                            : std::shared_ptr<std::vector<float>>{};
 
-    parallel::Config parallel_config;
-    parallel_config.minimum_parallel_work = 16U;
-    parallel::parallel_for(0U, batch * query_heads * query_length,
-                           [&](std::size_t flat_index) {
+    // The custom CUDA attention kernel is inference-only for now. Training
+    // keeps the CPU path because it retains exact online-softmax statistics
+    // for the existing autograd backward implementation.
+    bool used_cuda = false;
+    if (!track_attention && tensor_backend() == TensorBackend::cuda) {
+        if (gpu::CudaComputeBackend* backend =
+                selected_cuda_backend.load(std::memory_order_acquire);
+            backend != nullptr) {
+            used_cuda = backend->attention_forward(
+                query.values().data(), key.values().data(), value.values().data(), batch,
+                query_heads, key_value_heads, query_length, key_storage_length, key_length,
+                head_dimension, value_dimension, causal, query_position_offset,
+                output_data.data());
+        }
+    }
+    if (!used_cuda) {
+        parallel::Config parallel_config;
+        parallel_config.minimum_parallel_work = 16U;
+        parallel::parallel_for(0U, batch * query_heads * query_length,
+                               [&](std::size_t flat_index) {
         const std::size_t query_index = flat_index % query_length;
         const std::size_t head = (flat_index / query_length) % query_heads;
         const std::size_t batch_index = flat_index / (query_heads * query_length);
@@ -1846,7 +2078,8 @@ Tensor scaled_dot_product_attention(const Tensor& query,
             (*softmax_maximum)[flat_index] = running_maximum;
             (*softmax_inverse_denominator)[flat_index] = 1.0F / denominator;
         }
-                           }, parallel_config);
+                               }, parallel_config);
+    }
 
     Tensor output(Shape{batch, query_heads, query_length, value_dimension},
                   std::move(output_data), track_attention, false);

@@ -52,6 +52,11 @@ struct TrainerConfig {
     float minimum_learning_rate{3.0e-5F};
     std::size_t warmup_updates{0U};
     std::size_t decay_updates{0U}; // zero disables cosine decay.
+    // When either token field is non-zero, it takes precedence over the
+    // update-count schedule so gradient accumulation does not change the
+    // learning-rate timeline.
+    std::uint64_t warmup_tokens{0U};
+    std::uint64_t decay_tokens{0U}; // zero disables cosine decay.
     float gradient_clip_norm{1.0F};
     float beta1{0.9F};
     float beta2{0.999F};
@@ -96,6 +101,8 @@ public:
 
     [[nodiscard]] float learning_rate_for_update(
         std::size_t next_update) const noexcept;
+    [[nodiscard]] float learning_rate_for_position(
+        std::size_t next_update, std::uint64_t next_training_tokens) const noexcept;
     [[nodiscard]] std::size_t optimizer_update_count() const noexcept;
     [[nodiscard]] std::uint64_t lifetime_training_token_count() const noexcept;
     [[nodiscard]] const TrainerConfig& config() const noexcept;

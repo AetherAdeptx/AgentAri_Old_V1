@@ -805,7 +805,10 @@ fs::path active_run_directory() {
             }
         }
     }
-    return "/var/home/Ari/Codex/AI/Projects/AgentAri/data/local-state/AgentAri/TrainingRuns/dense-750m-16k-512";
+    const char* user_id = std::getenv("UID");
+    return std::filesystem::path("/dev/shm") /
+           (std::string("agentari-") + (user_id == nullptr ? "0" : user_id)) /
+           "dense-750m-16k-512";
 }
 
 void print_usage(const char* program) {

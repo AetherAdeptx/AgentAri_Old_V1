@@ -33,10 +33,11 @@ The first chunk establishes a runnable Linux executable with:
 
 ## Planned compute foundation
 
-The first learning implementation should run on the CPU so its behavior can
-be tested independently of hardware. When acceleration is justified, the
-preferred backend is Vulkan compute with GLSL/SPIR-V. OpenCL may be added as a
-second backend for portability. CUDA is out of scope.
+The first learning implementation runs on the CPU so its behavior can be
+tested independently of hardware. When acceleration is justified, Vulkan and
+OpenCL are the preferred portable compute paths. CUDA/cuBLAS is a separately
+optional backend for machines that already have it; none of these replace the
+CPU reference or become a required dependency.
 
 ## Neural core status
 

@@ -10,6 +10,8 @@
 
 namespace agentari::gpu {
 class VulkanComputeBackend;
+class CudaComputeBackend;
+class OpenClComputeBackend;
 }
 
 namespace agentari::nn {
@@ -19,13 +21,25 @@ using Shape = std::vector<std::size_t>;
 enum class TensorBackend : std::uint8_t {
     cpu,
     vulkan,
+    cuda,
+    opencl,
 };
 
-// The backend pointer is non-owning and must outlive all tensor operations
-// performed while Vulkan is selected. CPU remains the safe default.
+// Accelerator backend pointers are non-owning and must outlive all tensor
+// operations performed while the corresponding backend is selected. CPU
+// remains the safe default.
 void set_tensor_backend(TensorBackend backend,
-                        gpu::VulkanComputeBackend* vulkan_backend = nullptr) noexcept;
+                        gpu::VulkanComputeBackend* vulkan_backend = nullptr,
+                        gpu::CudaComputeBackend* cuda_backend = nullptr,
+                        gpu::OpenClComputeBackend* opencl_backend = nullptr) noexcept;
 [[nodiscard]] TensorBackend tensor_backend() noexcept;
+
+// Invalidates an optional accelerator cache after a host buffer has been
+// updated in place. Safe to call for CPU-only builds and unknown buffers.
+void notify_tensor_data_modified(const float* host_data) noexcept;
+// Removes an accelerator cache entry before its backing allocation is
+// replaced or released. Safe for CPU-only builds and unknown buffers.
+void release_tensor_data(const float* host_data) noexcept;
 
 // Configures the optional OpenBLAS CPU backend.  It is a process-wide
 // performance setting only: it does not alter tensor shapes, weights, or the

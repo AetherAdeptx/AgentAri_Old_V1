@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 # Append-only resource monitor for a running agentari-trainer.
 
-SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
 AGENTARI_MONITOR_INTERVAL="${AGENTARI_MONITOR_INTERVAL:-30}"
 AGENTARI_MONITOR_OUTPUT="${AGENTARI_MONITOR_OUTPUT:-}"
 AGENTARI_MONITOR_PID="${AGENTARI_MONITOR_PID:-}"

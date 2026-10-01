@@ -1,3 +1,4 @@
+#include "agentari/CudaBackend.hpp"
 #include "agentari/NeuralNetwork.hpp"
 #include "agentari/CheckedMath.hpp"
 #include "agentari/Kernel.hpp"
@@ -723,6 +724,24 @@ void optional_vulkan_tensor_backend() {
             "tensor backend did not restore CPU selection");
 }
 
+void optional_cuda_tensor_backend() {
+    using namespace agentari::nn;
+    agentari::gpu::CudaComputeBackend cuda_backend;
+    set_tensor_backend(TensorBackend::cuda, nullptr, &cuda_backend);
+    Tensor left({4U, 4U}, 1.0F);
+    Tensor right({4U, 4U}, 2.0F);
+    const Tensor product = matmul(left, right);
+    // Unavailable CUDA must fall back to the portable CPU implementation;
+    // available CUDA must produce the same exact small-matrix result.
+    require_near(product.at({0U, 0U}), 8.0F, 1.0e-3F,
+                 "optional CUDA tensor matmul mismatch");
+    require_near(product.at({3U, 3U}), 8.0F, 1.0e-3F,
+                 "optional CUDA tensor tail mismatch");
+    set_tensor_backend(TensorBackend::cpu, nullptr);
+    require(tensor_backend() == TensorBackend::cpu,
+            "CUDA test did not restore CPU selection");
+}
+
 }  // namespace
 
 int main() {
@@ -747,6 +766,7 @@ int main() {
         streamed_adamw_failure_requires_checkpoint_reload();
         fused_gradient_clipping_matches_explicit_clipping();
         optional_vulkan_tensor_backend();
+        optional_cuda_tensor_backend();
         std::cout << "agentari tensor tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& exception) {

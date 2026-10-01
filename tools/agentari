@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
 PROJECT_ROOT="${AGENTARI_PROJECT_ROOT:-$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)}"
 AGENTARI_BUILD_DIRECTORY="${AGENTARI_BUILD_DIRECTORY:-$PROJECT_ROOT/build-agentari}"
 AGENTARI_T7_STORAGE_ROOT="${AGENTARI_T7_STORAGE_ROOT:-/var/mnt/T7-AI/GGUF/AgentAri-Data}"
@@ -113,7 +113,9 @@ elif [[ -n "$AGENTARI_ACTIVE_TRAINING_ROOT" ]]; then
 elif [[ -n "${AGENTARI_TRAINING_ROOT:-}" ]]; then
     TRAINING_ROOT="$AGENTARI_TRAINING_ROOT"
 else
-    TRAINING_ROOT="$AGENTARI_INTERNAL_RUN_ROOT/$AGENTARI_TRANSFORMER_PROFILE-512"
+    # Match the RAM-first trainer: live status is in tmpfs, while the console
+    # discovers resumable checkpoints from the durable external run root.
+    TRAINING_ROOT="${AGENTARI_TRAIN_DURABLE_ROOT:-$AGENTARI_STORAGE_ROOT/TrainingRuns}/$AGENTARI_TRANSFORMER_PROFILE-512"
 fi
 
 release_binary() {

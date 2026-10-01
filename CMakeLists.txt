@@ -8,12 +8,32 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(AGENTARI_BUILD_APP "Build the SDL realtime application" OFF)
 option(AGENTARI_ENABLE_VULKAN "Build the Vulkan compute backend when the SDK is available" ON)
+option(AGENTARI_ENABLE_CUDA "Build the optional CUDA/cuBLAS backend when the toolkit is available" ON)
+option(AGENTARI_ENABLE_OPENCL "Build the optional vendor-neutral OpenCL backend when available" ON)
 option(AGENTARI_ENABLE_OPENBLAS "Use OpenBLAS for exact CPU FP32 matrix products when available" ON)
 option(AGENTARI_NATIVE_OPTIMIZED "Tune generated code for the build host" OFF)
 option(AGENTARI_ENABLE_IPO "Enable link-time/interprocedural optimization" OFF)
 
 if(AGENTARI_NATIVE_OPTIMIZED AND NOT MSVC)
     add_compile_options(-march=native -mtune=native)
+endif()
+
+# OpenCL remains an optional, open standard fallback for systems without a
+# CUDA runtime.  It deliberately has no bearing on the CPU reference build.
+set(AGENTARI_OPENCL_READY OFF)
+if(AGENTARI_ENABLE_OPENCL)
+    # Do not rely on FindOpenCL's cached unversioned linker alias. Immutable
+    # distributions can retain a stale libOpenCL.so cache entry while the
+    # versioned loader (libOpenCL.so.1) is still valid and linkable.
+    find_path(AGENTARI_OPENCL_INCLUDE_DIR NAMES CL/cl.h
+        PATHS /usr/include /usr/local/include)
+    find_library(AGENTARI_OPENCL_LIBRARY
+        NAMES OpenCL OpenCL.so.1 libOpenCL.so.1
+        PATHS /usr/lib64 /usr/lib /usr/local/lib)
+    if(AGENTARI_OPENCL_INCLUDE_DIR AND AGENTARI_OPENCL_LIBRARY AND
+       EXISTS "${AGENTARI_OPENCL_LIBRARY}")
+        set(AGENTARI_OPENCL_READY ON)
+    endif()
 endif()
 
 if(AGENTARI_ENABLE_IPO)
@@ -39,6 +59,27 @@ find_library(AGENTARI_VULKAN_LIBRARY NAMES vulkan libvulkan.so.1
     PATHS "${AGENTARI_VULKAN_SDK_ROOT}/lib64" /usr/lib64 /usr/lib)
 find_program(AGENTARI_GLSLC_EXECUTABLE NAMES glslc
     PATHS "${AGENTARI_VULKAN_SDK_ROOT}/bin")
+
+# CUDA is deliberately optional. The reference CPU path and Vulkan/OpenBLAS
+# fallbacks remain buildable on systems without the proprietary CUDA toolkit.
+set(AGENTARI_CUDA_READY OFF)
+set(AGENTARI_CUDA_KERNELS_READY OFF)
+if(AGENTARI_ENABLE_CUDA)
+    find_package(CUDAToolkit QUIET)
+    if(CUDAToolkit_FOUND AND TARGET CUDA::cudart AND TARGET CUDA::cublas)
+        set(AGENTARI_CUDA_READY ON)
+        # cuBLAS itself only needs the runtime libraries. Custom kernels also
+        # need nvcc, so keep those as a separate optional tier.
+        include(CheckLanguage)
+        check_language(CUDA)
+        if(CMAKE_CUDA_COMPILER)
+            enable_language(CUDA)
+            set(CMAKE_CUDA_STANDARD 17)
+            set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+            set(AGENTARI_CUDA_KERNELS_READY ON)
+        endif()
+    endif()
+endif()
 
 # OpenBLAS is optional and open source.  Tensor.cpp contains the small CBLAS
 # declaration itself so builds do not require a separate development-header
@@ -121,6 +162,37 @@ else()
 endif()
 target_compile_options(agentari-kernels-vulkan PRIVATE ${AGENTARI_WARNING_FLAGS})
 
+add_library(agentari-kernels-cuda STATIC src/CudaBackend.cpp)
+target_include_directories(agentari-kernels-cuda PUBLIC include)
+if(AGENTARI_CUDA_READY)
+    target_compile_definitions(agentari-kernels-cuda PRIVATE AGENTARI_HAS_CUDA=1)
+    target_link_libraries(agentari-kernels-cuda PUBLIC CUDA::cudart CUDA::cublas)
+else()
+    target_compile_definitions(agentari-kernels-cuda PRIVATE AGENTARI_HAS_CUDA=0)
+endif()
+if(AGENTARI_CUDA_KERNELS_READY)
+    target_sources(agentari-kernels-cuda PRIVATE src/CudaKernels.cu)
+    target_compile_definitions(agentari-kernels-cuda PRIVATE AGENTARI_HAS_CUDA_KERNELS=1)
+    set_target_properties(agentari-kernels-cuda PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+else()
+    target_compile_definitions(agentari-kernels-cuda PRIVATE AGENTARI_HAS_CUDA_KERNELS=0)
+endif()
+foreach(AGENTARI_WARNING_FLAG IN LISTS AGENTARI_WARNING_FLAGS)
+    target_compile_options(agentari-kernels-cuda PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${AGENTARI_WARNING_FLAG}>)
+endforeach()
+
+add_library(agentari-kernels-opencl STATIC src/OpenClBackend.cpp)
+target_include_directories(agentari-kernels-opencl PUBLIC include)
+if(AGENTARI_OPENCL_READY)
+    target_compile_definitions(agentari-kernels-opencl PRIVATE AGENTARI_HAS_OPENCL=1)
+    target_include_directories(agentari-kernels-opencl PRIVATE "${AGENTARI_OPENCL_INCLUDE_DIR}")
+    target_link_libraries(agentari-kernels-opencl PUBLIC "${AGENTARI_OPENCL_LIBRARY}")
+else()
+    target_compile_definitions(agentari-kernels-opencl PRIVATE AGENTARI_HAS_OPENCL=0)
+endif()
+target_compile_options(agentari-kernels-opencl PRIVATE ${AGENTARI_WARNING_FLAGS})
+
 add_library(agentari-nn STATIC
     src/AtomicTokenizer.cpp
     src/ByteLanguageModel.cpp
@@ -147,7 +219,13 @@ add_library(agentari-nn STATIC
 )
 
 target_include_directories(agentari-nn PUBLIC include)
-target_link_libraries(agentari-nn PUBLIC agentari-kernels-cpu agentari-kernels-vulkan)
+target_link_libraries(agentari-nn PUBLIC agentari-kernels-cpu agentari-kernels-vulkan
+                                          agentari-kernels-cuda agentari-kernels-opencl)
+if(AGENTARI_CUDA_READY)
+    target_compile_definitions(agentari-nn PRIVATE AGENTARI_HAS_CUDA=1)
+else()
+    target_compile_definitions(agentari-nn PRIVATE AGENTARI_HAS_CUDA=0)
+endif()
 if(AGENTARI_ENABLE_OPENBLAS AND AGENTARI_OPENBLAS_LIBRARY)
     target_compile_definitions(agentari-nn PRIVATE AGENTARI_HAS_OPENBLAS=1)
     target_link_libraries(agentari-nn PRIVATE "${AGENTARI_OPENBLAS_LIBRARY}")
@@ -187,7 +265,8 @@ add_test(NAME agentari-tensor-tests COMMAND agentari-tests)
 add_executable(agentari-gpu-probe
     tools/AgentAriGpuProbe.cpp
 )
-target_link_libraries(agentari-gpu-probe PRIVATE agentari-kernels-vulkan)
+target_link_libraries(agentari-gpu-probe PRIVATE agentari-kernels-vulkan agentari-kernels-cuda
+                                                 agentari-kernels-opencl)
 target_compile_options(agentari-gpu-probe PRIVATE ${AGENTARI_WARNING_FLAGS})
 
 add_executable(agentari-transformer-training-tests

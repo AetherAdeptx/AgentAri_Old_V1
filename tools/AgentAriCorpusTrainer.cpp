@@ -1,9 +1,12 @@
 #include "agentari/ByteLanguageModel.hpp"
+#include "agentari/CudaBackend.hpp"
+#include "agentari/OpenClBackend.hpp"
 #include "agentari/LosslessRag.hpp"
 #include "agentari/ModelMetadata.hpp"
 #include "agentari/Parallel.hpp"
 #include "agentari/Profiler.hpp"
 #include "agentari/ThermalControl.hpp"
+#include "agentari/VulkanBackend.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +25,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -111,12 +115,17 @@ struct TrainerOptions final {
     std::size_t updates_per_cycle{10U};
     std::size_t cycle_delay_milliseconds{100U};
     std::size_t checkpoint_every_cycles{100U};
+    // Zero disables elapsed-time checkpoints. The launcher uses this instead
+    // of a cycle count when a long-running model should minimize disk writes.
+    std::size_t checkpoint_interval_seconds{0U};
     std::size_t evaluation_every_cycles{100U};
     std::size_t validation_file_count{4U};
     std::size_t validation_bytes{65536U};
     std::size_t validation_windows_per_file{16U};
     std::size_t training_sequence_length{0U};
     std::size_t training_batch_size{0U};
+    std::uint64_t warmup_tokens{0U};
+    std::uint64_t decay_tokens{0U};
     std::size_t training_window_stride{0U};
     std::size_t workers{0U};
     std::size_t openblas_workers{1U};
@@ -134,6 +143,8 @@ struct TrainerOptions final {
     std::filesystem::path preferred_drive{};
     std::uint64_t random_seed{0U};
     std::string model_profile{"legacy"};
+    std::string tensor_backend{"cpu"};
+    std::string tensor_backend_effective{"cpu"};
     bool include_compressed{true};
     bool checkpoint_enabled{true};
     bool prefetch_enabled{true};
@@ -418,6 +429,8 @@ bool write_run_manifest(const std::filesystem::path& path,
            << options.model_feed_forward_dimension << '\n'
            << "custom_neuron_ratio_percent=" << options.custom_neuron_ratio_percent << '\n'
            << "preferred_drive=" << options.preferred_drive.string() << '\n'
+           << "tensor_backend_requested=" << options.tensor_backend << '\n'
+           << "tensor_backend_effective=" << options.tensor_backend_effective << '\n'
            << "max_cpu_usage=" << options.max_cpu_usage_percent << '\n'
            << "max_temperature_celsius=" << options.max_temperature_celsius << '\n'
            << "thermal_control=" << (options.thermal_control_enabled ? "enabled" : "disabled") << '\n'
@@ -435,6 +448,7 @@ bool write_run_manifest(const std::filesystem::path& path,
            << "windows_per_sample=" << options.windows_per_sample << '\n'
            << "updates_per_cycle=" << options.updates_per_cycle << '\n'
            << "checkpoint_every_cycles=" << options.checkpoint_every_cycles << '\n'
+           << "checkpoint_interval_seconds=" << options.checkpoint_interval_seconds << '\n'
            << "prefetch=" << (options.prefetch_enabled ? "enabled" : "disabled") << '\n'
            << "evaluation_every_cycles=" << options.evaluation_every_cycles << '\n'
            << "validation_file_count=" << options.validation_file_count << '\n'
@@ -472,10 +486,13 @@ bool write_run_manifest(const std::filesystem::path& path,
            << "cpu_blas=" << (agentari::nn::cpu_blas_available() ? "openblas" : "portable_simd")
            << '\n'
            << "batch_size=" << trainer_config.batch_size << '\n'
+           << "gradient_accumulation_steps=" << trainer_config.batch_size << '\n'
            << "learning_rate=" << trainer_config.learning_rate << '\n'
            << "minimum_learning_rate=" << trainer_config.minimum_learning_rate << '\n'
            << "warmup_updates=" << trainer_config.warmup_updates << '\n'
            << "decay_updates=" << trainer_config.decay_updates << '\n'
+           << "warmup_tokens=" << trainer_config.warmup_tokens << '\n'
+           << "decay_tokens=" << trainer_config.decay_tokens << '\n'
            << "gradient_clip_norm=" << trainer_config.gradient_clip_norm << '\n'
            << "adam_beta1=" << trainer_config.beta1 << '\n'
            << "adam_beta2=" << trainer_config.beta2 << '\n'
@@ -995,14 +1012,44 @@ bool write_profile_report(const std::filesystem::path& path,
     return !error;
 }
 
+constexpr std::size_t maximum_trainer_log_bytes = 1024U * 1024U;
+
 void append_log(const std::filesystem::path& path, const std::string_view message) {
     std::error_code error;
     std::filesystem::create_directories(path.parent_path(), error);
+    std::ostringstream record;
+    const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    record << std::put_time(std::localtime(&now), "%Y-%m-%d %H:%M:%S") << ' ' << message
+           << '\n';
+    std::string text = std::move(record).str();
+    if (text.size() > maximum_trainer_log_bytes) {
+        text.resize(maximum_trainer_log_bytes - 1U);
+        text.push_back('\n');
+    }
+
+    std::uintmax_t current_size = std::filesystem::file_size(path, error);
+    if (error) {
+        current_size = 0U;
+        error.clear();
+    }
+    if (current_size > maximum_trainer_log_bytes - text.size()) {
+        constexpr std::size_t retained_bytes = maximum_trainer_log_bytes / 2U;
+        std::ifstream input(path, std::ios::binary);
+        std::string tail;
+        if (input) {
+            input.seekg(-static_cast<std::streamoff>(retained_bytes), std::ios::end);
+            tail.resize(retained_bytes);
+            input.read(tail.data(), static_cast<std::streamsize>(tail.size()));
+            tail.resize(static_cast<std::size_t>(input.gcount()));
+        }
+        std::ofstream replacement(path, std::ios::out | std::ios::trunc | std::ios::binary);
+        if (replacement) {
+            replacement << "[... AgentAri trainer log rotated at 1 MiB ...]\n" << tail;
+        }
+    }
     std::ofstream output(path, std::ios::out | std::ios::app);
     if (output) {
-        const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-        output << std::put_time(std::localtime(&now), "%Y-%m-%d %H:%M:%S") << ' ' << message
-               << '\n';
+        output << text;
     }
 }
 
@@ -1020,7 +1067,8 @@ void print_usage(const char* program) {
               << "  --sample-bytes N              Bytes per selected source block (default 65536)\n"
               << "  --windows-per-sample N       Windows per sampled file\n"
               << "  --updates-per-cycle N         Optimizer updates per cycle\n"
-              << "  --checkpoint-every-cycles N   Save periodically and on graceful stop\n"
+              << "  --checkpoint-every-cycles N   Save every N cycles (0 disables)\n"
+              << "  --checkpoint-interval-seconds N  Save every N seconds (0 disables)\n"
               << "  --cycle-delay-ms N            Pause between cycles\n"
               << "  --no-prefetch                 Disable one-sample asynchronous read-ahead\n"
               << "  --profile                     Enable low-overhead hot-path counters\n"
@@ -1037,6 +1085,9 @@ void print_usage(const char* program) {
               << "  --validation-windows N        Windows per held-out file\n"
               << "  --training-sequence-length N  Override profile training window\n"
               << "  --batch-size N                Override sequential gradient micro-batch count\n"
+              << "  --gradient-accumulation N     Alias for --batch-size\n"
+              << "  --warmup-tokens N             Optional token-based LR warmup\n"
+              << "  --decay-tokens N              Optional token-based cosine LR decay\n"
               << "  --window-stride N             Override training-window stride\n"
               << "  --seed N                      Deterministic source-selection seed\n"
               << "  --workers N                  Worker threads (0 = logical CPUs minus two)\n"
@@ -1056,6 +1107,7 @@ void print_usage(const char* program) {
               << "  --feed-forward-dimension N   Override feed-forward width\n"
               << "  --custom-neuron-ratio PCT    Record immutable capability ratio\n"
               << "  --preferred-drive PATH       Preferred model/data root (recorded)\n"
+              << "  --tensor-backend NAME        cpu, cuda, vulkan, opencl, or auto (default cpu)\n"
               << "  --no-compressed               Ignore .bz2/.gz/.xz sources\n"
               << "  --help                        Show this help\n";
 }
@@ -1120,6 +1172,10 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                 options.optimizer_state_directory.clear();
                 continue;
             }
+            if (argument == "--tensor-backend") {
+                options.tensor_backend = std::string(next_value(index, argument));
+                continue;
+            }
             if (argument == "--model-profile") {
                 options.model_profile = std::string(next_value(index, argument));
                 continue;
@@ -1176,6 +1232,8 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                     options.updates_per_cycle = value;
                 } else if (argument == "--checkpoint-every-cycles") {
                     options.checkpoint_every_cycles = value;
+                } else if (argument == "--checkpoint-interval-seconds") {
+                    options.checkpoint_interval_seconds = value;
                 } else if (argument == "--cycle-delay-ms") {
                     options.cycle_delay_milliseconds = value;
                 } else if (argument == "--evaluation-every-cycles") {
@@ -1188,8 +1246,13 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
                     options.validation_windows_per_file = value;
                 } else if (argument == "--training-sequence-length") {
                     options.training_sequence_length = value;
-                } else if (argument == "--batch-size") {
+                } else if (argument == "--batch-size" ||
+                           argument == "--gradient-accumulation") {
                     options.training_batch_size = value;
+                } else if (argument == "--warmup-tokens") {
+                    options.warmup_tokens = static_cast<std::uint64_t>(value);
+                } else if (argument == "--decay-tokens") {
+                    options.decay_tokens = static_cast<std::uint64_t>(value);
                 } else if (argument == "--window-stride") {
                     options.training_window_stride = value;
                 } else if (argument == "--seed") {
@@ -1243,8 +1306,19 @@ bool parse_arguments(const int argc, char** argv, TrainerOptions& options) {
         std::cerr << "openblas-workers must be positive\n";
         return false;
     }
+    if (options.tensor_backend != "cpu" && options.tensor_backend != "cuda" &&
+        options.tensor_backend != "vulkan" && options.tensor_backend != "opencl" &&
+        options.tensor_backend != "auto") {
+        std::cerr << "tensor-backend must be cpu, cuda, vulkan, opencl, or auto\n";
+        return false;
+    }
     if (options.max_temperature_celsius < 1U || options.max_temperature_celsius > 120U) {
         std::cerr << "max-temperature must be between 1 and 120 Celsius\n";
+        return false;
+    }
+    if (options.checkpoint_interval_seconds >
+        static_cast<std::size_t>(std::chrono::seconds::max().count())) {
+        std::cerr << "checkpoint-interval-seconds is too large\n";
         return false;
     }
     if (options.thermal_hysteresis_celsius >= options.max_temperature_celsius) {
@@ -1338,9 +1412,9 @@ int main(int argc, char** argv) {
                    " profile=" + options.model_profile +
                    " workers=" + std::to_string(agentari::parallel::default_worker_count()) +
                    " max_cpu_usage=" + std::to_string(options.max_cpu_usage_percent) +
-                   " max_temperature=" + std::to_string(options.max_temperature_celsius) +
-                   " thermal_control=" +
-                   (options.thermal_control_enabled ? "enabled" : "disabled"));
+               " max_temperature=" + std::to_string(options.max_temperature_celsius) +
+               " thermal_control=" +
+               (options.thermal_control_enabled ? "enabled" : "disabled"));
 
     try {
         agentari::nn::TransformerConfig model_config =
@@ -1383,6 +1457,10 @@ int main(int argc, char** argv) {
         if (options.training_batch_size > 0U) {
             trainer_config.batch_size = options.training_batch_size;
         }
+        if (options.warmup_tokens > 0U || options.decay_tokens > 0U) {
+            trainer_config.warmup_tokens = options.warmup_tokens;
+            trainer_config.decay_tokens = options.decay_tokens;
+        }
         if (options.training_window_stride > 0U) {
             trainer_config.window_stride = options.training_window_stride;
         }
@@ -1392,6 +1470,57 @@ int main(int argc, char** argv) {
                     ? agentari::nn::AdamW::StateStorage::streamed_bf16
                     : agentari::nn::AdamW::StateStorage::streamed_fp32;
             trainer_config.optimizer_state_directory = options.optimizer_state_directory;
+        }
+
+        // The backend object must outlive every tensor operation. CPU remains
+        // the deterministic default; auto tries CUDA, then Vulkan, then the
+        // portable OpenCL path. Every unavailable accelerator falls back to
+        // the reference path without changing model arithmetic.
+        std::unique_ptr<agentari::gpu::CudaComputeBackend> cuda_backend;
+        std::unique_ptr<agentari::gpu::VulkanComputeBackend> vulkan_backend;
+        std::unique_ptr<agentari::gpu::OpenClComputeBackend> opencl_backend;
+        options.tensor_backend_effective = "cpu";
+        if (options.tensor_backend == "cuda" || options.tensor_backend == "auto") {
+            cuda_backend = std::make_unique<agentari::gpu::CudaComputeBackend>();
+            if (cuda_backend->available()) {
+                agentari::nn::set_tensor_backend(agentari::nn::TensorBackend::cuda,
+                                                 nullptr, cuda_backend.get());
+                options.tensor_backend_effective = "cuda";
+            } else if (options.tensor_backend == "cuda") {
+                append_log(options.log_path,
+                           "requested CUDA backend unavailable; using CPU: " +
+                               cuda_backend->error());
+            }
+        }
+        if ((options.tensor_backend == "vulkan" || options.tensor_backend == "auto") &&
+            options.tensor_backend_effective == "cpu") {
+            vulkan_backend = std::make_unique<agentari::gpu::VulkanComputeBackend>();
+            agentari::nn::set_tensor_backend(agentari::nn::TensorBackend::vulkan,
+                                             vulkan_backend.get(), nullptr);
+            if (vulkan_backend->available()) {
+                options.tensor_backend_effective = "vulkan";
+            } else {
+                if (options.tensor_backend == "vulkan") {
+                    append_log(options.log_path,
+                               "requested Vulkan backend unavailable; using CPU: " +
+                                   vulkan_backend->error());
+                }
+                agentari::nn::set_tensor_backend(agentari::nn::TensorBackend::cpu);
+            }
+        }
+        if ((options.tensor_backend == "opencl" || options.tensor_backend == "auto") &&
+            options.tensor_backend_effective == "cpu") {
+            opencl_backend = std::make_unique<agentari::gpu::OpenClComputeBackend>();
+            if (opencl_backend->available()) {
+                agentari::nn::set_tensor_backend(agentari::nn::TensorBackend::opencl,
+                                                 nullptr, nullptr, opencl_backend.get());
+                options.tensor_backend_effective = "opencl";
+            } else if (options.tensor_backend == "opencl") {
+                append_log(options.log_path,
+                           "requested OpenCL backend unavailable; using CPU: " +
+                               opencl_backend->error());
+                agentari::nn::set_tensor_backend(agentari::nn::TensorBackend::cpu);
+            }
         }
         agentari::nn::ByteLanguageModel model(std::move(model_config),
                                                std::move(trainer_config));
@@ -1440,8 +1569,14 @@ int main(int argc, char** argv) {
         CompressedCursorState compressed_cursor =
             read_compressed_cursor_state(compressed_cursor_path);
         SequentialCompressedSampler compressed_sampler;
-        agentari::retrieval::LosslessRagStore wikipedia_rag(
-            options.run_directory / "wikipedia-rag.bin");
+        const std::filesystem::path wikipedia_rag_path =
+            options.run_directory / "wikipedia-rag.bin";
+        // RAG is a transient training aid, not a second corpus copy. Keep it
+        // bounded in tmpfs so an overnight run cannot consume the RAM reserved
+        // for model state merely because it visits many Wikipedia samples.
+        constexpr std::uintmax_t maximum_transient_rag_bytes = 64U * 1024U * 1024U;
+        bool wikipedia_rag_at_capacity = false;
+        agentari::retrieval::LosslessRagStore wikipedia_rag(wikipedia_rag_path);
         if (!wikipedia_rag.healthy()) {
             append_log(options.log_path,
                        "wikipedia RAG disabled: " + wikipedia_rag.error());
@@ -1469,6 +1604,7 @@ int main(int argc, char** argv) {
                        std::to_string(thermal_governor.resume_temperature_celsius()) +
                        "C state=" + thermal_governor.state_name());
         bool checkpoint_dirty = false;
+        auto last_checkpoint_time = std::chrono::steady_clock::now();
 
         std::future<PrefetchedSample> prefetched_sample;
         const auto launch_prefetch = [&]() {
@@ -1516,15 +1652,28 @@ int main(int argc, char** argv) {
                            "sample persistence failed source=" + prepared.source.string());
                 continue;
             }
-            if (wikipedia_rag.healthy() && is_wikipedia_source(prepared.source) &&
-                !prepared.bytes.empty()) {
-                agentari::profile::Scope rag_profile(agentari::profile::Event::rag_append,
-                                                      prepared.bytes.size());
-                if (!wikipedia_rag.append(prepared.source.string(),
-                                          static_cast<std::uint64_t>(prepared.source_offset),
-                                          exact_bytes(prepared.bytes))) {
+            if (wikipedia_rag.healthy() && !wikipedia_rag_at_capacity &&
+                is_wikipedia_source(prepared.source) && !prepared.bytes.empty()) {
+                std::error_code rag_size_error;
+                std::uintmax_t rag_size = std::filesystem::file_size(wikipedia_rag_path,
+                                                                       rag_size_error);
+                if (rag_size_error) {
+                    rag_size = 0U;
+                }
+                if (rag_size >= maximum_transient_rag_bytes ||
+                    prepared.bytes.size() > maximum_transient_rag_bytes - rag_size) {
+                    wikipedia_rag_at_capacity = true;
                     append_log(options.log_path,
-                               "wikipedia RAG append failed: " + wikipedia_rag.error());
+                               "wikipedia RAG reached its 64 MiB tmpfs cap; appends paused");
+                } else {
+                    agentari::profile::Scope rag_profile(agentari::profile::Event::rag_append,
+                                                          prepared.bytes.size());
+                    if (!wikipedia_rag.append(prepared.source.string(),
+                                              static_cast<std::uint64_t>(prepared.source_offset),
+                                              exact_bytes(prepared.bytes))) {
+                        append_log(options.log_path,
+                                   "wikipedia RAG append failed: " + wikipedia_rag.error());
+                    }
                 }
             }
 
@@ -1617,9 +1766,17 @@ int main(int argc, char** argv) {
                 const agentari::nn::ByteEvaluationReport validation = model.evaluate(evaluation);
                 status.validation_loss = validation.mean_loss;
             }
-            if (options.checkpoint_enabled && checkpoint_dirty &&
+            const auto now = std::chrono::steady_clock::now();
+            const bool checkpoint_due_by_cycle =
                 options.checkpoint_every_cycles > 0U &&
-                status.cycle % options.checkpoint_every_cycles == 0U) {
+                status.cycle % options.checkpoint_every_cycles == 0U;
+            const bool checkpoint_due_by_time =
+                options.checkpoint_interval_seconds > 0U &&
+                now - last_checkpoint_time >= std::chrono::seconds(
+                    static_cast<std::chrono::seconds::rep>(
+                        options.checkpoint_interval_seconds));
+            if (options.checkpoint_enabled && checkpoint_dirty &&
+                (checkpoint_due_by_cycle || checkpoint_due_by_time)) {
                 status.message = "saving periodic checkpoint";
                 (void)write_status(options.status_path, status);
                 model.save_checkpoint(options.checkpoint_path.string());
@@ -1629,8 +1786,11 @@ int main(int argc, char** argv) {
                                    options.model_manifest_path.string());
                 }
                 checkpoint_dirty = false;
+                last_checkpoint_time = std::chrono::steady_clock::now();
                 append_log(options.log_path,
-                           "checkpoint saved cycle=" + std::to_string(status.cycle));
+                           "checkpoint saved cycle=" + std::to_string(status.cycle) +
+                               " trigger=" +
+                               (checkpoint_due_by_time ? "elapsed-time" : "cycle-count"));
             }
             status.message = report.stopped ? "stop requested at update boundary" : "cycle complete";
             (void)write_status(options.status_path, status);

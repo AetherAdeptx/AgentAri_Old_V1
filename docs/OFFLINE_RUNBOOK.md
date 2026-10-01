@@ -10,16 +10,17 @@ agentari
 ```
 
 For the long-running 750M experiment with a 512-token training window, use
-`agentari-train-512`; its corpus and prepared training data stay on the T7,
-while all model and runtime state stays on the internal SSD. Use `agentari-512`
-to open that internal checkpoint.
+`agentari-train-512`; its corpus and prepared training data stay on external
+storage, transient runtime state stays in tmpfs, and only periodic checkpoints
+are durable. Use `agentari-512` to open that durable checkpoint.
 
 The current 750M/512-token layout is:
 
 - T7: `TrainingData/`, `CuratedData/`, and `AgenticData/`
-- Internal SSD: `TrainingRuns/dense-750m-16k-512/`, including logs, optimizer
-  state, checkpoints, manifests, and the Wikipedia RAG sidecar
-- Periodic checkpoints: every 100 passes; a graceful stop also saves a final
+- tmpfs: live logs, status, manifests, samples, cursors, profiler output, and
+  the bounded temporary Wikipedia RAG sidecar
+- External durable storage: `TrainingRuns/dense-750m-16k-512/` checkpoints
+- Periodic checkpoints: every three hours; a graceful stop also saves a final
   resumable checkpoint
 
 `agentari-doctor` is read-only and does not use a package manager or network.
@@ -40,7 +41,8 @@ samples bounded decompressed windows from it; it does not need an expanded copy.
 
 `agentari-train-start` runs in the background, samples random files and byte
 windows from the mechanical-drive corpus, resumes the newest checkpoint, and
-writes an atomic checkpoint after each cycle. The default worker setting (`0`)
+writes an atomic checkpoint every three hours, plus on graceful stop. The
+default worker setting (`0`)
 uses usable logical CPUs minus two. Lower `--max-cpu-usage` if you want more
 headroom while chatting. It also uses a 75 C sensor-aware thermal governor;
 `--max-temperature 70` selects a cooler cap and `--no-thermal-control`
@@ -71,11 +73,10 @@ agentari-train-stop
 agentari-train-status
 ```
 
-The active checkpoint, streamed optimizer state, and logs are under the
-internal SSD:
+The durable checkpoint is under the external AgentAri storage root:
 
 ```text
-/var/home/Ari/Codex/AI/Projects/AgentAri/data/local-state/AgentAri/TrainingRuns/
+/var/mnt/Storage/AI-Data/AgentAri/TrainingRuns/
 ```
 
 The large corpus remains on mechanical storage at
@@ -84,8 +85,8 @@ separate and rotate under
 `/var/mnt/Storage/AI-Data/AgentAri/Benchmarks/`; only two run folders are kept.
 
 Training is resumable. Do not delete the newest `.checkpoint` while a trainer
-is running. The transient sampled window is removed after a clean stop, while
-the status and log files remain for inspection.
+is running. The transient sampled window, status, and log files live in
+`/dev/shm` and disappear after reboot or cleanup.
 
 This build is deliberately honest about capability. The active launcher
 profile is the approximately 750M `dense-750m-16k` byte Transformer, while
